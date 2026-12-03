@@ -64,7 +64,10 @@ def test_exchange_info_filters_and_brackets():
     assert not b.validate_symbol("NOPE")
 
 
-def test_signing_and_key_required():
+def test_signing_and_key_required(monkeypatch, tmp_path):
+    monkeypatch.delenv("BINANCE_API_KEY", raising=False)
+    monkeypatch.delenv("BINANCE_API_SECRET", raising=False)
+    monkeypatch.setenv("FTA_SECRETS_PATH", str(tmp_path / "no_secrets.json"))
     b = BinanceBroker(Config(), request=fake_request)              # no keys
     assert not b.set_isolated_leverage("BTCUSDT", 20)              # can't confirm -> abort (no key leak)
     try:

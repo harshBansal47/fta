@@ -124,7 +124,7 @@ def test_update_stop_no_gap_keep_old_flatten_only_if_no_stop():
 # ---- 5: monitor does not set stop_at_breakeven until update_stop confirms; returns intent ----
 def test_monitor_breakeven_intent_not_committed():
     pos = Position(symbol="BTC", side="long", entry=100.0, stop=99.7, target=101.0, qty=10, margin=50, opened_ts=0.0, initial_stop_distance=0.3)
-    mr = monitor(pos, 100.4, _f5(), _ctx(), cfg, now=600.0)
+    mr = monitor(pos, 100.5, _f5(), _ctx(), cfg, now=600.0)   # +1R; must clear breakeven+fees pad (0.2%/txn)
     assert mr.action == "tighten_stop"
     assert pos.stop_at_breakeven is False        # NOT set; caller commits on update_stop=True
     assert pos.stop == 99.7                      # stop not moved by monitor

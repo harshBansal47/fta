@@ -285,11 +285,26 @@ class BinanceBroker:
         return True
 
     # ---------------- margin mode / leverage / position mode (doc 8) ----------------
+    @staticmethod
+    def _err_code(e: Exception, code: str) -> bool:
+        if code in str(e):
+            return True
+        body = getattr(e, "read", None)
+        if callable(body):
+            try:
+                raw = body()
+                if isinstance(raw, (bytes, bytearray)):
+                    return code.encode() in raw or code in raw.decode(errors="ignore")
+                return code in str(raw)
+            except Exception:  # noqa: BLE001
+                return False
+        return False
+
     def set_isolated_leverage(self, symbol: str, leverage: int) -> bool:
         try:
             self._signed("POST", "/fapi/v1/marginType", {"symbol": symbol, "marginType": "ISOLATED"})
         except Exception as e:
-            if "-4046" not in str(e):       # -4046: no need to change margin type (already isolated)
+            if not self._err_code(e, "-4046"):  # -4046: no need to change margin type (already isolated)
                 return False
         try:
             self._signed("POST", "/fapi/v1/leverage", {"symbol": symbol, "leverage": leverage})
@@ -301,7 +316,7 @@ class BinanceBroker:
         try:
             self._signed("POST", "/fapi/v1/positionSide/dual", {"dualSidePosition": "false"})
         except Exception as e:
-            if "-4059" not in str(e):        # -4059: no need to change (already one-way)
+            if not self._err_code(e, "-4059"):  # -4059: no need to change (already one-way)
                 return False
         return True
 

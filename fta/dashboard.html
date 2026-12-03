@@ -174,7 +174,7 @@ function poll(){
     // optional endpoints (add to ui_server.py; see brief): status, equity, decisions
     get("/api/equity").then(function(e){S.eq=e}).catch(function(){});
     get("/api/decisions").then(function(d){S.feed=d}).catch(function(){});
-    get("/api/status").then(function(s){S.live=!!s.live;S.pipe=s.pipeline||S.pipe;S.pipeNote=s.note||"";S.risk=Object.assign(S.risk,s.risk||{});S.stats=s.stats||S.stats;S.capital=s.capital||S.capital;S.dailyLimit=s.daily_loss_limit||S.dailyLimit;S.maxPos=s.max_positions||S.maxPos}).catch(function(){});
+    get("/api/status").then(function(s){S.live=(s.mode?s.mode!=="TESTNET":!!s.live);S.pipe=s.pipeline||S.pipe;S.pipeNote=s.note||"";S.risk=Object.assign(S.risk,s.risk||{});S.stats=s.stats||S.stats;S.capital=s.capital||S.capital;S.dailyLimit=s.daily_loss_limit||S.dailyLimit;S.maxPos=s.max_positions||S.maxPos}).catch(function(){});
   }).catch(function(){connected=false;setConn(false);tickDemo()}).then(render);
 }
 document.addEventListener("click",function(e){var b=e.target.closest("button[data-a]");if(!b)return;var id=b.dataset.id,a=b.dataset.a;

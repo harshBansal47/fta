@@ -175,14 +175,16 @@ def test_build_stop_atr_swing_validate_cap_reject():
 
 def test_evaluate_full_long_candidate_and_cost_filter():
     f = _flat_frames("long")
-    # faithful rejection when reward:risk after costs < min_rr (doc 5.6)
-    assert evaluate("BTCUSDT", f, _ctx(), RiskState(), cfg) == "rr_too_low"
+    # faithful rejection when reward:risk after costs < min_rr (doc 5.6); 0.2%/txn fee assumption
+    from dataclasses import replace
+    f_rr = dict(f); f_rr["5m"] = replace(f["5m"], atr=0.35, swing_low=99.7)
+    f_rr["1m"] = replace(f["1m"], atr=0.35)
+    assert evaluate("BTCUSDT", f_rr, _ctx(), RiskState(), Config(min_rr=5.0, cost_multiple=1.0, target_atr_mult=6.5)) == "rr_too_low"
     # but emits a Candidate when reward:risk satisfied + all gates/filters pass
-    c = evaluate("BTCUSDT", f, _ctx(), RiskState(), Config(min_rr=1.0, target_atr_mult=3.0))
+    c = evaluate("BTCUSDT", f_rr, _ctx(), RiskState(), Config(min_rr=1.0, target_atr_mult=4.0, cost_multiple=1.0))
     assert isinstance(c, Candidate), c
     assert c.side == "long" and c.stop < c.entry < c.target and c.rr >= 1.0
     # cost filter: tiny ATR -> expected move can't cover costs
-    from dataclasses import replace
     tiny = dict(f); tiny["5m"] = replace(f["5m"], atr=0.0001)
     tiny["1m"] = replace(f["1m"], atr=0.0001, atr_ratio=1.0)
     assert evaluate("BTCUSDT", tiny, _ctx(), RiskState(), cfg) in ("edge_below_cost", "rr_too_low", "stop_wrong_side")

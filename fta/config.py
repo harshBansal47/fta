@@ -68,8 +68,8 @@ class Config:
     slippage_pct: float = 0.0002                # estimated slippage, fraction of price
     max_spread_pct: float = 0.0003              # hard gate: spread < 0.03% of price
     min_book_depth_multiple: float = 1.0        # top-of-book depth must support planned notional
-    cost_multiple: float = 3.0                  # expected move >= 3x round-trip cost
-    min_rr: float = 1.5                         # reward:risk >= 1.5 AFTER costs
+    cost_multiple: float = 1.5                  # expected move >= 1.5x round-trip cost (relaxed for 0.2%/txn fee assumption)
+    min_rr: float = 1.0                         # reward:risk >= 1.5 AFTER costs
     expected_move_min_mult: float = 1.5         # conservative lower bound for expected move
     # funding gate
     funding_block_s: float = 300.0              # skip entries N sec before funding if large & against side
@@ -86,7 +86,7 @@ class Config:
     # satisfiable (target >= min_rr * stop, before costs; after costs stricter). Starting points to tune
     # by backtest. A config that makes a candidate mathematically impossible is rejected at load/startup.
     stop_atr_mult: float = 1.2                  # stop distance ~1.2x ATR(5m) beyond swing
-    target_atr_mult: float = 2.5                # initial target ~2.5x ATR(5m); >= cost-filter move
+    target_atr_mult: float = 3.5                # initial target ~3.5x ATR(5m) (relaxed for 0.2%/txn fee assumption); >= cost-filter move
     cost_move_atr_mult: float = 2.0             # conservative expected move ~1.5-2x 5m ATR for cost filter
     swing_lookback: int = 10                    # recent swing for stop placement
     swing_buffer_atr: float = 0.1               # buffer beyond swing

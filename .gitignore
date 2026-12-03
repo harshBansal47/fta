@@ -4,3 +4,9 @@ __pycache__/
 .pytest_cache/
 fta_config.json
 fta_secrets.json
+
+candles.db
+candles.db-shm
+candles.db-wal
+candles_parquet/
+data/parquet/

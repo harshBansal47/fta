@@ -423,12 +423,14 @@ def sync_app(app, new_cfg: Config) -> None:
             broker.cfg = new_cfg
             # keep the endpoint aligned with testnet; live still requires keys + explicit
             # non-testnet + startup checks + go-live gates (never silently weakened here)
-            if hasattr(broker, "base"):
-                try:
-                    from fta.binance import TESTNET_BASE, LIVE_BASE
+            try:
+                from fta.binance import TESTNET_BASE, LIVE_BASE, WS_TESTNET, WS_LIVE
+                if hasattr(broker, "base"):
                     broker.base = TESTNET_BASE if new_cfg.testnet else LIVE_BASE
-                except Exception:                     # noqa: BLE001
-                    pass
+                if hasattr(broker, "ws_base"):
+                    broker.ws_base = WS_TESTNET if new_cfg.testnet else WS_LIVE
+            except Exception:                     # noqa: BLE001
+                pass
     budget = getattr(app, "budget", None)
     if budget is not None:
         for attr, field_name in (

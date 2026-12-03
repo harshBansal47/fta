@@ -13,6 +13,8 @@ from __future__ import annotations
 import dataclasses
 import math
 import os
+import threading
+import time
 from typing import Optional
 
 from fta.config import Config
@@ -60,6 +62,175 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
     mem = Memory(db_path=memory_db)
     api = FastAPI(title="Futures Trading Agent — simple GUI")
     alerts = []
+
+    # ---------- optional background runner (online GUI) ----------
+    runner_state = {"running": False, "started_ts": None, "last_tick_ts": None, "last_action": None,
+                    "last_reason": None, "ticks": 0, "errors": [], "symbols": [], "data_healthy": None, "ws_connected": None}
+    _runner_stop = threading.Event()
+    _runner_thread = {"t": None}
+    _runner_lock = threading.Lock()
+
+    def _runner_status():
+        with _runner_lock:
+            return dict(runner_state)
+
+    def _build_ctx(broker, symbol, cfg):
+        from fta.rules import MarketCtx
+        spread_pct = 0.0
+        try:
+            bt = broker.book_ticker(symbol)
+            spread_pct = float(bt.get("spread_pct") or 0.0)
+        except Exception:  # noqa: BLE001
+            pass
+        funding = 0.0; secs_to_funding = 99999
+        try:
+            fr = broker.funding(symbol)
+            funding = float(fr.get("funding_rate") or 0.0)
+            nft = float(fr.get("next_funding_time_ms") or 0.0)
+            if nft > 1e12: nft = nft/1000.0
+            secs_to_funding = max(0.0, nft - time.time()) if nft else 99999
+        except Exception:  # noqa: BLE001
+            pass
+        book_depth = 1e9
+        try:
+            book_depth = float(broker.order_book_depth_usd(symbol, levels=5) or 0.0)
+            if book_depth <= 0:
+                book_depth = 1e9
+        except Exception:  # noqa: BLE001
+            pass
+        return MarketCtx(now=time.time(), last_candle_close_ts=time.time()-1, spread_pct=spread_pct,
+                         funding_rate=funding, secs_to_funding=secs_to_funding, book_depth_usd=book_depth,
+                         ws_healthy=True, no_gaps=True)
+
+    def _sync_candles(broker, store, book, symbol, cfg):
+        """REST backfill into canonical store; update in-memory book. Closed 1m only."""
+        last = store.last_open_time(symbol, "1m")
+        now_ms = int(time.time() * 1000)
+        # drop in-progress candle: closed only
+        end_ms = (now_ms // 60000) * 60000
+        if last is None:
+            start_s = int((end_ms - max(cfg.warmup_candles, 200) * 60000) / 1000)
+        else:
+            start_s = int(last / 1000) + 60
+        end_s = int(end_ms / 1000)
+        if start_s < end_s:
+            candles = broker.rest_klines(symbol, interval="1m", start=start_s, end=end_s, limit=1000)
+            # rest_klines returns Candle with t in seconds; ensure closed only
+            closed = [c for c in candles if int(c.t) * 1000 < end_ms]
+            if closed:
+                store.write_many(closed, symbol, interval="1m", source="rest")
+        book.hydrate(end_ms=end_ms)
+        return book
+
+    def _runner_loop():
+        from fta.runner import Runner
+        from fta.alerts import Alerts
+        from fta.candles import CandleStore, CandleBook
+        runner = None
+        try:
+            mode = "live_tiny" if not cfg.testnet else "testnet_rules_only"
+            runner = Runner(cfg, app.execution, agent=None, registry=_skills_app_registry(), mode=mode, alerts=Alerts(sink=lambda k,m: alerts.append({"t": int(time.time()*1000), "kind": k, "message": m})))
+        except Exception as e:  # noqa: BLE001
+            with _runner_lock:
+                runner_state["errors"] = (runner_state["errors"] + [str(e)])[-10:]
+                runner_state["last_action"] = "data_only"
+                runner_state["last_reason"] = f"trading runner unavailable: {e}"
+        store = CandleStore(path=os.path.join(os.getcwd(), "candles.db"))
+        books = {}
+        streams = {}
+        try:
+            while not _runner_stop.is_set():
+                try:
+                    syms = list(getattr(cfg, "symbols", []) or [])
+                    broker = getattr(app.execution, "b", None) or getattr(app.execution, "broker", None)
+                    if broker is None or app is None:
+                        raise RuntimeError("no broker/app wired")
+                    for sym in syms:
+                        if _runner_stop.is_set():
+                            break
+                        book = books.get(sym)
+                        if book is None:
+                            book = CandleBook(store, sym, warmup=getattr(cfg, "warmup_candles", 100))
+                            books[sym] = book
+                            _sync_candles(broker, store, book, sym, cfg)  # REST historical backfill
+                        # ensure WS current-data stream
+                        ws = streams.get(sym)
+                        if ws is None or not getattr(ws, "_thread", None) or not ws._thread.is_alive():
+                            from fta.candles import KlineWS
+                            ws = KlineWS(broker, store, book, sym, on_error=lambda e, s=sym: runner_state["errors"].append(f"{s}:{e}") or None)
+                            ws.start()
+                            streams[sym] = ws
+                        # periodic REST reconciliation/backfill (authoritative)
+                        _sync_candles(broker, store, book, sym, cfg)
+                        frames = book.frames(warmup=getattr(cfg, "warmup_candles", 100))
+                        if not {"1m","5m","15m","1h","4h"}.issubset(frames):
+                            with _runner_lock:
+                                runner_state["last_action"] = "skip"; runner_state["last_reason"] = "insufficient_frames"; runner_state["last_tick_ts"] = time.time(); runner_state["data_healthy"] = book.data_healthy(); runner_state["ws_connected"] = bool(getattr(ws,'connected',False))
+                            continue
+                        ctx = _build_ctx(broker, sym, cfg)
+                        ctx_last = book.last_open_time_ms
+                        if ctx_last:
+                            ctx.last_candle_close_ts = ctx_last/1000.0 + 60
+                        if runner is not None:
+                            res = runner.tick(sym, frames, ctx)
+                            last_action, last_reason = res.get("action"), res.get("reason")
+                            ticks_inc = 1
+                        else:
+                            last_action, last_reason = "data_only", runner_state.get("last_reason") or "data_only"
+                            ticks_inc = 0
+                        with _runner_lock:
+                            runner_state["ticks"] += ticks_inc
+                            runner_state["last_tick_ts"] = time.time()
+                            runner_state["last_action"] = last_action
+                            runner_state["last_reason"] = last_reason
+                            runner_state["symbols"] = syms
+                            runner_state["data_healthy"] = book.data_healthy()
+                            runner_state["ws_connected"] = bool(getattr(ws,'connected',False))
+                except Exception as e:  # noqa: BLE001
+                    with _runner_lock:
+                        runner_state["errors"] = (runner_state["errors"] + [str(e)])[-10:]
+                        runner_state["last_action"] = "error"
+                        runner_state["last_reason"] = str(e)
+                now = time.time()
+                next_min = (int(now // 60) + 1) * 60 + 3
+                wait_s = max(3, min(60, next_min - now))
+                _runner_stop.wait(wait_s)
+        finally:
+            for ws in streams.values():
+                try: ws.stop()
+                except Exception: pass
+            try:
+                store.close()
+            except Exception:  # noqa: BLE001
+                pass
+        with _runner_lock:
+            runner_state["running"] = False
+
+    @api.get("/api/runner/status")
+    def runner_status():
+        return _runner_status()
+
+    @api.post("/api/runner/start")
+    def runner_start():
+        if app is None:
+            return {"ok": False, "reason": "no_app", "note": "Start GUI with --online and a wired broker/app."}
+        with _runner_lock:
+            t = _runner_thread.get("t")
+            if t is not None and t.is_alive():
+                return {"ok": True, "already_running": True, "status": dict(runner_state)}
+            _runner_stop.clear()
+            runner_state.update({"running": True, "started_ts": time.time(), "errors": [], "symbols": list(getattr(cfg,'symbols',[]))})
+            t = threading.Thread(target=_runner_loop, daemon=True, name="fta-runner")
+            _runner_thread["t"] = t
+            t.start()
+        return {"ok": True, "started": True, "status": _runner_status()}
+
+    @api.post("/api/runner/stop")
+    def runner_stop():
+        _runner_stop.set()
+        with _runner_lock:
+            runner_state["running"] = False
+        return {"ok": True, "status": _runner_status()}
 
     def _skills_app_registry():
         if app is not None and getattr(app, "registry", None) is not None:
@@ -219,7 +390,9 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                 "config": _jsonable(dataclasses.asdict(cfg)), "stoploss_preview": dataclasses.asdict(stoploss_preview(cfg)),
                 "validation_problems": probs, "api_key_safety": api_key_safety(cfg),
                 "note": "Offline-capable. No network/keys unless an Application/broker was provided.",
-                "live": bool(app is not None and not cfg.testnet),
+                "live": (not cfg.testnet),
+                "mode": "LIVE" if not cfg.testnet else "TESTNET",
+                "connected": app is not None,
                 "pipeline": {"data": "on", "situation": "on", "skill": "on", "rules": "on",
                              "agent": "idle", "risk": "on", "exec": "on", "monitor": "on"},
                 "kill_switch": bool(s.kill_switch) if s else False,
@@ -333,7 +506,8 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
         """Dashboard status: live + pipeline + risk + stats + capital + daily limit + max positions + fixed safety."""
         s = app.risk.state if app is not None else None
         npos = len(s.positions) if s else 0
-        return {"live": bool(app is not None and not cfg.testnet), "mode": "LIVE" if not cfg.testnet else "TESTNET",
+        return {"live": (not cfg.testnet), "mode": "LIVE" if not cfg.testnet else "TESTNET",
+                "connected": app is not None,
                 "note": "connected" if app is not None else "offline; no app",
                 "kill_switch": bool(s.kill_switch) if s else False,
                 "pipeline": {"data": "on", "situation": "on", "skill": "on", "rules": "on",
@@ -425,8 +599,30 @@ except OSError:
 
 
 def main():
+    import argparse
     import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    p = argparse.ArgumentParser(description="Futures Trading Agent GUI")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--config-path", default=None)
+    p.add_argument("--skills-root", default="skills")
+    p.add_argument("--memory-db", default=":memory:")
+    p.add_argument("--online", action="store_true", help="wire Binance broker/app for live progress (needs keys; respects gates)")
+    args = p.parse_args()
+    gui_app = app
+    if args.online:
+        from fta.app import Application
+        from fta.binance import BinanceBroker
+        from fta.execution import ExecutionService
+        config_path = args.config_path or os.environ.get("FTA_CONFIG_PATH") or DEFAULT_CONFIG_PATH
+        cfg = _load_persisted_config(config_path) or Config()
+        broker = BinanceBroker(cfg)
+        live_app = Application(cfg, ExecutionService(broker, cfg))
+        gui_app = create_gui_app(app=live_app, skills_root=args.skills_root, memory_db=args.memory_db,
+                                 config_path=args.config_path)
+    elif any([args.config_path, args.skills_root != "skills", args.memory_db != ":memory:"]):
+        gui_app = create_gui_app(skills_root=args.skills_root, memory_db=args.memory_db, config_path=args.config_path)
+    uvicorn.run(gui_app, host=args.host, port=args.port)
 
 
 # pre-created offline app so `uvicorn fta.gui:app` works; pass a real Application via create_gui_app(app=...)

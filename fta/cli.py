@@ -251,20 +251,35 @@ def cmd_serve(args) -> int:
 
 
 def cmd_gui(args) -> int:
-    """Launch the simple web GUI for everything (FastAPI + HTML). Offline unless an app/broker is wired."""
+    """Launch the simple web GUI for everything (FastAPI + HTML). Offline by default; --online wires broker/app."""
     try:
         import uvicorn
     except Exception:                                       # noqa: BLE001
         print("uvicorn not installed; pip install fastapi uvicorn", file=sys.stderr)
         return 1
     from fta.gui import create_gui_app
-    # offline GUI always; manage actions need keys/app via create_gui_app(app=...)
+    config_path = getattr(args, "config_path", None)
+    app = None
+    if getattr(args, "online", False):
+        from fta.app import Application
+        from fta.binance import BinanceBroker
+        from fta.execution import ExecutionService
+        from fta.gui import _load_persisted_config
+        has_overrides = (getattr(args, "testnet", None) is not None
+                         or any(getattr(args, k, None) for k in ("capital", "margin", "stop_pct", "symbols")))
+        if has_overrides:
+            cfg = _cfg(args)
+        else:
+            cfg = _load_persisted_config(config_path or os.environ.get("FTA_CONFIG_PATH") or "fta_config.json") or _cfg(args)
+        broker = BinanceBroker(cfg)
+        app = Application(cfg, ExecutionService(broker, cfg))
     # no CLI overrides -> cfg=None so a config saved via the Inputs page can be reloaded
     has_overrides = (getattr(args, "testnet", None) is not None
                      or any(getattr(args, k, None) for k in ("capital", "margin", "stop_pct", "symbols")))
-    ui = create_gui_app(cfg=_cfg(args) if has_overrides else None,
+    ui = create_gui_app(app=app,
+                        cfg=None if app is not None else (_cfg(args) if has_overrides else None),
                         skills_root=args.skills_root, memory_db=args.memory_db,
-                        config_path=getattr(args, "config_path", None))
+                        config_path=config_path)
     uvicorn.run(ui, host=args.host, port=args.port)
     return 0
 
@@ -283,6 +298,27 @@ def cmd_pnl(args) -> int:
         dp = day_pnl([], args.realized or 0.0, total_capital=args.capital or 0.0, assumed_change_pct=assumed)
     _print(dp.to_dict()); print(day_pnl_text(dp), file=sys.stderr)
     return 0
+
+
+def cmd_data(args) -> int:
+    action = getattr(args, "data_action", "audit")
+    if action != "audit":
+        print(f"unknown data action: {action}", file=sys.stderr)
+        return 2
+    from fta.candles import CandleStore, audit_store
+    raw_syms = getattr(args, "symbols", ["BTCUSDT", "ETHUSDT"])
+    if isinstance(raw_syms, str):
+        raw_syms = raw_syms.split(",")
+    symbols = []
+    for s in raw_syms:
+        symbols.extend([x.strip().upper() for x in str(s).split(",") if x.strip()])
+    store = CandleStore(path=getattr(args, "db", "candles.db"))
+    try:
+        report = audit_store(store, symbols, lookback_minutes=int(getattr(args, "lookback_minutes", 1440)))
+    finally:
+        store.close()
+    _print(report)
+    return 0 if report.get("ok") else 1
 
 
 def app_available(args) -> bool:
@@ -342,16 +378,24 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("reconcile", help="full reconciliation vs exchange truth (needs broker env keys)").set_defaults(fn=cmd_reconcile)
     sp = sub.add_parser("startup", help="startup checks incl. isolated/20x/one-way + reconcile (needs broker env keys)").set_defaults(fn=cmd_startup)
 
-    sp = sub.add_parser("gui", help="launch simple web GUI for EVERYTHING (FastAPI+HTML; offline)")
+    sp = sub.add_parser("gui", help="launch simple web GUI for EVERYTHING (FastAPI+HTML; offline by default, --online wires broker)")
     sp.add_argument("--host", default="127.0.0.1"); sp.add_argument("--port", type=int, default=8000)
     sp.add_argument("--skills-root", default="skills"); sp.add_argument("--memory-db", default=":memory:")
     sp.add_argument("--config-path", default=None, help="where the Inputs page persists validated config (default fta_config.json)")
+    sp.add_argument("--online", action="store_true", help="wire Binance broker/app so dashboard shows live progress (needs API keys; respects testnet/go-live gates)")
     sp.set_defaults(fn=cmd_gui)
 
     sp = sub.add_parser("serve", help="launch FastAPI UI backend (needs fastapi+uvicorn; needs broker env keys)")
     sp.add_argument("--host", default="127.0.0.1"); sp.add_argument("--port", type=int, default=8000)
     sp.add_argument("--config-path", default=None, help="where the Inputs page persists validated config (default fta_config.json)")
     sp.set_defaults(fn=cmd_serve)
+
+    sp = sub.add_parser("data", help="candle store tools")
+    sp.add_argument("data_action", choices=["audit"], help="data action")
+    sp.add_argument("--symbols", nargs="+", default=["BTCUSDT", "ETHUSDT"])
+    sp.add_argument("--db", default="candles.db")
+    sp.add_argument("--lookback-minutes", type=int, default=1440)
+    sp.set_defaults(fn=cmd_data)
     return p
 
 
