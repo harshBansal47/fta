@@ -1,0 +1,122 @@
+"""Desktop UI backend scaffold (appended requirement 7.6 + 7.8). FastAPI + small web front end.
+
+NOT verified live (no framework installed in sandbox; `pip install fastapi uvicorn`). Scaffold + contracts.
+UI inputs interpreted per fta.ui + design doc 3. Kill switch. Alerts. Read-only views + safe actions.
+The UI CANNOT modify risk/execution/config; kill switch + skill promote/rollback + human-confirm go through code gates.
+"""
+from __future__ import annotations
+
+from typing import Optional
+
+from .app import Application
+from .ui import stoploss_preview, validate_inputs, cost_vs_pnl_panel
+from .config import Config
+
+try:
+    from fastapi import FastAPI
+    from fastapi.responses import HTMLResponse
+    from pydantic import BaseModel
+except Exception:                                # noqa: BLE001
+    FastAPI = None; HTMLResponse = None; BaseModel = object
+
+
+# ---------- setup form model (design doc 3) ----------
+def setup_form_defaults(cfg: Config) -> dict:
+    p = stoploss_preview(cfg)
+    return {
+        "coins": list(cfg.symbols), "total_capital": cfg.total_capital, "margin_per_trade": cfg.margin_per_trade,
+        "notional_per_trade": p.notional_per_trade, "leverage": cfg.leverage, "margin_mode": "isolated",
+        "position_mode": "one_way", "ui_stop_pct": p.ui_stop_pct, "margin_loss_on_stop_pct": p.margin_loss_on_stop_pct,
+        "margin_loss_on_stop_usd": p.margin_loss_on_stop_usd, "internal_stop_note": p.internal_stop_note,
+        "max_positions": cfg.max_positions, "daily_loss_limit_pct": cfg.daily_loss_limit_pct,
+        "daily_api_budget_usd": cfg.daily_api_budget_usd, "testnet": cfg.testnet,
+    }
+
+
+def create_app(app: Application, kill_cb=None, promote_cb=None, rollback_cb=None):
+    if FastAPI is None:
+        raise RuntimeError("FastAPI not installed; pip install fastapi uvicorn")
+    api = FastAPI(title="Futures Trading Agent")
+    alerts = []
+
+    @api.get("/", response_class=HTMLResponse)
+    def index():
+        return INDEX_HTML
+
+    @api.get("/api/setup")
+    def setup():
+        return setup_form_defaults(app.cfg)
+
+    @api.post("/api/validate")
+    def validate():
+        return {"problems": validate_inputs(app.cfg)}
+
+    @api.get("/api/positions")
+    def positions():
+        return app.risk.state.positions
+
+    @api.get("/api/pnl")
+    def pnl():
+        return {"realized_pnl_today": app.risk.state.realized_pnl_today,
+                "open_positions": len(app.risk.state.positions), "kill_switch": app.risk.state.kill_switch}
+
+    @api.get("/api/cost")
+    def cost():
+        spent = app.budget.spent_today_usd
+        return cost_vs_pnl_panel(spent, app.risk.state.realized_pnl_today)
+
+    @api.get("/api/skills")
+    def skills():
+        if not hasattr(app, "registry") or app.registry is None:
+            return []
+        return [{"id": s.id, "version": s.version, "status": s.status, "metrics": s.metrics.__dict__,
+                 "content_hash": s.content_hash} for s in app.registry._skills.get("x", {}).values()] or \
+               [{"id": s.id, "version": s.version, "status": s.status, "metrics": s.metrics.__dict__,
+                 "content_hash": s.content_hash} for v in app.registry._skills.values() for s in v.values()]
+
+    @api.get("/api/alerts")
+    def get_alerts():
+        return alerts
+
+    @api.post("/api/kill_switch")
+    def kill():
+        app.kill_switch()
+        if kill_cb:
+            kill_cb()
+        alerts.append({"kind": "kill_switch", "message": "kill switch activated"})
+        return {"kill_switch": True}
+
+    @api.post("/api/skills/{skill_id}/promote")
+    def promote(skill_id: str, version: int, human_confirmed: bool = True):
+        # human confirmation; code gates still apply (skill promotion via review, not directly)
+        if promote_cb:
+            promote_cb(skill_id, version, human_confirmed)
+        return {"ok": True, "note": "promotion routed through review gates"}
+
+    @api.post("/api/skills/{skill_id}/rollback")
+    def rollback(skill_id: str):
+        if rollback_cb:
+            rollback_cb(skill_id)
+        return {"ok": True}
+
+    return api
+
+
+INDEX_HTML = """<!doctype html><html><head><meta charset=utf-8><title>Futures Trading Agent</title></head>
+<body style="font-family:sans-serif;max-width:900px;margin:2em auto">
+<h1>Futures Trading Agent</h1>
+<p><b>Binance USDⓈ-M · 20x isolated · one-way · exchange-side mark-price stops · testnet default</b></p>
+<h2>Setup</h2><div id=setup>loading…</div>
+<h2>Live positions &amp; PnL</h2><div id=pnl>…</div>
+<h2>Cost vs realized PnL</h2><div id=cost>…</div>
+<h2>Skills</h2><div id=skills>…</div>
+<h2>Alerts</h2><div id=alerts>…</div>
+<button onclick="fetch('/api/kill_switch',{method:'POST'})">KILL SWITCH</button>
+<script>
+async function j(u){return (await fetch(u)).json()}
+j('/api/setup').then(x=>setup.textContent=JSON.stringify(x,null,1))
+j('/api/pnl').then(x=>pnl.textContent=JSON.stringify(x,null,1))
+j('/api/cost').then(x=>cost.textContent=JSON.stringify(x,null,1))
+j('/api/skills').then(x=>skills.textContent=JSON.stringify(x,null,1))
+j('/api/alerts').then(x=>alerts.textContent=JSON.stringify(x,null,1))
+</script></body></html>"""

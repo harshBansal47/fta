@@ -1,0 +1,13 @@
+{
+ "algoId": 9002,
+ "clientAlgoId": "cid-tp-1",
+ "algoType": "CONDITIONAL",
+ "symbol": "BTCUSDT",
+ "side": "SELL",
+ "type": "TAKE_PROFIT_MARKET",
+ "stopPrice": "101.00",
+ "triggerPrice": "101.00",
+ "workingType": "MARK_PRICE",
+ "closePosition": true,
+ "algoStatus": "NEW"
+}

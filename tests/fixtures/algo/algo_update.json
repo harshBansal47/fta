@@ -1,0 +1,17 @@
+{
+ "e": "ALGO_UPDATE",
+ "E": 1700000000000,
+ "o": {
+  "algoId": 9001,
+  "clientAlgoId": "cid-stop-1",
+  "symbol": "BTCUSDT",
+  "side": "SELL",
+  "type": "STOP_MARKET",
+  "algoType": "CONDITIONAL",
+  "stopPrice": "99.00",
+  "triggerPrice": "99.00",
+  "workingType": "MARK_PRICE",
+  "closePosition": true,
+  "algoStatus": "TRIGGERED"
+ }
+}

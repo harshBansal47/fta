@@ -1,0 +1,16 @@
+{
+ "algoId": 9001,
+ "clientAlgoId": "cid-stop-1",
+ "algoType": "CONDITIONAL",
+ "symbol": "BTCUSDT",
+ "side": "SELL",
+ "type": "STOP_MARKET",
+ "stopPrice": "99.00",
+ "triggerPrice": "99.00",
+ "workingType": "MARK_PRICE",
+ "closePosition": true,
+ "reduceOnly": true,
+ "positionSide": "BOTH",
+ "algoStatus": "NEW",
+ "timeInForce": "GTC"
+}

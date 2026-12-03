@@ -1,0 +1,7 @@
+{
+ "algoId": null,
+ "clientAlgoId": "cid-stop-1",
+ "algoStatus": "REJECTED",
+ "code": -4120,
+ "msg": "Conditional order rejected"
+}

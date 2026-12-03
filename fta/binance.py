@@ -1,0 +1,594 @@
+"""Binance USDⓈ-M futures broker adapter (design doc 8, 7, 4).
+
+Market: Binance USDⓈ-M PERPETUAL FUTURES ONLY. Isolated margin only. 20x.
+One-way position mode. Stops trigger on MARK_PRICE, reduce-only / close-position.
+Trade permission only; NO withdrawals; IP whitelist recommended (doc 7).
+
+KEYS ARE PROVIDED LATER. Read from environment (never hardcoded, never in config,
+never in notes/logs/commits, never sent to agent code). Defaults to TESTNET.
+NOT verified against live Binance in this sandbox: verify exchange numbers
+(fees, maintenance margin, leverage brackets, filters) against current Binance
+docs AND testnet before any live trading (doc intro, 7). Fee/maintenance numbers
+fall back to Config defaults; runtime values from exchangeInfo/leverageBracket
+override them.
+
+Transport (`request`) is injectable so tests run without network/keys.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import time
+import uuid
+import urllib.parse
+import urllib.request
+from typing import Callable, Dict, List, Optional
+
+from .config import Config, SymbolInfo
+from .indicators import Candle
+from .risk import round_tick
+
+LIVE_BASE = "https://fapi.binance.com"
+TESTNET_BASE = "https://testnet.binancefuture.com"
+WS_LIVE = "wss://fstream.binance.com"
+WS_TESTNET = "wss://stream.binancefuture.com"
+
+RECV_WINDOW_MS = 5000
+
+# appended: prefix every clientAlgoId the bot creates; only manage OWN orders (or dedicated sub-account + trade-only keys)
+BOT_ORDER_PREFIX = "fta_"
+
+# ---------------- ALGO ORDER SERVICE (conditional orders; old /fapi/v1/order -> -4120) ----------------
+ALGO_TYPE = "CONDITIONAL"
+ALGO_ORDER = "/fapi/v1/algoOrder"                 # POST new / GET query / DELETE cancel
+OPEN_ALGO_ORDERS = "/fapi/v1/openAlgoOrders"      # GET open algo orders
+ALL_ALGO_ORDERS = "/fapi/v1/allAlgoOrders"        # GET historical algo orders
+CANCEL_ALL_ALGO_ORDERS = "/fapi/v1/algoOpenOrders"  # DELETE cancel-all algo; symbol required (weight-40 safe); NOT /allOpenAlgoOrders
+CONDITIONAL_TYPES = {"STOP_MARKET", "TAKE_PROFIT_MARKET", "STOP", "TAKE_PROFIT", "TRAILING_STOP_MARKET"}
+ALGO_UPDATE_EVENT = "ALGO_UPDATE"                 # user-data stream event for algo orders (renamed)
+STOP_TYPES = {"STOP_MARKET", "STOP", "STOP_LOSS", "STOP_LOSS_LIMIT", "TRAILING_STOP_MARKET"}
+# explicit algoStatus mapping (req 6). PROTECTED = order still working & would trigger to protect.
+ALGO_STATUS_PROTECTED = {"NEW", "WORKING", "PENDING", "ACCEPTED", "OPEN", "ACTIVE", "PARTIALLY_FILLED"}
+ALGO_STATUS_NON_PROTECTED = {"TRIGGERED", "FINISHED", "CANCELED", "CANCELLED", "REJECTED", "EXPIRED",
+                             "FAILED", "ERROR", "CLOSED", "FILLED", "COMPLETED", "DONE"}
+# field renames across regular <-> algo order payloads (req 5); normalize defensively
+ALGO_FIELD_ALIASES = {
+    "algoId": ("algoId", "orderId", "id"),
+    "clientAlgoId": ("clientAlgoId", "clientOrderId", "origClientOrderId", "newClientOrderId"),
+    "algoStatus": ("algoStatus", "status", "orderStatus"),
+    "algoType": ("algoType", "type_", "kind"),
+    "triggerPrice": ("triggerPrice", "stopPrice", "activatePrice"),
+    "workingType": ("workingType", "trigger", "triggerBy"),
+    "closePosition": ("closePosition", "closeAll"),
+    "reduceOnly": ("reduceOnly", "reduce_only"),
+}
+
+
+def _ensure_prefix(client_algo_id: str) -> str:
+    if not client_algo_id:
+        return BOT_ORDER_PREFIX + uuid.uuid4().hex[:12]
+    s = str(client_algo_id)
+    return s if s.startswith(BOT_ORDER_PREFIX) else BOT_ORDER_PREFIX + s
+
+
+def _is_own_order(o: dict) -> bool:
+    """Bot-created order? clientAlgoId/clientOrderId prefixed BOT_ORDER_PREFIX. Only these may be cancelled by bot."""
+    cid = _field(o, "clientAlgoId", "clientOrderId", "origClientOrderId", "newClientOrderId", default="") or ""
+    return str(cid).startswith(BOT_ORDER_PREFIX)
+
+
+def _field(o: dict, *names, default=None):
+    for n in names:
+        if n in o and o[n] is not None:
+            return o[n]
+    return default
+
+
+def _order_type(o: dict):
+    return (_field(o, "type", "orderType", "algoType", "kind", default="") or "").upper()
+
+
+def _order_side(o: dict):
+    return _field(o, "side", "orderSide", default="")
+
+
+def _is_stop(o: dict) -> bool:
+    return _order_type(o) in STOP_TYPES
+
+
+def _algo_status(o: dict) -> str:
+    return (_field(o, "algoStatus", "status", "orderStatus", default="") or "").upper()
+
+
+def _is_protected(o: dict) -> bool:
+    """FAIL CLOSED on status (req6). Protection = stop-type AND algoStatus EXPLICITLY in protected set.
+    TRIGGERED/FINISHED/CANCELED/REJECTED/EXPIRED, UNKNOWN, or EMPTY status -> NOT protected."""
+    st = _algo_status(o)
+    if st in ALGO_STATUS_NON_PROTECTED:
+        return False
+    if st not in ALGO_STATUS_PROTECTED:               # any status not explicitly protected -> unprotected
+        return False
+    return _order_type(o) in STOP_TYPES
+
+
+def normalize_algo_order(raw: dict) -> dict:
+    """Normalize renamed fields across algo-order payloads (req 5). Defensive; unknown preserved."""
+    if not isinstance(raw, dict):
+        return {}
+    out = dict(raw)
+    for canon, aliases in ALGO_FIELD_ALIASES.items():
+        if canon not in out or out.get(canon) is None:
+            v = _field(raw, *aliases)
+            if v is not None:
+                out[canon] = v
+    # inner order wrapper (some payloads nest under 'order'/'algoOrder')
+    inner = raw.get("order") or raw.get("algoOrder") or {}
+    if isinstance(inner, dict):
+        for canon, aliases in ALGO_FIELD_ALIASES.items():
+            if out.get(canon) is None:
+                v = _field(inner, *aliases)
+                if v is not None:
+                    out[canon] = v
+    return out
+
+
+def parse_algo_update(event: dict) -> dict:
+    """Parse user-data ALGO_UPDATE event (renamed fields). Returns normalized + event type."""
+    if not isinstance(event, dict):
+        return {}
+    et = event.get("e") or event.get("eventType") or event.get("type")
+    # payload may be nested
+    body = event.get("o") or event.get("algoOrder") or event.get("data") or event
+    n = normalize_algo_order(body if isinstance(body, dict) else {})
+    n["event_type"] = et; n["is_algo_update"] = (et == ALGO_UPDATE_EVENT)
+    return n
+
+
+def _default_request(method: str, url: str, headers: Optional[dict], body: Optional[bytes], timeout: float):
+    req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:    # noqa: S310
+        raw = resp.read().decode()
+        return json.loads(raw) if raw else {}
+
+
+class BinanceBroker:
+    """Broker protocol implementation. Construct with keys (or env). `cfg.testnet` selects endpoint."""
+
+    def __init__(self, cfg: Optional[Config] = None, api_key: Optional[str] = None, api_secret: Optional[str] = None,
+                 request: Optional[Callable] = None, timeout: float = 10.0):
+        self.cfg = cfg or Config()
+        key_env = self.cfg.api_key_env; sec_env = self.cfg.api_secret_env
+        self.api_key = api_key or os.environ.get(key_env, "")
+        self.api_secret = api_secret or os.environ.get(sec_env, "")
+        self.base = TESTNET_BASE if self.cfg.testnet else LIVE_BASE
+        self.ws_base = WS_TESTNET if self.cfg.testnet else WS_LIVE
+        self.request = request or _default_request
+        self.timeout = timeout
+        self._exchange_info_cache: Optional[dict] = None
+
+    # ---------------- transport / signing ----------------
+    def _signed(self, method: str, path: str, params: Optional[dict] = None) -> dict:
+        if not self.api_key or not self.api_secret:
+            raise RuntimeError("Binance API key/secret not provided (env "
+                               f"{self.cfg.api_key_env}/{self.cfg.api_secret_env}); keys supplied later")
+        params = dict(params or {})
+        params["timestamp"] = int(time.time() * 1000)
+        params["recvWindow"] = RECV_WINDOW_MS
+        query = urllib.parse.urlencode(params)
+        sig = hmac.new(self.api_secret.encode(), query.encode(), hashlib.sha256).hexdigest()
+        url = f"{self.base}{path}?{query}&signature={sig}"
+        headers = {"X-MBX-APIKEY": self.api_key, "Content-Type": "application/x-www-form-urlencoded"}
+        return self.request(method, url, headers, None, self.timeout)
+
+    def _public(self, path: str, params: Optional[dict] = None) -> dict:
+        q = urllib.parse.urlencode(params or {})
+        url = f"{self.base}{path}" + (f"?{q}" if q else "")
+        return self.request("GET", url, None, None, self.timeout)
+
+    # ---------------- exchange info, filters, leverage brackets (doc 2,3) ----------------
+    def exchange_info(self) -> dict:
+        if self._exchange_info_cache is None:
+            self._exchange_info_cache = self._public("/fapi/v1/exchangeInfo")
+        return self._exchange_info_cache
+
+    def _raw_symbol(self, symbol: str) -> Optional[dict]:
+        for s in self.exchange_info().get("symbols", []):
+            if s.get("symbol") == symbol:
+                return s
+        return None
+
+    def symbol_info(self, symbol: str) -> Optional[SymbolInfo]:
+        s = self._raw_symbol(symbol)
+        if not s:
+            return None
+        tick = step = min_qty = max_qty = 0.0; min_notional = self.cfg.min_notional
+        price_min = 0.0; price_max = float("inf")
+        for f in s.get("filters", []):
+            t = f.get("filterType")
+            if t == "PRICE_FILTER":
+                tick = float(f.get("tickSize", 0)); price_min = float(f.get("minPrice", 0)); price_max = float(f.get("maxPrice", "inf"))
+            elif t == "LOT_SIZE":
+                step = float(f.get("stepSize", 0)); min_qty = float(f.get("minQty", 0)); max_qty = float(f.get("maxQty", "inf"))
+            elif t in ("MIN_NOTIONAL", "NOTIONAL"):
+                min_notional = float(f.get("notional", f.get("minNotional", min_notional)))
+        return SymbolInfo(
+            symbol=symbol, min_notional=min_notional, lot_step=step or self.cfg.lot_step,
+            tick_size=tick or self.cfg.tick_size, min_qty=min_qty, max_qty=max_qty,
+            price_min=price_min, price_max=price_max, status=s.get("status", "TRADING"),
+            funding_interval_s=float(s.get("fundingIntervalHours", 8)) * 3600.0,
+        )
+
+    def symbol_info_for(self, symbol: str, planned_notional: Optional[float] = None) -> Optional[SymbolInfo]:
+        """SymbolInfo enriched with leverage-bracket data for planned notional (doc 2,3):
+        supports_leverage, maint_margin_rate, max_notional_for_leverage. Feed into risk.size_position(filters=...)."""
+        base = self.symbol_info(symbol)
+        if base is None:
+            return None
+        notional = planned_notional if planned_notional is not None else 0.0
+        supports = self.max_leverage_at_notional(symbol, notional) or base.supports_leverage
+        mmr = self.maint_margin_rate_at_notional(symbol, notional)
+        cap = float("inf")
+        for b in self.leverage_brackets(symbol):
+            if notional >= b.get("notionalFloor", 0):
+                # max notional still allowing `leverage`
+                if int(b.get("initialLeverage", 0)) >= self.cfg.leverage:
+                    cap = b.get("notionalCap", float("inf"))
+        from dataclasses import replace
+        return replace(base, supports_leverage=supports, maint_margin_rate=mmr, max_notional_for_leverage=cap)
+
+    def leverage_brackets(self, symbol: str) -> List[dict]:
+        """Read leverage brackets per symbol. Returns bracket list sorted by notional floor."""
+        try:
+            data = self._signed("GET", "/fapi/v1/leverageBracket", {"symbol": symbol})
+        except Exception:
+            return []
+        for entry in data if isinstance(data, list) else [data]:
+            if entry.get("symbol") == symbol:
+                return sorted(entry.get("brackets", []), key=lambda b: b.get("notionalFloor", 0))
+        return []
+
+    def max_leverage_at_notional(self, symbol: str, notional: float) -> int:
+        """Refuse coins that cannot do `cfg.leverage` at planned size (doc 2)."""
+        brackets = self.leverage_brackets(symbol)
+        if not brackets:
+            return 0
+        for b in brackets:
+            if notional >= b.get("notionalFloor", 0) and notional <= b.get("notionalCap", float("inf")):
+                return int(b.get("initialLeverage", 0))
+        return int(brackets[-1].get("initialLeverage", 0))
+
+    def maint_margin_rate_at_notional(self, symbol: str, notional: float) -> float:
+        brackets = self.leverage_brackets(symbol)
+        for b in brackets:
+            if notional >= b.get("notionalFloor", 0) and notional <= b.get("notionalCap", float("inf")):
+                return float(b.get("maintMarginRatio", self.cfg.maint_margin_rate))
+        return self.cfg.maint_margin_rate
+
+    def validate_symbol(self, symbol: str, planned_notional: Optional[float] = None) -> bool:
+        """Coins validated against exchangeInfo + leverage brackets before start (doc 3)."""
+        s = self._raw_symbol(symbol)
+        if not s or s.get("status") != "TRADING":
+            return False
+        if s.get("contractType") not in (None, "PERPETUAL"):
+            return False
+        if planned_notional is not None:
+            return self.max_leverage_at_notional(symbol, planned_notional) >= self.cfg.leverage
+        return True
+
+    # ---------------- margin mode / leverage / position mode (doc 8) ----------------
+    def set_isolated_leverage(self, symbol: str, leverage: int) -> bool:
+        try:
+            self._signed("POST", "/fapi/v1/marginType", {"symbol": symbol, "marginType": "ISOLATED"})
+        except Exception as e:
+            if "-4046" not in str(e):       # -4046: no need to change margin type (already isolated)
+                return False
+        try:
+            self._signed("POST", "/fapi/v1/leverage", {"symbol": symbol, "leverage": leverage})
+        except Exception:
+            return False
+        return True                          # exchange confirms by not erroring
+
+    def set_position_mode_one_way(self) -> bool:
+        try:
+            self._signed("POST", "/fapi/v1/positionSide/dual", {"dualSidePosition": "false"})
+        except Exception as e:
+            if "-4059" not in str(e):        # -4059: no need to change (already one-way)
+                return False
+        return True
+
+    # ---------------- order placement ----------------
+    def _order_side_for_reduce(self, side: str) -> str:
+        return "SELL" if side == "long" else "BUY"
+
+    def place_entry(self, symbol, side, qty, client_id, price=None) -> dict:
+        order_side = "BUY" if side == "long" else "SELL"
+        params = {"symbol": symbol, "side": order_side, "quantity": qty, "newClientOrderId": client_id}
+        if self.cfg.prefer_limit_entries and price is not None:
+            # marketable-limit: price to CROSS spread w/ slippage buffer, tick-rounded; partials handled upstream
+            sgn = 1 if order_side == "BUY" else -1
+            info = self.symbol_info(symbol); tick = info.tick_size if info else self.cfg.tick_size
+            px = price * (1 + sgn * max(self.cfg.slippage_pct, 0.0001))
+            px = round_tick(px, tick, "up" if sgn > 0 else "down")
+            params["type"] = "LIMIT"; params["price"] = px; params["timeInForce"] = "GTC"
+        else:
+            # market only when speed matters AND spread gate has passed (doc 8)
+            params["type"] = "MARKET"
+        resp = self._signed("POST", "/fapi/v1/order", params)
+        return {"qty": float(resp.get("executedQty", 0)), "order_id": resp.get("orderId"), "raw": resp}
+
+    # ---------------- ALGO ORDER SERVICE (conditional orders moved; old /fapi/v1/order rejects -4120) ----------------
+    # POST /fapi/v1/algoOrder algoType=CONDITIONAL. NOT verified live in sandbox; confirm exact field names vs docs.
+    def _place_algo(self, symbol, side, order_type, stop_price, client_algo_id,
+                    close_position=True, reduce_only=None, quantity=None, price=None, callback_rate=None) -> dict:
+        client_algo_id = _ensure_prefix(client_algo_id)
+        params = {"algoType": ALGO_TYPE, "symbol": symbol, "side": self._order_side_for_reduce(side),
+                  "type": order_type, "stopPrice": stop_price, "workingType": self.cfg.stop_trigger,
+                  "positionSide": "BOTH", "clientAlgoId": client_algo_id}
+        if close_position:
+            params["closePosition"] = "true"                 # close-position; don't also require quantity
+        else:
+            params["reduceOnly"] = "true" if reduce_only is None else ("true" if reduce_only else "false")
+            if quantity is not None:
+                params["quantity"] = quantity
+        if price is not None:
+            params["price"] = price                           # STOP / TAKE_PROFIT (limit) variants
+        if callback_rate is not None:
+            params["callbackRate"] = callback_rate            # TRAILING_STOP_MARKET
+        return self._signed("POST", ALGO_ORDER, params)
+
+    def place_stop(self, symbol, side, stop_price, client_id) -> bool:
+        """Conditional STOP_MARKET via ALGO ORDER service. MARK_PRICE trigger. close-position/reduce-only.
+        Retry uses SAME idempotent client algo id. CONFIRM by querying the ALGO order (not regular order endpoint)."""
+        try:
+            cid = _ensure_prefix(client_id)
+            resp = self._place_algo(symbol, side, self.cfg.stop_order_type, stop_price, cid, close_position=True)
+            algo_id = resp.get("algoId") or resp.get("orderId")
+            if algo_id is None and resp.get("clientAlgoId") is None and resp.get("clientOrderId") is None:
+                return False
+            # requirement 2: confirm stop by querying the algo order (with prefixed clientAlgoId)
+            return self.query_algo_order(algo_id=algo_id, client_algo_id=cid, symbol=symbol)["ok"]
+        except Exception:
+            return False
+
+    def place_take_profit(self, symbol, side, price, client_id) -> bool:
+        """Conditional TAKE_PROFIT_MARKET via ALGO ORDER service. MARK_PRICE. close-position. Confirm algo order."""
+        try:
+            cid = _ensure_prefix(client_id)
+            resp = self._place_algo(symbol, side, self.cfg.take_profit_order_type, price, cid, close_position=True)
+            algo_id = resp.get("algoId") or resp.get("orderId")
+            if algo_id is None and resp.get("clientAlgoId") is None and resp.get("clientOrderId") is None:
+                return False
+            return self.query_algo_order(algo_id=algo_id, client_algo_id=cid, symbol=symbol)["ok"]
+        except Exception:
+            return False
+
+    def query_algo_order(self, algo_id=None, client_algo_id=None, symbol=None) -> dict:
+        """Query Algo Order GET /fapi/v1/algoOrder (NOT regular order endpoint). Returns {ok, raw, status}."""
+        params = {}
+        if algo_id is not None:
+            params["algoId"] = algo_id
+        if client_algo_id is not None:
+            params["clientAlgoId"] = client_algo_id
+        if symbol is not None:
+            params["symbol"] = symbol
+        try:
+            raw = self._signed("GET", ALGO_ORDER, params)
+            n = normalize_algo_order(raw)
+            status = _algo_status(n)
+            # explicit status map (req6); TRIGGERED/FINISHED not protected; not rejected; exists
+            ok = bool(n) and status in ALGO_STATUS_PROTECTED and status not in ALGO_STATUS_NON_PROTECTED
+            return {"ok": ok, "raw": raw, "status": status}
+        except Exception:
+            return {"ok": False, "raw": {}, "status": ""}
+
+    def open_algo_orders(self, symbol) -> list:
+        """GET /fapi/v1/openAlgoOrders PER SYMBOL (symbol REQUIRED; weight 40; don't query without symbol)."""
+        try:
+            return self._signed("GET", OPEN_ALGO_ORDERS, {"symbol": symbol})
+        except Exception:
+            return []
+
+    def historical_algo_orders(self, symbol=None, **kw) -> list:
+        """GET /fapi/v1/allAlgoOrders (historical algo orders)."""
+        params = {"symbol": symbol, **kw} if symbol else kw
+        try:
+            return self._signed("GET", ALL_ALGO_ORDERS, params)
+        except Exception:
+            return []
+
+    def cancel_algo_order(self, symbol, algo_id=None, client_algo_id=None) -> bool:
+        """DELETE /fapi/v1/algoOrder."""
+        params = {"symbol": symbol}
+        if algo_id is not None:
+            params["algoId"] = algo_id
+        if client_algo_id is not None:
+            params["clientAlgoId"] = client_algo_id
+        try:
+            self._signed("DELETE", ALGO_ORDER, params); return True
+        except Exception:
+            return False
+
+    def cancel_own_algo_orders(self, symbol, prefix=None) -> None:
+        """Cancel ONLY bot-owned algo orders (clientAlgoId prefixed); never manual orders. Individual DELETEs."""
+        prefix = prefix or BOT_ORDER_PREFIX
+        try:
+            for o in self.open_algo_orders(symbol):
+                cid = _field(o, "clientAlgoId", "clientOrderId", default="") or ""
+                if str(cid).startswith(prefix):
+                    self.cancel_algo_order(symbol, algo_id=_field(o, "algoId", "orderId"), client_algo_id=cid)
+        except Exception:
+            pass
+
+    def cancel_all_algo_orders(self, symbol) -> None:
+        """DELETE /fapi/v1/algoOpenOrders (cancel ALL open algo orders for symbol; symbol REQUIRED).
+        NOTE appended req3: prefer cancel_own_algo_orders so manual orders aren't touched; or dedicated sub-account."""
+        try:
+            self._signed("DELETE", CANCEL_ALL_ALGO_ORDERS, {"symbol": symbol})
+        except Exception:
+            pass
+
+    def replace_stop(self, symbol, side, stop_price, client_id) -> bool:
+        """update_stop (TIGHTEN only): cancel/replace via ALGO endpoints; NEVER leave a gap with no stop.
+        Place NEW algo stop FIRST, verify it, THEN cancel old algo stops (keep at least one stop active)."""
+        if not self.place_stop(symbol, side, stop_price, client_id):       # new stop confirmed before touching old
+            return False
+        try:
+            for o in self.open_algo_orders(symbol):
+                if not _is_stop(o):
+                    continue
+                if _order_side(o) != self._order_side_for_reduce(side):
+                    continue
+                oid = _field(o, "algoId", "orderId"); cid = _field(o, "clientAlgoId", "clientOrderId")
+                if cid == client_id or oid == client_id:
+                    continue                                                # keep just-placed
+                self.cancel_algo_order(symbol, algo_id=oid, client_algo_id=cid)
+        except Exception:
+            pass
+        return True
+
+    def cancel_order(self, symbol, client_id) -> bool:
+        """Cancel regular order (fallback); conditional orders use cancel_algo_order."""
+        try:
+            self._signed("DELETE", "/fapi/v1/order", {"symbol": symbol, "origClientOrderId": client_id}); return True
+        except Exception:
+            return False
+
+    def cancel_all_orders(self, symbol) -> None:
+        """Cancel ALL regular orders AND ALL algo orders for symbol (no gap left)."""
+        try:
+            self._signed("DELETE", "/fapi/v1/allOpenOrders", {"symbol": symbol})
+        except Exception:
+            pass
+        self.cancel_all_algo_orders(symbol)
+
+    def flatten(self, symbol) -> None:
+        """Close the position FIRST (market reduce-only) even if cancels fail; cancel leftovers AFTER;
+        then cancel all algo orders so no stale close-position order survives. Emergency (doc 8,11; req2/4)."""
+        # 1) close position regardless of cancel success
+        try:
+            for p in self.open_positions():
+                if p["symbol"] != symbol or p.get("qty", 0) == 0:
+                    continue
+                side = self._order_side_for_reduce(p["side"])
+                try:
+                    self._signed("POST", "/fapi/v1/order",
+                                 {"symbol": symbol, "side": side, "type": "MARKET",
+                                  "quantity": abs(p["qty"]), "reduceOnly": "true",
+                                  "newClientOrderId": "flatten-" + hashlib.md5(str(time.time()).encode()).hexdigest()[:10]})
+                except Exception:
+                    pass                                  # keep trying to cancel; close attempted regardless
+        except Exception:
+            pass
+        # 2) cancel leftovers (regular + algo) AFTER closing
+        self.cancel_all_orders(symbol)
+        # 3) after any close, cancel all algo orders for symbol
+        self.cancel_all_algo_orders(symbol)
+
+    def on_position_closed(self, symbol) -> None:
+        """After ANY position closes (stop, TP, flatten, manual): cancel all algo orders for symbol (req4);
+        no stale close-position order survives."""
+        self.cancel_all_orders(symbol)
+
+    # ---------------- reconciliation data (doc 8, 11) ----------------
+    def open_positions(self) -> list:
+        try:
+            data = self._signed("GET", "/fapi/v2/positionRisk")
+        except Exception:
+            return []
+        out = []
+        for p in data:
+            amt = float(p.get("positionAmt", 0))
+            if amt == 0:
+                continue
+            sym = p.get("symbol")
+            side = "long" if amt > 0 else "short"
+            has_stop = self._has_stop(sym, side)
+            out.append({"symbol": sym, "side": side, "qty": amt, "margin": float(p.get("isolatedWallet", 0)) or float(p.get("initialMargin", 0)),
+                        "entry": float(p.get("entryPrice", 0)), "has_stop": has_stop, "mark_price": float(p.get("markPrice", 0))})
+        return out
+
+    def _has_stop(self, symbol: str, side: str) -> bool:
+        """Protected = regular stop OR algo-conditional stop (regular + algo open orders); not mistaken for orphan.
+        TRIGGERED/FINISHED etc NOT protected (req6)."""
+        try:
+            for o in self.open_orders():
+                if _field(o, "symbol") == symbol and _is_protected(o):
+                    return True
+        except Exception:
+            pass
+        try:
+            for o in self.open_algo_orders(symbol):
+                if _is_protected(o):
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def open_orders(self) -> list:
+        """REGULAR open orders (non-algo)."""
+        try:
+            return self._signed("GET", "/fapi/v1/openOrders")
+        except Exception:
+            return []
+
+    def reconciliation_snapshot(self, symbols=None) -> dict:
+        """Fetch positions + REGULAR open orders + ALGO open orders (req3). openAlgoOrders queried PER SYMBOL (req5)."""
+        positions = self.open_positions()
+        syms = list(symbols or []) + [p["symbol"] for p in positions]
+        algo = []
+        for sym in set(syms):
+            if sym:
+                algo.extend(self.open_algo_orders(sym))
+        return {"positions": positions, "open_orders": self.open_orders(), "open_algo_orders": algo}
+
+    def balances(self) -> dict:
+        try:
+            data = self._signed("GET", "/fapi/v2/balance")
+            return {b.get("asset"): float(b.get("availableBalance", b.get("balance", 0))) for b in data}
+        except Exception:
+            return {}
+
+    # ---------------- funding / spread / depth (doc 4) ----------------
+    def funding(self, symbol: str) -> dict:
+        try:
+            d = self._public("/fapi/v1/premiumIndex", {"symbol": symbol})
+            return {"funding_rate": float(d.get("lastFundingRate", 0)),
+                    "next_funding_time_ms": int(d.get("nextFundingTime", 0)),
+                    "mark_price": float(d.get("markPrice", 0))}
+        except Exception:
+            return {"funding_rate": 0.0, "next_funding_time_ms": 0, "mark_price": 0.0}
+
+    def book_ticker(self, symbol: str) -> dict:
+        d = self._public("/fapi/v1/ticker/bookTicker", {"symbol": symbol})
+        bid = float(d.get("bidPrice", 0)); ask = float(d.get("askPrice", 0))
+        mid = (bid + ask) / 2 if bid and ask else 0.0
+        spread_pct = (ask - bid) / mid if mid else float("inf")
+        return {"bid": bid, "ask": ask, "spread_pct": spread_pct,
+                "bid_qty": float(d.get("bidQty", 0)), "ask_qty": float(d.get("askQty", 0))}
+
+    def order_book_depth_usd(self, symbol: str, levels: int = 5) -> float:
+        try:
+            d = self._public("/fapi/v1/depth", {"symbol": symbol, "limit": levels})
+            bid_usd = sum(float(p) * float(q) for p, q in d.get("bids", [])[:levels])
+            ask_usd = sum(float(p) * float(q) for p, q in d.get("asks", [])[:levels])
+            return min(bid_usd, ask_usd)
+        except Exception:
+            return 0.0
+
+    # ---------------- historical klines (REST gap fill; doc 4) ----------------
+    def rest_klines(self, symbol: str, interval: str = "1m", start: Optional[int] = None,
+                    end: Optional[int] = None, limit: int = 1000) -> List[Candle]:
+        """REST klines. start/end in SECONDS (converted to ms). Closed candles; respect rate limits upstream."""
+        params = {"symbol": symbol, "interval": interval, "limit": min(limit, 1000)}
+        if start is not None:
+            params["startTime"] = int(start * 1000)
+        if end is not None:
+            params["endTime"] = int(end * 1000)
+        data = self._public("/fapi/v1/klines", params)
+        out = []
+        for k in data:
+            out.append(Candle(t=int(k[0]) // 1000, o=float(k[1]), h=float(k[2]), l=float(k[3]),
+                              c=float(k[4]), v=float(k[5])))
+        return out

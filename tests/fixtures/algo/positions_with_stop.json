@@ -1,0 +1,11 @@
+[
+ {
+  "symbol": "BTCUSDT",
+  "positionAmt": "1.0",
+  "entryPrice": "100.0",
+  "markPrice": "100.5",
+  "isolatedWallet": "5.0",
+  "initialMargin": "5.0",
+  "side": "long"
+ }
+]

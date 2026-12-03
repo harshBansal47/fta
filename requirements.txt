@@ -1,0 +1,6 @@
+pytest>=8
+PyYAML>=6
+# optional, scaffolds not verified in sandbox:
+fastapi>=0.110
+uvicorn>=0.29
+# anthropic API is called via stdlib urllib in fta.llm; no SDK strictly required
