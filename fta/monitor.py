@@ -53,6 +53,8 @@ class MonitorResult:
     reason: str = ""
     escalate: bool = False    # ambiguous -> ask agent; agent can't widen/cancel protection
     notes_for_log: str = ""
+    block_entries: bool = False   # req6: stale_data/ws_down -> alert + block NEW entries first (not immediate market close)
+    alert: bool = False
 
 
 def _fee_breakeven_pad(pos: Position, cfg: Config) -> float:
@@ -66,12 +68,16 @@ def monitor(pos: Position, price: float, f5, ctx: MarketCtx, cfg: Config, now: f
     """Evaluate one open position on a (closed-candle) update + live price. Stop only ever tightens."""
     sgn = pos.sgn()
     # ---- emergency exits (execution + risk, NOT agent) ----
-    if ctx.now - ctx.last_candle_close_ts > cfg.max_data_age_s:
-        return MonitorResult("exit", reason="stale_data")
-    if not ctx.ws_healthy:
-        return MonitorResult("exit", reason="ws_down_emergency")
-    if now - ctx.last_candle_close_ts > cfg.ws_max_reconnect_gap_s and not ctx.ws_healthy:
-        return MonitorResult("exit", reason="ws_gap_emergency")
+    # req6: apply ws_max_reconnect_gap_s GRACE before closing at market; stale_data/ws_down first ALERT + BLOCK entries.
+    age = max(0.0, ctx.now - ctx.last_candle_close_ts)
+    data_stale = age > cfg.max_data_age_s
+    ws_down = not ctx.ws_healthy
+    if data_stale or ws_down:
+        # after grace window -> emergency close at market; before grace -> alert + block NEW entries (hold own)
+        if age > cfg.ws_max_reconnect_gap_s or (ws_down and (now - ctx.last_candle_close_ts) > cfg.ws_max_reconnect_gap_s):
+            return MonitorResult("exit", reason="ws_gap_emergency" if ws_down else "stale_data", alert=True)
+        return MonitorResult("hold", reason="stale_data" if data_stale else "ws_down",
+                             block_entries=True, alert=True)   # alert + block entries first; own still protected
     if state is not None:
         if state.kill_switch or cfg.kill_switch:
             return MonitorResult("exit", reason="kill_switch")
@@ -115,7 +121,8 @@ def monitor(pos: Position, price: float, f5, ctx: MarketCtx, cfg: Config, now: f
         be = pos.entry + sgn * pad                       # breakeven + fees
         if not pos.stop_at_breakeven:
             if (pos.side == "long" and be > pos.stop) or (pos.side == "short" and be < pos.stop):
-                new_stop = be; reason = "breakeven_plus_fees"; pos.stop_at_breakeven = True
+                # RETURN INTENT only; do NOT set stop_at_breakeven or move stop here (req5). Caller commits on update_stop=True.
+                new_stop = be; reason = "breakeven_plus_fees"
         # trail by ATR multiple after breakeven, only tightening
         atr5 = (f5.atr if f5 is not None else pos.atr5)
         trail_ref = pos.high_water if pos.high_water is not None else price

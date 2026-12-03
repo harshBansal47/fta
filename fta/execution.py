@@ -267,9 +267,18 @@ class ExecutionService:
         if replace is not None:
             if self._retry(replace, symbol, side, new_stop, cid):
                 return True
+            # new stop NOT placed; if OLD stop still protecting -> KEEP it + retry later; flatten only if no stop
+            if self._has_stop(symbol, side):
+                self.log(f"update_stop: new stop failed but old still protecting {symbol}; keep + retry later")
+                return False
+            self.log("update_stop: no protective stop -> flattening"); self.flatten(symbol); return False
         # fallback (no atomic replace): place NEW stop FIRST, verify, THEN cancel ONLY the old order (no gap)
         if not self._retry(self.b.place_stop, symbol, side, new_stop, cid):
-            self.log("STOP RE-PLACE FAILED -> flattening"); self.flatten(symbol); return False
+            # new failed; KEEP old if still protecting; flatten ONLY if no protective stop exists (req4)
+            if self._has_stop(symbol, side):
+                self.log(f"update_stop: re-place failed but old still protecting {symbol}; keep + retry later")
+                return False
+            self.log("update_stop: no protective stop -> flattening"); self.flatten(symbol); return False
         # cancel ONLY old order, not everything (new stop must stay active); on_position_closed NOT called on success
         if old_client_id is not None:
             for name in ("cancel_algo_order", "cancel_order"):
@@ -349,6 +358,25 @@ class ExecutionService:
         except Exception:
             pass
         return own
+
+    def _has_stop(self, symbol: str, side: str = "long") -> bool:
+        """Is there a currently protective stop on symbol (regular or algo, working status; own or any)?"""
+        try:
+            regular = self.b.open_orders() if hasattr(self.b, "open_orders") else []
+        except Exception:
+            regular = []
+        try:
+            algo = self.b.open_algo_orders(symbol) if hasattr(self.b, "open_algo_orders") else []
+        except Exception:
+            algo = []
+        if any(_order_is_stop(o) and _osym(o) == symbol for o in regular):
+            return True
+        if any(_order_is_stop(o) for o in algo):
+            return True
+        try:
+            return bool(self.b.open_positions()) and any(p["symbol"] == symbol and p.get("has_stop") for p in self.b.open_positions())
+        except Exception:
+            return False
 
     def _position_protected(self, p) -> bool:
         sym = p["symbol"]

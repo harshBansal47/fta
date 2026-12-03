@@ -45,21 +45,80 @@ class BacktestMetrics:
     total_fees: float = 0.0
     total_funding: float = 0.0
     positive_after_cost_expectancy: bool = False
+    exits_by_reason: dict = field(default_factory=dict)      # req7: exits by reason
+    invalidation_exits: int = 0                              # req7
+    invalidation_within_5min: int = 0                        # req7: invalidation exits within 5 min of entry
 
     def to_dict(self):
         return self.__dict__.copy()
 
 
-def _frames_at(window_1m: List[Candle], cfg: Config) -> dict:
-    tables = all_timeframes(window_1m)
-    frames = {}
+def _precompute(candles_1m: List[Candle], cfg: Config) -> dict:
+    """REQ1: resample ONCE for whole history; compute per-timeframe indicator series ONCE.
+    Each entry: (closed_ts, Frame). At each 1m step we pick only CLOSED higher-TF bars."""
+    tables = all_timeframes(candles_1m)
+    series = {}
     for tf in ("1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w"):
-        tbl = warmup(tables.get(tf, []), cfg.warmup_candles)
-        frames[tf] = compute_frame(tbl, warmup=cfg.warmup_candles) if tbl else None
-        if frames[tf] is None and tables.get(tf):
-            # compute_frame applies its own warmup gate; try full table
-            frames[tf] = compute_frame(tables[tf], warmup=cfg.warmup_candles)
-    return frames
+        tbl = tables.get(tf, []); sec = TIMEFRAME_SECONDS[tf]
+        series[tf] = _frames_for_table(tbl, sec, cfg.warmup_candles)   # computed ONCE; O(n)
+    return series
+
+
+def _frames_for_table(tbl, sec: int, warmup: int):
+    """REQ1: compute per-timeframe indicator series ONCE (O(n)). Returns [(closed_ts, Frame)]. Closed-only."""
+    from .indicators import ema, rsi, atr, adx, macd, rel_volume, vwap, Frame, WARMUP
+    if not tbl:
+        return []
+    h = [x.h for x in tbl]; l = [x.l for x in tbl]; c = [x.c for x in tbl]; v = [x.v for x in tbl]
+    e20 = ema(c, 20); e50 = ema(c, 50); r = rsi(c); a = atr(h, l, c); ad = adx(h, l, c)
+    m = macd(c); rv = rel_volume(v); vw = vwap(tbl)
+    warm = max(warmup, WARMUP); n_swing = 10; out = []; w = warmup
+    atr_win = warm if warm else 100
+    for k in range(len(tbl)):
+        if k + 1 < warm + 5:
+            out.append((tbl[k].t + sec, None)); continue
+        cur_atr = a[k]
+        denom = sum(a[max(0, k - atr_win + 1):k + 1]) / min(atr_win, k + 1)
+        if denom == 0:
+            atr_ratio = float("inf") if cur_atr > 0 else 1.0
+        else:
+            atr_ratio = cur_atr / denom
+        n = min(n_swing, k + 1)
+        out.append((tbl[k].t + sec, Frame(
+            c[k], h[k], l[k], h[k - 1] if k >= 1 else h[k], l[k - 1] if k >= 1 else l[k],
+            e20[k], e50[k], r[k], r[k - 1] if k >= 1 else r[k],
+            ad[k], cur_atr, atr_ratio, m.hist[k], m.hist[k - 1] if k >= 1 else m.hist[k], rv[k],
+            min(l[k - n + 1:k + 1]), max(h[k - n + 1:k + 1]),
+            macd=m.line[k], macd_signal=m.signal[k], vwap=vw[k],
+            hist_prev2=m.hist[k - 2] if k >= 2 else m.hist[k], rsi_prev2=r[k - 2] if k >= 2 else r[k])))
+    return out
+
+
+def _latest_closed(arr, cur_ts: int):
+    """Latest frame whose bar has CLOSED (closed_ts <= cur_ts). NO lookahead (req1). bisect (O(log n))."""
+    import bisect
+    i = bisect.bisect_right(arr, cur_ts, key=lambda x: x[0])
+    for j in range(i - 1, -1, -1):
+        if arr[j][1] is not None:
+            return arr[j][1]
+    return None
+
+
+def _frames_at_ts(series: dict, cur_ts: int) -> dict:
+    return {tf: _latest_closed(series.get(tf, []), cur_ts) for tf in series}
+
+
+def _discrete_funding(opened_ts: float, now_ts: float, rate: float, notional: float, sgn: int, interval_s: float) -> float:
+    """REQ7 discrete funding settlements at interval boundaries; not continuous accrual.
+    Binance: positive funding -> longs PAY. cost positive=cost. Counts settlements after opened_ts, <= now_ts."""
+    if interval_s <= 0:
+        return 0.0
+    # first settlement strictly after opened_ts, then every interval
+    first = (int(opened_ts // interval_s) + 1) * interval_s
+    if first > now_ts:
+        return 0.0
+    n = int((now_ts - first) // interval_s) + 1
+    return n * rate * notional * sgn
 
 
 def _backtest_symbol(symbol: str, candles_1m: List[Candle], cfg: Config, *,
@@ -69,70 +128,76 @@ def _backtest_symbol(symbol: str, candles_1m: List[Candle], cfg: Config, *,
     slip = cfg.slippage_pct if slippage_pct is None else slippage_pct
     candles = sorted(candles_1m, key=lambda c: c.t)
     end = len(candles) if end_idx is None else end_idx
-    trades: List[TradeRecord] = []
-    candidates = 0
-    state = RiskState()
+    trades: List[TradeRecord] = []; candidates = 0
+    state = RiskState()                                   # req7: daily loss + streak + cooldowns run
     pos: Optional[Position] = None
+    series = _precompute(candles, cfg)                    # REQ1: compute once
     i = max(start_idx, cfg.warmup_candles + 5)
     min_window = max(cfg.warmup_candles + 5, 4 * (TIMEFRAME_SECONDS["1h"] // 60) + cfg.warmup_candles)
 
     while i < end:
-        c = candles[i]
-        window = candles[max(0, i - 1500):i + 1]
-        frames = _frames_at(window, cfg)
-        ctx = MarketCtx(now=c.t + 60, last_candle_close_ts=c.t + 60, spread_pct=spread_pct,
+        c = candles[i]; cur_ts = c.t + 60
+        frames = _frames_at_ts(series, cur_ts)            # only CLOSED bars
+        ctx = MarketCtx(now=cur_ts, last_candle_close_ts=cur_ts, spread_pct=spread_pct,
                         funding_rate=funding_rate, secs_to_funding=funding_interval_s - (c.t % funding_interval_s),
                         book_depth_usd=float("inf"), ws_healthy=True, no_gaps=True)
+        state.symbols_in_cooldown = {k: v for k, v in state.symbols_in_cooldown.items() if v > cur_ts}
 
         if pos is None:
-            if len(window) >= min_window and all(frames.get(k) for k in ("1m", "5m", "15m", "1h", "4h")):
+            if i + 1 < end and i >= min_window and all(frames.get(k) for k in ("1m", "5m", "15m", "1h", "4h")):
                 cand = evaluate(symbol, frames, ctx, state, cfg)
                 if not isinstance(cand, str):
-                    candidates += 1
-                    sgn = 1 if cand.side == "long" else -1
-                    # entry fill: crossed spread + slippage; taker fee on notional
-                    entry_fill = cand.entry * (1 + sgn * (spread_pct / 2 + slip))
+                    candidates += 1; sgn = 1 if cand.side == "long" else -1
+                    # REQ7: fill entries at NEXT candle's OPEN (not cand.entry); crossed spread + slippage; taker fee
+                    nxt = candles[i + 1]
+                    entry_fill = nxt.o * (1 + sgn * (spread_pct / 2 + slip))
                     fee_in = entry_fill * cand.sizing.qty * cfg.taker_fee
                     pos = Position(symbol=symbol, side=cand.side, entry=entry_fill, stop=cand.stop,
                                    target=cand.target, qty=cand.sizing.qty, margin=cand.sizing.margin,
-                                   opened_ts=c.t, initial_stop_distance=abs(cand.entry - cand.stop),
+                                   opened_ts=nxt.t, initial_stop_distance=abs(cand.entry - cand.stop),
                                    stop_path=[cand.stop], skill_version=cfg.skill_version)
-                    pos._entry_fee = fee_in  # type: ignore
-                    pos._funding = 0.0       # type: ignore
-            i += 1
-            continue
+                    pos._entry_fee = fee_in; pos._funding = 0.0     # type: ignore
+                    state.positions.append({"symbol": symbol, "side": cand.side, "margin": cand.sizing.margin, "risk_usd": cand.sizing.risk_usd})
+            i += 1; continue
 
-        # manage open position on each closed 1m
-        price = c.c
-        sgn = 1 if pos.side == "long" else -1
+        price = c.c; sgn = 1 if pos.side == "long" else -1
         liq = liquidation_price(pos.entry, pos.side, cfg)
-        # funding accrues per interval on notional
-        elapsed_funding = (c.t - pos.opened_ts) / funding_interval_s
-        # Binance: positive funding -> longs PAY, shorts receive. _funding = cost (positive=cost).
-        pos._funding = elapsed_funding * funding_rate * pos.qty * pos.entry * sgn  # type: ignore
+        notional = pos.qty * pos.entry
+        pos._funding = _discrete_funding(pos.opened_ts, c.t, funding_rate, notional, sgn, funding_interval_s)  # req7 discrete
 
         exit_price = None; reason = ""
-        # 1) liquidation first (mark price adverse beyond liq)
         if (pos.side == "long" and c.l <= liq) or (pos.side == "short" and c.h >= liq):
             exit_price = liq; reason = "liquidated"
         else:
-            # 2) exchange-side mark-price stop (intrabar adverse extreme)
             if (pos.side == "long" and c.l <= pos.stop) or (pos.side == "short" and c.h >= pos.stop):
-                exit_price = pos.stop * (1 - sgn * slip); reason = "stop"   # stops can slip
-            # 3) take profit
+                exit_price = pos.stop * (1 - sgn * slip); reason = "stop"
             elif (pos.side == "long" and c.h >= pos.target) or (pos.side == "short" and c.l <= pos.target):
                 exit_price = pos.target; reason = "target"
             else:
-                # 4) rule-engine monitoring: trailing / breakeven / time / invalidation
-                mr = monitor(pos, price, frames.get("5m"), ctx, cfg, now=c.t, state=state)
+                mr = monitor(pos, price, frames.get("5m"), ctx, cfg, now=c.t, state=state)   # req5 intent; backtest commits
                 if mr.action == "tighten_stop" and mr.new_stop is not None:
-                    pos.stop = mr.new_stop; pos.stop_path.append(mr.new_stop)
+                    pos.stop = mr.new_stop; pos.stop_path.append(mr.new_stop)               # commit (simulated update_stop=True)
+                    pos.stop_at_breakeven = pos.stop_at_breakeven or mr.reason == "breakeven_plus_fees"
                 elif mr.action == "exit":
                     exit_price = price; reason = mr.reason
 
         if exit_price is not None:
-            trades.append(_close(symbol, pos, exit_price, reason, c.t, cfg, slip))
-            state.consecutive_losses = state.consecutive_losses + 1 if trades[-1].pnl_usd < 0 else 0
+            tr = _close(symbol, pos, exit_price, reason, c.t, cfg, slip)
+            trades.append(tr)
+            # req7: update state so daily-loss + streak + cooldowns run
+            state.realized_pnl_today += tr.pnl_usd
+            for j, p in enumerate(state.positions):
+                if p["symbol"] == symbol:
+                    state.positions.pop(j); break
+            if tr.pnl_usd < 0:
+                state.consecutive_losses += 1
+                if state.consecutive_losses >= cfg.max_consecutive_losses:
+                    until = c.t + cfg.cooldown_after_losses_min * 60
+                    state.symbols_in_cooldown[symbol] = until; state.cooldown_until = until
+            else:
+                state.consecutive_losses = 0
+            if state.realized_pnl_today <= -cfg.daily_loss_limit_pct * cfg.total_capital:
+                state.kill_switch = True
             pos = None
         i += 1
 
@@ -176,6 +241,15 @@ def compute_metrics(trades: List[TradeRecord], candidates: int, span_days: float
     for p in pnls:
         streak = streak + 1 if p < 0 else 0; best = max(best, streak)
     m.longest_losing_streak = best
+    # req7: exits by reason + invalidation-within-5-min count
+    eb = {}; inv = 0; inv5 = 0
+    for t in trades:
+        eb[t.reason] = eb.get(t.reason, 0) + 1
+        if t.reason == "invalidation_structure_break":
+            inv += 1
+            if (t.closed_ts - t.opened_ts) <= 300:           # within 5 minutes of entry
+                inv5 += 1
+    m.exits_by_reason = eb; m.invalidation_exits = inv; m.invalidation_within_5min = inv5
     return m
 
 

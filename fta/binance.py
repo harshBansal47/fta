@@ -324,7 +324,7 @@ class BinanceBroker:
                     close_position=True, reduce_only=None, quantity=None, price=None, callback_rate=None) -> dict:
         client_algo_id = _ensure_prefix(client_algo_id)
         params = {"algoType": ALGO_TYPE, "symbol": symbol, "side": self._order_side_for_reduce(side),
-                  "type": order_type, "stopPrice": stop_price, "workingType": self.cfg.stop_trigger,
+                  "type": order_type, "triggerPrice": stop_price, "workingType": self.cfg.stop_trigger,
                   "positionSide": "BOTH", "clientAlgoId": client_algo_id}
         if close_position:
             params["closePosition"] = "true"                 # close-position; don't also require quantity
@@ -371,8 +371,7 @@ class BinanceBroker:
             params["algoId"] = algo_id
         if client_algo_id is not None:
             params["clientAlgoId"] = client_algo_id
-        if symbol is not None:
-            params["symbol"] = symbol
+        # GET /fapi/v1/algoOrder takes algoId or clientAlgoId; NO symbol param in docs
         try:
             raw = self._signed("GET", ALGO_ORDER, params)
             n = normalize_algo_order(raw)

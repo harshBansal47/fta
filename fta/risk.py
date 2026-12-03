@@ -25,6 +25,7 @@ class RiskState:
     api_budget_exhausted: bool = False
     positions: list = field(default_factory=list)   # [{"side","margin","symbol","risk_usd"...}]
     symbols_in_cooldown: dict = field(default_factory=dict)  # symbol -> until_ts
+    cooldown_until: float = 0.0                       # bot-wide loss-streak cooldown; resumable after; req3
     day_start_capital: Optional[float] = None
     halted: bool = False                            # unexpected mismatch -> halt entries + alert
 
@@ -132,12 +133,22 @@ def size_position(entry: float, stop: float, side: str, cfg: Config,
 
 
 def recheck_stop(entry: float, new_stop: float, side: str, cfg: Config,
-                 maint_margin_rate: Optional[float] = None) -> Optional[str]:
-    """Re-validate a (tighter) stop after agent input / trailing. Tightening only reduces risk,
-    but we still reject wrong-side stops. A tightened stop must still sit inside liquidation."""
-    if (side == "long" and new_stop >= entry) or (side == "short" and new_stop <= entry):
-        return "stop_wrong_side"
-    # a stop tighter than entry (breakeven/trail) is always inside the cap; only reject widening past cap.
+                 maint_margin_rate: Optional[float] = None, price: Optional[float] = None,
+                 management: bool = False) -> Optional[str]:
+    """Re-validate a (tighter) stop after agent input / trailing. Tightening only reduces risk.
+    req8: for MANAGEMENT, compare against CURRENT PRICE, not entry; breakeven-plus stops are ACCEPTED.
+    - wrong-side rejection: for `enter`, stop must be on losing side of ENTRY; for management, stop must
+      not cross current PRICE; breakeven+ (long stop >= entry, short stop <= entry) is valid.
+    - UI-cap + liquidation checks apply only to the LOSING side of entry."""
+    if price is not None:
+        # management: reject only if stop would cross current price
+        if (side == "long" and new_stop >= price) or (side == "short" and new_stop <= price):
+            return "stop_wrong_side"
+    elif not management:
+        # entry validation: stop on losing side of entry
+        if (side == "long" and new_stop >= entry) or (side == "short" and new_stop <= entry):
+            return "stop_wrong_side"
+    # else (management without price): breakeven-plus accepted; no entry-side rejection
     dist = abs(entry - new_stop)
     losing_side = (side == "long" and new_stop < entry) or (side == "short" and new_stop > entry)
     if dist / entry > cfg.ui_stop_pct + 1e-12 and losing_side:
@@ -161,7 +172,9 @@ def can_open(state: RiskState, side: str, margin: float, cfg: Config, symbol: Op
     if state.realized_pnl_today <= -cfg.daily_loss_limit_pct * cfg.total_capital:
         return "daily_loss_limit"
     if state.consecutive_losses >= cfg.max_consecutive_losses:
-        return "loss_streak_cooldown"
+        # cooldown is TIME-LIMITED; bot/symbol can resume after `cooldown_until` (req3), not sticky
+        if now is None or now < state.cooldown_until:
+            return "loss_streak_cooldown"
     if symbol is not None:
         until = state.symbols_in_cooldown.get(symbol)
         if until is not None and (now is None or now < until):
@@ -219,8 +232,11 @@ class RiskManager:
                 self.state.positions.pop(i); break
         if pnl_usd < 0:
             self.state.consecutive_losses += 1
+            until = (now or 0) + self.cfg.cooldown_after_losses_min * 60
             if symbol is not None and self.state.consecutive_losses >= self.cfg.max_consecutive_losses:
-                self.state.symbols_in_cooldown[symbol] = (now or 0) + self.cfg.cooldown_after_losses_min * 60
+                self.state.symbols_in_cooldown[symbol] = until
+            if self.state.consecutive_losses >= self.cfg.max_consecutive_losses:
+                self.state.cooldown_until = until           # bot-wide streak cooldown; resumable (req3)
         else:
             self.state.consecutive_losses = 0
         # daily loss limit -> kill switch for the day (doc 7, 11)
@@ -229,6 +245,19 @@ class RiskManager:
 
     def kill(self):
         self.state.kill_switch = True
+
+    def new_day(self, day_start_capital: Optional[float] = None):
+        """DAILY RESET (req3): clear kill switch + daily loss + streak + cooldowns so bot/symbol can resume next day."""
+        self.state.kill_switch = False
+        self.state.realized_pnl_today = 0.0
+        self.state.consecutive_losses = 0
+        self.state.cooldown_until = 0.0
+        self.state.symbols_in_cooldown = {}
+        self.state.halted = False
+        if day_start_capital is not None:
+            self.state.day_start_capital = day_start_capital
+
+    reset_daily = new_day
 
     def halt(self):
         """Unexpected position/balance mismatch: halt entries, alert user (doc 11)."""

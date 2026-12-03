@@ -160,8 +160,16 @@ class Runner:
         if mr.action == "exit":
             self._close(pos, price, mr.reason); return {"action": "exit", "reason": mr.reason}
         if mr.action == "tighten_stop" and mr.new_stop is not None:
-            self.execution.update_stop(pos.symbol, pos.side, mr.new_stop, current_stop=pos.stop)
-            pos.stop = mr.new_stop; return {"action": "tighten_stop", "new_stop": mr.new_stop}
+            ok = self.execution.update_stop(pos.symbol, pos.side, mr.new_stop, current_stop=pos.stop)   # req2/4
+            if ok:
+                pos.stop = mr.new_stop                       # commit ONLY on True
+                pos.stop_at_breakeven = pos.stop_at_breakeven or mr.reason in ("breakeven_plus_fees",)  # req5
+                return {"action": "tighten_stop", "new_stop": mr.new_stop}
+            # update_stop failed; halted... keep old OR flattened; handle flatten case
+            if not self.execution._has_stop(pos.symbol, pos.side):
+                self._close(pos, price, "update_stop_failed_flattened")    # req2 flatten case -> mark closed + record
+                return {"action": "exit", "reason": "update_stop_failed_flattened"}
+            return {"action": "hold", "reason": "update_stop_failed_keep_old"}
         # only AMBIGUOUS situations escalated to agent; allowed actions hold/tighten_stop/exit; stops only tighten
         if ambiguous and self.agent_enabled and not self.advisory and self.budget.allowed():
             rec = run_agent(self.agent, {"symbol": pos.symbol, "side": pos.side, "entry": pos.entry,
@@ -173,8 +181,13 @@ class Runner:
             if rec.ok and rec.action == "tighten_stop":
                 ns = rec.raw.get("stop_price")
                 if ns is not None and ((pos.side == "long" and ns > pos.stop) or (pos.side == "short" and ns < pos.stop)):
-                    self.execution.update_stop(pos.symbol, pos.side, ns, current_stop=pos.stop); pos.stop = ns
-                    return {"action": "tighten_stop", "new_stop": ns}
+                    ok = self.execution.update_stop(pos.symbol, pos.side, ns, current_stop=pos.stop)   # req2
+                    if ok:
+                        pos.stop = ns                              # commit ONLY on True
+                        return {"action": "tighten_stop", "new_stop": ns}
+                    if not self.execution._has_stop(pos.symbol, pos.side):
+                        self._close(pos, price, "update_stop_failed_flattened")
+                        return {"action": "exit", "reason": "update_stop_failed_flattened"}
         return {"action": "hold"}
 
     def _close(self, pos: Position, price: float, reason: str):

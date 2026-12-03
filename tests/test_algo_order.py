@@ -592,3 +592,33 @@ def test_close_sets_ts_close_later_manual_is_foreign(tmp_path):
     assert any("foreign_position" in i or "unexpected_position" in i for i in issues)   # foreign (not own)
     assert not any("orphan_stop_added" in i for i in issues)                            # not treated as bot-owned; no stop placed
     assert not b2.placed_stops and not b2.flattened
+
+
+def test_algo_endpoint_uses_triggerPrice_not_stopPrice():
+    """POST /fapi/v1/algoOrder uses triggerPrice (docs), NOT stopPrice. Fails if stopPrice sent on algo endpoint."""
+    seen = []
+    def req(method, url, headers, body, timeout):
+        if method == "POST" and ALGO_ORDER in url: seen.append(url); return fx("algo_stop_placed.json")
+        if method == "GET" and ALGO_ORDER in url: return fx("algo_stop_query.json")
+        return {}
+    b = make(req)
+    b.place_stop("BTCUSDT", "long", 99.0, "s")
+    b.place_take_profit("BTCUSDT", "long", 101.0, "t")
+    posts = [u for u in seen if "algoOrder" in u]
+    assert posts and all("triggerPrice=" in u for u in posts)               # triggerPrice present
+    assert not any("stopPrice=" in u for u in posts)                        # NOT stopPrice on algo endpoint
+    # NOT a regular-order conditional
+    assert not any(u for u in posts if "/fapi/v1/order" in u and "algoOrder" not in u)
+
+
+def test_query_algo_order_only_documented_params():
+    """GET /fapi/v1/algoOrder takes algoId or clientAlgoId; NO symbol param in docs."""
+    seen = []
+    def req(method, url, headers, body, timeout):
+        seen.append(url); return fx("algo_stop_query.json")
+    b = make(req)
+    b.query_algo_order(algo_id=9001, symbol="BTCUSDT")                      # symbol arg ignored
+    assert seen and "algoId=9001" in seen[0]
+    assert "symbol=" not in seen[0]                                         # no symbol param
+    seen.clear(); b.query_algo_order(client_algo_id="fta_cid")
+    assert "clientAlgoId=fta_cid" in seen[0] and "algoId=" not in seen[0] and "symbol=" not in seen[0]
