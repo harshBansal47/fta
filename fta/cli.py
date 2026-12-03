@@ -247,6 +247,26 @@ def cmd_gui(args) -> int:
     return 0
 
 
+def cmd_pnl(args) -> int:
+    """Display P&L of running trades in a day + ASSUMED estimated change 0.4% (fta.pnl). Offline-safe w/ app; no keys prints realized-only."""
+    from .pnl import day_pnl, day_pnl_text
+    assumed = args.assumed_change_pct
+    if app_available(args):
+        app = _app(args)
+        state = app.risk.state
+        positions = list(state.positions.values()) if isinstance(state.positions, dict) else list(state.positions)
+        dp = day_pnl(positions, state.realized_pnl_today, total_capital=app.cfg.total_capital, assumed_change_pct=assumed)
+    else:
+        # offline: no app/broker; show realized-only empty open + note
+        dp = day_pnl([], args.realized or 0.0, total_capital=args.capital or 0.0, assumed_change_pct=assumed)
+    _print(dp.to_dict()); print(day_pnl_text(dp), file=sys.stderr)
+    return 0
+
+
+def app_available(args) -> bool:
+    return bool(os.environ.get("BINANCE_API_KEY") and os.environ.get("BINANCE_API_SECRET")) or getattr(args, "force_app", False)
+
+
 def _accepts_app(fn) -> bool:
     import inspect
     return "app" in inspect.signature(fn).parameters
@@ -291,6 +311,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("csv", nargs="+"); sp.add_argument("--train-frac", type=float, default=0.6)
     sp.add_argument("--spread-pct", type=float, default=0.0002); sp.add_argument("--funding-rate", type=float, default=0.0001)
     sp.set_defaults(fn=cmd_backtest)
+
+    sp = sub.add_parser("pnl", help="P&L of running trades in a day + ASSUMED estimated change 0.4%% per trade")
+    sp.add_argument("--assumed-change-pct", type=float, default=0.004); sp.add_argument("--realized", type=float, default=0.0)
+    sp.add_argument("--force-app", action="store_true"); sp.set_defaults(fn=cmd_pnl)
 
     sp = sub.add_parser("kill", help="KILL SWITCH: cancel all own + flatten everything + halt (needs broker env keys)").set_defaults(fn=cmd_kill)
     sp = sub.add_parser("reconcile", help="full reconciliation vs exchange truth (needs broker env keys)").set_defaults(fn=cmd_reconcile)

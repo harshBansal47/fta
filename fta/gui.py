@@ -104,6 +104,16 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
         return {"realized_pnl_today": s.realized_pnl_today, "open_positions": len(s.positions),
                 "kill_switch": s.kill_switch, "consecutive_losses": s.consecutive_losses}
 
+    @api.get("/api/pnl_day")
+    def pnl_day(assumed_change_pct: float = 0.004):
+        """P&L of running trades in a day + ASSUMED estimated change `assumed_change_pct` (default 0.4%%) per trade."""
+        from .pnl import day_pnl
+        if app is None:
+            return day_pnl([], 0.0, total_capital=cfg.total_capital, assumed_change_pct=assumed_change_pct).to_dict()
+        st = app.risk.state
+        pos = list(st.positions.values()) if isinstance(st.positions, dict) else list(st.positions)
+        return day_pnl(pos, st.realized_pnl_today, total_capital=app.cfg.total_capital, assumed_change_pct=assumed_change_pct).to_dict()
+
     @api.get("/api/cost")
     def cost():
         spent = app.budget.spent_today_usd if app is not None else 0.0
