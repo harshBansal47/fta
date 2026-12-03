@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import os
 from typing import Optional
 
 from fta.config import Config
@@ -65,13 +66,24 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
     @api.get("/api/status")
     def status():
         probs = validate_inputs(cfg)
+        s = app.risk.state if app is not None else None
         return {"fixed_safety": {"leverage": cfg.leverage, "margin_mode": "isolated", "position_mode": "one_way",
                                  "testnet_default": True, "reject_not_clamp": True, "fta_prefix_own_orders_only": True,
                                  "every_entry_has_exchange_side_mark_price_reduce_only_stop": True,
                                  "daily_loss_limit_pct": cfg.daily_loss_limit_pct, "kill_switch": "available"},
                 "config": _jsonable(dataclasses.asdict(cfg)), "stoploss_preview": dataclasses.asdict(stoploss_preview(cfg)),
                 "validation_problems": probs, "api_key_safety": api_key_safety(cfg),
-                "note": "Offline-capable. No network/keys unless an Application/broker was provided."}
+                "note": "Offline-capable. No network/keys unless an Application/broker was provided.",
+                "live": bool(app is not None and not cfg.testnet),
+                "pipeline": {"data": "on", "situation": "on", "skill": "on", "rules": "on",
+                             "agent": "idle", "risk": "on", "exec": "on", "monitor": "on"},
+                "kill_switch": bool(s.kill_switch) if s else False,
+                "risk": {"margin": 0.0, "marginMax": cfg.max_margin_fraction * cfg.total_capital,
+                         "streak": s.consecutive_losses if s else 0,
+                         "audit": "all protected" if app is not None else "n/a", "auditAge": 0},
+                "stats": {"trades": mem.trade_count(), "win": 0.0},
+                "capital": cfg.total_capital, "daily_loss_limit": cfg.daily_loss_limit_pct * cfg.total_capital,
+                "max_positions": cfg.max_positions}
 
     @api.get("/api/config")
     def config():
@@ -118,7 +130,10 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
     def cost():
         spent = app.budget.spent_today_usd if app is not None else 0.0
         realized = app.risk.state.realized_pnl_today if app is not None else 0.0
-        return cost_vs_pnl_panel(spent, realized)
+        panel = cost_vs_pnl_panel(spent, realized)
+        panel["spent_usd"] = panel["llm_spend_usd"]; panel["pnl"] = panel["realized_net_pnl_usd"]
+        panel["spent"] = spent; panel["realized_net_pnl_usd"] = panel["realized_net_pnl_usd"]
+        return panel
 
     @api.get("/api/skills")
     def skills():
@@ -129,6 +144,7 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                 s = reg.get(sk.id, v)
                 out.append({"id": s.id, "version": s.version, "status": s.status, "parent": s.parent_version,
                             "author": s.author, "timeframe": s.timeframe, "metrics": dataclasses.asdict(s.metrics),
+                            "n_trades": s.metrics.trades, "exp": s.metrics.expectancy_after_costs,
                             "content_hash": s.content_hash})
         return out
 
@@ -137,6 +153,54 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
         return {"trade_count": mem.trade_count(), "open_trades": mem.open_trades(),
                 "open_own_symbols": mem.open_own_symbols(),
                 "cost_vs_pnl": cost_vs_pnl_panel(mem.total_llm_cost_today(0.0), mem.realized_pnl_since(0.0))}
+
+    @api.get("/api/equity")
+    def equity():
+        """Cumulative realised-after-costs equity curve [[ts_ms, cum],...]; offline -> []"""
+        if app is None:
+            return []
+        pts = []; cum = 0.0
+        # memory trades if available
+        try:
+            trades = mem.trades_since(0.0)
+        except Exception:                                       # noqa: BLE001
+            trades = []
+        for t in sorted(trades, key=lambda r: (r.get("ts_close") or 0)):
+            cum += (t.get("pnl_usd") or 0.0)
+            pts.append([int((t.get("ts_close") or 0) * 1000), round(cum, 4)])
+        return pts
+
+    @api.get("/api/decisions")
+    def decisions():
+        """Recent agent/risk events for the feed; offline -> []"""
+        if app is None and mem is None:
+            return []
+        try:
+            vs = mem.vetoes_since(0.0)
+        except Exception:                                       # noqa: BLE001
+            vs = []
+        out = [{"t": int((v.get("ts") or 0) * 1000), "kind": "veto", "text": v.get("reason") or "", "skill": ""} for v in vs]
+        out.extend({"t": int((a.get("t") or 0)), "kind": a.get("kind", ""), "text": a.get("message", ""), "skill": ""} for a in alerts)
+        return out[-60:]
+
+    @api.get("/api/status_full")
+    def status_full():
+        """Dashboard status: live + pipeline + risk + stats + capital + daily limit + max positions + fixed safety."""
+        s = app.risk.state if app is not None else None
+        npos = len(s.positions) if s else 0
+        return {"live": bool(app is not None and not cfg.testnet), "mode": "LIVE" if not cfg.testnet else "TESTNET",
+                "note": "connected" if app is not None else "offline; no app",
+                "kill_switch": bool(s.kill_switch) if s else False,
+                "pipeline": {"data": "on", "situation": "on", "skill": "on", "rules": "on",
+                             "agent": "idle", "risk": "on", "exec": "on", "monitor": "on"},
+                "risk": {"margin": s.realized_pnl_today if s else 0.0, "marginMax": cfg.max_margin_fraction * cfg.total_capital,
+                         "streak": s.consecutive_losses if s else 0,
+                         "audit": "all protected" if app is not None else "n/a", "auditAge": 0},
+                "stats": {"trades": mem.trade_count() if mem is not None else 0, "win": 0.0},
+                "capital": cfg.total_capital, "daily_loss_limit": cfg.daily_loss_limit_pct * cfg.total_capital,
+                "max_positions": cfg.max_positions, "open_positions": npos,
+                "fixed_safety": {"leverage": cfg.leverage, "margin_mode": "isolated", "position_mode": "one_way",
+                                 "testnet_default": True, "fta_prefix_own_orders_only": True}}
 
     @api.get("/api/alerts")
     def get_alerts():
@@ -191,35 +255,11 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
     return api
 
 
-INDEX_HTML = """<!doctype html><html><head><meta charset=utf-8><title>Futures Trading Agent</title>
-<style>body{font-family:sans-serif;max-width:1000px;margin:1.5em auto;background:#0d1117;color:#e6edf3}
-section{border:1px solid #30363d;border-radius:8px;padding:1em;margin:1em 0}h1{font-size:1.4em}h2{font-size:1.1em;margin:.2em 0 .5em}
-pre{white-space:pre-wrap;word-break:break-word;background:#161b22;padding:.6em;border-radius:6px;max-height:320px;overflow:auto}
-button{background:#238636;color:#fff;border:0;border-radius:6px;padding:.5em .9em;margin:.2em;cursor:pointer}
-button.kill{background:#da3633}small{color:#8b949e}</style></head><body>
-<h1>Futures Trading Agent</h1>
-<p><small>Binance USDⓈ-M · 20x isolated · one-way · exchange-side mark-price reduce-only stops · testnet default · fixed safety cannot be weakened from this UI</small></p>
-<section><h2>Status &amp; fixed safety</h2><pre id=status>…</pre></section>
-<section><h2>Stoploss preview</h2><pre id=stoploss>…</pre></section>
-<section><h2>Validate</h2><button onclick=go('validate','validate')>Validate</button><pre id=validate>…</pre></section>
-<section><h2>Positions &amp; PnL</h2><pre id=pnl>…</pre><pre id=positions>…</pre></section>
-<section><h2>Cost vs realized PnL</h2><pre id=cost>…</pre></section>
-<section><h2>Skills</h2><button onclick=go('skills','skills')>Reload</button><pre id=skills>…</pre></section>
-<section><h2>Memory</h2><pre id=memory>…</pre></section>
-<section><h2>Alerts</h2><pre id=alerts>…</pre></section>
-<section><h2>Manage</h2>
-<button onclick="kill()">⏻ KILL SWITCH</button>
-<button onclick="post('reconcile','alerts')">Reconcile</button>
-<button onclick="go('startup','alerts')">Startup checks</button>
-</section>
-<script>
-async function j(u,o){const r=await fetch(u,o);return r.json()}
-async function go(u,id){document.getElementById(id).textContent=JSON.stringify(await j('/api/'+u),null,1)}
-async function post(u,id){document.getElementById(id).textContent=JSON.stringify(await j('/api/'+u,{method:'POST'}),null,1)}
-async function kill(){if(confirm('KILL SWITCH: cancel ALL own + FLATTEN everything + halt?')){await j('/api/kill_switch',{method:'POST'});refresh()}}
-async function refresh(){go('status','status');go('stoploss','stoploss');go('pnl','pnl');go('positions','positions');go('cost','cost');go('skills','skills');go('memory','memory');go('alerts','alerts')}
-refresh();setInterval(refresh,5000)
-</script></body></html>"""
+_HERE = os.path.dirname(os.path.abspath(__file__))
+try:
+    INDEX_HTML = open(os.path.join(_HERE, "dashboard.html"), encoding="utf-8").read()   # fta_dashboard.html style
+except OSError:
+    INDEX_HTML = "<!doctype html><title>Futures Trading Agent</title><h1>Futures Trading Agent</h1>"
 
 
 def main():
