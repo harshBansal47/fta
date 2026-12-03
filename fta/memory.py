@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS risk_vetoes (
 
 class Memory:
     def __init__(self, db_path: str = ":memory:", notes_dir: Optional[str] = None):
-        self.db = sqlite3.connect(db_path)
+        self.db = sqlite3.connect(db_path, check_same_thread=False)   # web GUI / worker threads; reads+writes serialized by app
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
         self.db.commit()

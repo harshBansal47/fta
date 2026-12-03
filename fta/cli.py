@@ -233,6 +233,20 @@ def cmd_serve(args) -> int:
     return 0
 
 
+def cmd_gui(args) -> int:
+    """Launch the simple web GUI for everything (FastAPI + HTML). Offline unless an app/broker is wired."""
+    try:
+        import uvicorn
+    except Exception:                                       # noqa: BLE001
+        print("uvicorn not installed; pip install fastapi uvicorn", file=sys.stderr)
+        return 1
+    from .gui import create_gui_app
+    # offline GUI always; manage actions need keys/app via create_gui_app(app=...)
+    ui = create_gui_app(cfg=_cfg(args), skills_root=args.skills_root, memory_db=args.memory_db)
+    uvicorn.run(ui, host=args.host, port=args.port)
+    return 0
+
+
 def _accepts_app(fn) -> bool:
     import inspect
     return "app" in inspect.signature(fn).parameters
@@ -281,6 +295,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("kill", help="KILL SWITCH: cancel all own + flatten everything + halt (needs broker env keys)").set_defaults(fn=cmd_kill)
     sp = sub.add_parser("reconcile", help="full reconciliation vs exchange truth (needs broker env keys)").set_defaults(fn=cmd_reconcile)
     sp = sub.add_parser("startup", help="startup checks incl. isolated/20x/one-way + reconcile (needs broker env keys)").set_defaults(fn=cmd_startup)
+
+    sp = sub.add_parser("gui", help="launch simple web GUI for EVERYTHING (FastAPI+HTML; offline)")
+    sp.add_argument("--host", default="127.0.0.1"); sp.add_argument("--port", type=int, default=8000)
+    sp.add_argument("--skills-root", default="skills"); sp.add_argument("--memory-db", default=":memory:"); sp.set_defaults(fn=cmd_gui)
 
     sp = sub.add_parser("serve", help="launch FastAPI UI backend (needs fastapi+uvicorn; needs broker env keys)")
     sp.add_argument("--host", default="127.0.0.1"); sp.add_argument("--port", type=int, default=8000); sp.set_defaults(fn=cmd_serve)
