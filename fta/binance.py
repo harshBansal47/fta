@@ -410,13 +410,24 @@ class BinanceBroker:
         except Exception:
             return False
 
+    def cancel_own_orders(self, symbol, prefix=None) -> None:
+        """Cancel ONLY bot-owned orders (clientOrderId/clientAlgoId prefixed BOT_ORDER_PREFIX), regular AND algo, per symbol."""
+        self.cancel_own_algo_orders(symbol, prefix=prefix)
+        try:
+            for o in self.open_orders():
+                cid = _field(o, "clientOrderId", "origClientOrderId", default="") or ""
+                if _field(o, "symbol") == symbol and str(cid).startswith(prefix or BOT_ORDER_PREFIX):
+                    self.cancel_order(symbol, cid)
+        except Exception:
+            pass
+
     def cancel_own_algo_orders(self, symbol, prefix=None) -> None:
         """Cancel ONLY bot-owned algo orders (clientAlgoId prefixed); never manual orders. Individual DELETEs."""
         prefix = prefix or BOT_ORDER_PREFIX
         try:
             for o in self.open_algo_orders(symbol):
                 cid = _field(o, "clientAlgoId", "clientOrderId", default="") or ""
-                if str(cid).startswith(prefix):
+                if str(cid).startswith(prefix):       # cancel ALL bot-owned algo (stop + TP + trailing), not just stops
                     self.cancel_algo_order(symbol, algo_id=_field(o, "algoId", "orderId"), client_algo_id=cid)
         except Exception:
             pass
@@ -464,8 +475,8 @@ class BinanceBroker:
         self.cancel_all_algo_orders(symbol)
 
     def flatten(self, symbol) -> None:
-        """Close the position FIRST (market reduce-only) even if cancels fail; cancel leftovers AFTER;
-        then cancel all algo orders so no stale close-position order survives. Emergency (doc 8,11; req2/4)."""
+        """Close FIRST (market reduce-only) even if cancels fail; cancel leftover bot-owned AFTER; no stale order survives.
+        cancel_all_* NOT used; own-only (req3). cancel_all_* reserved for kill-switch/flatten-everything + loud (req2)."""
         # 1) close position regardless of cancel success
         try:
             for p in self.open_positions():
@@ -476,20 +487,20 @@ class BinanceBroker:
                     self._signed("POST", "/fapi/v1/order",
                                  {"symbol": symbol, "side": side, "type": "MARKET",
                                   "quantity": abs(p["qty"]), "reduceOnly": "true",
-                                  "newClientOrderId": "flatten-" + hashlib.md5(str(time.time()).encode()).hexdigest()[:10]})
+                                  "newClientOrderId": "fta_flatten-" + hashlib.md5(str(time.time()).encode()).hexdigest()[:10]})
                 except Exception:
                     pass                                  # keep trying to cancel; close attempted regardless
         except Exception:
             pass
-        # 2) cancel leftovers (regular + algo) AFTER closing
-        self.cancel_all_orders(symbol)
-        # 3) after any close, cancel all algo orders for symbol
-        self.cancel_all_algo_orders(symbol)
+        # 2) cancel leftover BOT-OWNED orders AFTER closing (req3 own-only); cancel_all_* NOT used (req2);
+        #    no stale fta_ order survives (req4). manual orders untouched.
+        self.cancel_own_orders(symbol)
+        self.on_position_closed(symbol)
 
     def on_position_closed(self, symbol) -> None:
-        """After ANY position closes (stop, TP, flatten, manual): cancel all algo orders for symbol (req4);
-        no stale close-position order survives."""
-        self.cancel_all_orders(symbol)
+        """After ANY close: cancel leftover **bot-owned** orders only (req3); no stale fta_ order survives (req4);
+        manual orders untouched; cancel_all_* NOT used. `flatten-*` produced by this bot is fta_-prefixed."""
+        self.cancel_own_orders(symbol)
 
     # ---------------- reconciliation data (doc 8, 11) ----------------
     def open_positions(self) -> list:
@@ -592,3 +603,33 @@ class BinanceBroker:
             out.append(Candle(t=int(k[0]) // 1000, o=float(k[1]), h=float(k[2]), l=float(k[3]),
                               c=float(k[4]), v=float(k[5])))
         return out
+
+
+# ---------------- user-data stream listen key (ask2) ----------------
+LISTEN_KEY_PATH = "/fapi/v1/listenKey"
+LISTEN_KEY_KEEPALIVE_INTERVAL_S = 1800     # keepalive ~every 30 min; listen key expires ~60 min
+
+def _binance_create_listen_key(self) -> str:
+    try:
+        return self._signed("POST", LISTEN_KEY_PATH, {}).get("listenKey", "")
+    except Exception:
+        return ""
+
+def _binance_keepalive_listen_key(self, listen_key: Optional[str] = None) -> bool:
+    """PUT /fapi/v1/listenKey keepalive so the user-data stream key doesn't expire. listen key itself NOT a secret leak in logs."""
+    try:
+        params = {"listenKey": listen_key} if listen_key else {}
+        self._signed("PUT", LISTEN_KEY_PATH, params); return True
+    except Exception:
+        return False
+
+def _binance_close_listen_key(self, listen_key: Optional[str] = None) -> bool:
+    try:
+        params = {"listenKey": listen_key} if listen_key else {}
+        self._signed("DELETE", LISTEN_KEY_PATH, params); return True
+    except Exception:
+        return False
+
+BinanceBroker.create_listen_key = _binance_create_listen_key
+BinanceBroker.keepalive_listen_key = _binance_keepalive_listen_key
+BinanceBroker.close_listen_key = _binance_close_listen_key

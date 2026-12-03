@@ -88,6 +88,23 @@ class Memory:
     def trade_count(self) -> int:
         return self.db.execute("SELECT COUNT(*) c FROM trades").fetchone()["c"]
 
+    def close_trade(self, symbol: str, ts_close, reason=None, pnl_usd=None, exit=None) -> int:
+        """Mark OPEN bot trade(s) for symbol CLOSED (set ts_close) on exchange close (ALGO_UPDATE/position-update/...).
+        Prevents a closed symbol lingering in `open_own_symbols`; a later manual position would be FOREIGN."""
+        cur = self.db.execute(
+            "UPDATE trades SET ts_close=?, reason=COALESCE(?, reason), pnl_usd=COALESCE(?, pnl_usd), exit=COALESCE(?, exit) "
+            "WHERE symbol=? AND (ts_close IS NULL OR ts_close=0)",
+            (ts_close, reason, pnl_usd, exit, symbol))
+        self.db.commit(); return cur.rowcount
+
+    def open_trades(self) -> list:
+        """Open bot trades (no close recorded). Persistent across restart."""
+        return [dict(r) for r in self.db.execute("SELECT * FROM trades WHERE ts_close IS NULL OR ts_close=0").fetchall()]
+
+    def open_own_symbols(self) -> list:
+        """Symbols of OPEN bot trades from persistent SQLite (req1: known own survives restart)."""
+        return sorted({r["symbol"] for r in self.open_trades() if r.get("symbol")})
+
     def trades_since(self, ts: float) -> list:
         return [dict(r) for r in self.db.execute("SELECT * FROM trades WHERE ts_close>=?", (ts,)).fetchall()]
 

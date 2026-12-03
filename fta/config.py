@@ -127,6 +127,7 @@ class Config:
     prefer_limit_entries: bool = True           # limit / marketable-limit; market only when speed matters
     order_retry_max: int = 3                    # retry with SAME client order id
     rate_limit_backoff_base_s: float = 0.5      # backoff on 429
+    protection_audit_interval_s: float = 5.0    # periodic protection audit every N seconds (ask1)
     stop_trigger: str = "MARK_PRICE"            # stops trigger on mark price, not last price
     stop_order_type: str = "STOP_MARKET"        # stop-market, reduce-only / close-position
     take_profit_order_type: str = "TAKE_PROFIT_MARKET"

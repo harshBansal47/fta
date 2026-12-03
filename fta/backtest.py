@@ -198,12 +198,107 @@ def split_walk_forward(candles_1m: List[Candle], train_frac: float = 0.6) -> Tup
     return c[:k], c[k:]
 
 
-def walk_forward(candles_by_symbol: Dict[str, List[Candle]], cfg: Config, train_frac: float = 0.6, **kw) -> dict:
-    """Run backtest on the UNSEEN test split. Gate: positive after-cost expectancy before testnet."""
+def walk_forward(candles_by_symbol: Dict[str, List[Candle]], cfg: Config, train_frac: float = 0.6,
+                 criteria: Optional[GateCriteria] = None, **kw) -> dict:
+    """Run backtest on UNSEEN test split. Gate: positive after-cost expectancy before testnet.
+    FULL gates (appended; suggestions not rules): enough unseen trades; survives +50% cost pessimism;
+    drawdown/streak survivable; stable across symbols+periods; random-walk control NOT positive.
+    IF FAILS: change strategy or skills, not thresholds."""
     test_by_symbol = {}
+    train_by_symbol = {}
     for sym, candles in candles_by_symbol.items():
-        _, test = split_walk_forward(candles, train_frac)
-        test_by_symbol[sym] = test
+        tr, te = split_walk_forward(candles, train_frac)
+        test_by_symbol[sym] = te; train_by_symbol[sym] = tr
     metrics = run_backtest(test_by_symbol, cfg, **kw)
-    return {"test_metrics": metrics.to_dict(),
-            "gate_positive_expectancy_on_unseen": metrics.positive_after_cost_expectancy}
+    crit = criteria or GateCriteria()
+    # survives pessimism: raise fees+spread+slippage ~50%
+    kw_pess = dict(kw); kw_pess["slippage_pct"] = (kw.get("slippage_pct", cfg.slippage_pct)) * (1 + crit.pessimism)
+    kw_pess["spread_pct"] = (kw.get("spread_pct", 0.0002)) * (1 + crit.pessimism)
+    pess = run_backtest(test_by_symbol, _pessimistic_cfg(cfg, crit.pessimism), **kw_pess)
+    per_symbol = _per_symbol_positive(test_by_symbol, cfg, **kw)
+    # stable across periods: compare two halves of the unseen split
+    per_period = True
+    for sym, te in test_by_symbol.items():
+        if len(te) >= 4:
+            h1 = run_backtest({sym: te[:len(te) // 2]}, cfg, **kw).positive_after_cost_expectancy
+            h2 = run_backtest({sym: te[len(te) // 2:]}, cfg, **kw).positive_after_cost_expectancy
+            per_period = per_period and (h1 or h2)        # not reliant on a single month
+    rw = random_walk_control(cfg, seed=11, **{k: v for k, v in kw.items() if k not in ("spread_pct", "funding_rate", "slippage_pct")})
+    gates = evaluate_gates(metrics, pessimistic_metrics=pess, per_symbol_positive=per_symbol,
+                           per_period_positive=per_period, random_walk_metrics=rw, criteria=crit)
+    return {"test_metrics": metrics.to_dict(), "gate_positive_expectancy_on_unseen": metrics.positive_after_cost_expectancy,
+            "pessimistic_metrics": pess.to_dict(), "random_walk_control": rw.to_dict(),
+            "per_symbol_positive": per_symbol, "per_period_positive": per_period, **gates}
+
+
+# ---------------- walk-forward PASS CRITERIA (appended suggestions; NOT design-doc rules; tune to risk tolerance) ----------------
+@dataclass
+class GateCriteria:
+    min_unseen_trades: int = 100            # 100-200 on unseen; a few dozen prove nothing
+    pessimism: float = 0.5                  # raise fees+spread+slippage ~50%; real fills usually worse
+    max_drawdown: float = 0.25              # survivable with capital + 20x + daily loss limit
+    max_longest_losing_streak: int = 999    # set per capital/daily-loss; longest losing streak survivable
+    require_positive_unseen: bool = True    # after-cost expectancy positive on UNSEEN
+    require_pessimistic_positive: bool = True
+    require_stable_across_symbols: bool = True   # profit not from one coin
+    require_stable_across_periods: bool = True   # ... or one month
+    require_random_walk_fails: bool = True       # random-walk control expectancy NOT positive; else bug
+
+
+def evaluate_gates(test_metrics: BacktestMetrics, *, pessimistic_metrics: Optional[BacktestMetrics] = None,
+                   per_symbol_positive: Optional[bool] = None, per_period_positive: Optional[bool] = None,
+                   random_walk_metrics: Optional[BacktestMetrics] = None, criteria: Optional[GateCriteria] = None) -> dict:
+    """Return {passed, checks, ...}. IF IT FAILS: change STRATEGY or SKILLS, not the thresholds."""
+    c = criteria or GateCriteria(); checks = {}
+    checks["positive_after_cost_expectancy_on_unseen"] = (not c.require_positive_unseen) or test_metrics.positive_after_cost_expectancy
+    checks["enough_unseen_trades"] = test_metrics.n_trades >= c.min_unseen_trades
+    if c.require_pessimistic_positive:
+        checks["survives_pessimism_+50pct_costs"] = bool(pessimistic_metrics and pessimistic_metrics.positive_after_cost_expectancy)
+    checks["drawdown_survivable_20x"] = test_metrics.max_drawdown <= c.max_drawdown
+    checks["longest_losing_streak_survivable"] = test_metrics.longest_losing_streak <= c.max_longest_losing_streak
+    if c.require_stable_across_symbols:
+        checks["stable_across_symbols"] = bool(per_symbol_positive)
+    if c.require_stable_across_periods:
+        checks["stable_across_periods"] = bool(per_period_positive)
+    if c.require_random_walk_fails:
+        checks["random_walk_control_not_positive"] = bool(random_walk_metrics and not random_walk_metrics.positive_after_cost_expectancy)
+    return {"passed": all(checks.values()), "checks": checks, "criteria": c.__dict__, "test_metrics": test_metrics.to_dict()}
+
+
+def _pessimistic_cfg(cfg: Config, pessimism: float) -> Config:
+    from dataclasses import replace
+    f = 1.0 + pessimism
+    return replace(cfg, taker_fee=cfg.taker_fee * f, maker_fee=cfg.maker_fee * f, slippage_pct=cfg.slippage_pct * f,
+                   max_spread_pct=cfg.max_spread_pct * f)
+
+
+def _per_symbol_positive(test_by_symbol: Dict[str, List[Candle]], cfg: Config, **kw) -> bool:
+    if len(test_by_symbol) < 1:
+        return False
+    vals = []
+    for sym, cs in test_by_symbol.items():
+        m = run_backtest({sym: cs}, cfg, **kw)
+        vals.append(m.positive_after_cost_expectancy)
+    return all(vals) and any(vals) if vals else False
+
+
+def random_walk_candles(n: int, start_price: float = 100.0, vol: float = 0.001, seed: int = 7,
+                        shuffle: bool = False, base: Optional[List[Candle]] = None) -> List[Candle]:
+    """Synthetic random-walk / shuffled control. Expectancy after costs should NOT be positive; else bug."""
+    import random as _r
+    rng = _r.Random(seed); out = []
+    if shuffle and base:
+        rets = [(c.c - (base[i - 1].c if i else c.o)) / (base[i - 1].c if i and base[i - 1].c else c.o) for i, c in enumerate(base)]
+        rng.shuffle(rets); p = base[0].o if base else start_price
+        for i, r in enumerate(rets):
+            p = p * (1 + r); out.append(Candle(t=i * 60, o=p, h=p * (1 + abs(r) / 2 + 0.0005), l=p * (1 - abs(r) / 2 - 0.0005), c=p, v=10.0))
+        return out
+    p = start_price
+    for i in range(n):
+        p = p * (1 + rng.gauss(0, vol)); out.append(Candle(t=i * 60, o=p, h=p * 1.001, l=p * 0.999, c=p, v=10 + rng.random()))
+    return out
+
+
+def random_walk_control(cfg: Config, n: int = 1500, symbol: str = "RNDUSDT", seed: int = 7, **kw) -> BacktestMetrics:
+    """Run backtest on synthetic random-walk data. NOT positive after costs. If positive -> BUG."""
+    return run_backtest({symbol: random_walk_candles(n, seed=seed)}, cfg, **kw)

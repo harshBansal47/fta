@@ -69,9 +69,12 @@ class Application:
     """Wires data -> rule engine -> agent -> risk -> execution. One-way data flow; risk has final veto."""
 
     def __init__(self, cfg: Config, execution: ExecutionService, risk: Optional[RiskManager] = None,
-                 budget: Optional[BudgetGuard] = None, symbol_info: Optional[dict] = None):
+                 budget: Optional[BudgetGuard] = None, symbol_info: Optional[dict] = None, memory=None):
         self.cfg = cfg
         self.execution = execution
+        self.memory = memory
+        if memory is not None and getattr(self.execution, "memory", None) is None:
+            self.execution.memory = memory          # persistent SQLite -> known own across restart (req1)
         self.risk = risk or RiskManager(cfg)
         self.budget = budget or BudgetGuard(daily_cap_usd=cfg.daily_api_budget_usd,
                                             max_calls_per_day=cfg.max_llm_calls_per_day,
@@ -129,6 +132,7 @@ class Application:
 
     def kill_switch(self):
         self.risk.kill()           # mandatory kill switch (doc 2, UI)
+        self.execution.kill_switch()  # cancel_all_* + flatten everything, loud (req2)
 
     def apply_daily_loss_action(self):
         """Daily loss limit hit: close/protect per setting, disable entries until next day (doc 11)."""

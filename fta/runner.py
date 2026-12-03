@@ -63,6 +63,8 @@ class Runner:
         self.budget = budget or BudgetGuard(daily_cap_usd=cfg.daily_api_budget_usd, on_exhausted=cfg.on_budget_exhausted)
         self.alerts = alerts or Alerts(sink=lambda *_: None)
         self.memory = memory
+        if memory is not None and getattr(self.execution, "memory", None) is None:
+            self.execution.memory = memory          # persistent SQLite -> known own across restart (req1)
         self.gates = GoLiveGates()
         self._apply_mode()
 
@@ -176,12 +178,13 @@ class Runner:
         return {"action": "hold"}
 
     def _close(self, pos: Position, price: float, reason: str):
+        now_ts = __import__("time").time
         sgn = 1 if pos.side == "long" else -1
         pnl = (price - pos.entry) * sgn * pos.qty
         self.risk.on_close(pnl, symbol=pos.symbol)
         self.execution.flatten(pos.symbol)
         if self.memory is not None:
-            self.memory.record_trade(ts_open=pos.opened_ts, ts_close=0, symbol=pos.symbol, side=pos.side,
+            self.memory.record_trade(ts_open=pos.opened_ts, ts_close=now_ts(), symbol=pos.symbol, side=pos.side,
                                      entry=pos.entry, exit=price, qty=pos.qty, notional=pos.entry * pos.qty,
                                      margin=pos.margin, stop=pos.stop, target=pos.target, pnl_usd=pnl, fees=0, funding=0,
                                      slippage=0, reason=reason, skill_version=pos.skill_version, stop_path=[pos.stop],
@@ -217,6 +220,35 @@ class Runner:
         syms = list(symbols or self.cfg.symbols)
         return self.execution.sweep_orphan_algo_orders(syms, now=now, grace_period_s=grace_period_s)
 
+    # ---------------- periodic protection audit (ask1) ----------------
+    def audit_protection(self, symbols=None, stop_price_for=None, now=None) -> list:
+        """Every N seconds (`protection_audit_interval_s`): verify each open position still has a protected stop;
+        re-place if missing; flatten if re-place fails. Not just startup reconciliation + sweep."""
+        syms = list(symbols or self.cfg.symbols)
+        return self.execution.audit_protection(syms, stop_price_for=stop_price_for or self._protective_stop, now=now)
+
+    def _protective_stop(self, p):
+        entry = p.get("entry", p.get("mark_price", p.get("entryPrice", 0.0))) or 0.0
+        sgn = 1 if p["side"] == "long" else -1
+        return entry * (1 - sgn * min(self.cfg.ui_stop_pct, 0.01))
+
+    # ---------------- full reconcile after any stream reconnect (ask2) ----------------
+    def on_user_stream_reconnect(self, known_symbols=None, stop_price_for=None) -> list:
+        """User-data stream dropped + reconnected: events may have been missed -> FULL RECONCILE before any action.
+        (listen-key keepalive handled separately; see BinanceBroker keepalive_listen_key.)"""
+        syms = list(known_symbols or self.cfg.symbols)
+        spf = stop_price_for or self._protective_stop
+        issues = self.execution.reconcile(known_symbols=syms, stop_price_for=spf,
+                                          on_mismatch=self.alerts.reconciliation_mismatch)
+        # after reconciling, run a protection audit too
+        issues = issues + self.execution.audit_protection(syms, stop_price_for=spf)
+        return issues
+
+    def on_kline_stream_reconnect(self, known_symbols=None, stop_price_for=None) -> list:
+        """Market-data stream reconnect: gap backfill AND reconcile protection."""
+        return self.on_user_stream_reconnect(known_symbols, stop_price_for)
+
     # ---------------- kill switch ----------------
     def kill_switch(self):
         self.risk.kill(); self.alerts.kill_switch("kill switch activated")
+        self.execution.kill_switch()                 # cancel_all_* + flatten everything, loud

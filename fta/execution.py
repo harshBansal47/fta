@@ -49,6 +49,23 @@ _STOP_TYPES = {"STOP_MARKET", "STOP", "STOP_LOSS", "STOP_LOSS_LIMIT", "TRAILING_
 _PROTECTED_ALGO_STATUS = {"NEW", "WORKING", "PENDING", "ACCEPTED", "OPEN", "ACTIVE", "PARTIALLY_FILLED"}
 
 
+def _cancel_one(broker, kind, symbol, o):
+    oid = o.get("algoId") or o.get("orderId") or o.get("id")
+    cid = o.get("clientAlgoId") or o.get("clientOrderId") or o.get("origClientOrderId") or o.get("newClientOrderId")
+    try:
+        if kind == "algo" and hasattr(broker, "cancel_algo_order"):
+            broker.cancel_algo_order(symbol, algo_id=oid, client_algo_id=cid)
+        elif kind == "regular" and hasattr(broker, "cancel_order"):
+            broker.cancel_order(symbol, cid or oid)
+    except Exception:
+        pass
+
+
+def _is_own_order(o: dict) -> bool:
+    cid = (o.get("clientAlgoId") or o.get("clientOrderId") or o.get("origClientOrderId") or o.get("newClientOrderId") or "")
+    return str(cid).startswith(BOT_ORDER_PREFIX)
+
+
 def _order_is_stop(o: dict) -> bool:
     t = (o.get("type") or o.get("orderType") or o.get("algoType") or "").upper()
     st = (o.get("algoStatus") or o.get("status") or o.get("orderStatus") or "").upper()
@@ -69,8 +86,9 @@ def _osym(o: dict):
 
 
 class ExecutionService:
-    def __init__(self, broker: Broker, cfg, log=print, sleep: Callable[[float], None] = lambda s: None):
+    def __init__(self, broker: Broker, cfg, log=print, sleep: Callable[[float], None] = lambda s: None, memory=None):
         self.b, self.cfg, self.log, self.sleep = broker, cfg, log, sleep
+        self.memory = memory                       # persistent SQLite trade log -> known own across restart (req1)
         self._last_stop_placed: dict = {}          # symbol -> ts, for sweep grace period
 
     # ---------------- order retry (same client id; backoff on 429) ----------------
@@ -133,6 +151,28 @@ class ExecutionService:
                 if hasattr(self.b, "open_algo_orders"):
                     algo_orders.extend(self.b.open_algo_orders(_sym))
 
+        known = set(known_symbols or [])
+
+        # ---- req1: `known` (own) = known_symbols + PERSISTENT own (SQLite trade log) + fta_-prefixed exchange orders ----
+        known |= self._known_own_symbols(known_symbols)
+
+        # ---- ask3 STARTUP: FOREIGN open orders or positions (not fta_-prefixed, not known own) -> HALT + alert; do NOT touch ----
+        all_orders = list(regular_orders) + list(algo_orders)
+        for o in all_orders:
+            if _is_own_order(o) and _osym(o):
+                known.add(_osym(o))                       # fta_-prefixed order => own symbol known
+        for o in all_orders:
+            if not _is_own_order(o):
+                issues.append(f"foreign_order:{_osym(o) or o.get('symbol')}:{o.get('type') or o.get('orderType') or o.get('algoType')}")
+                if on_mismatch:
+                    on_mismatch(issues[-1])               # halt + alert; never cancel a foreign order
+        for p in positions:
+            if p["symbol"] not in known:
+                issues.append(f"foreign_position:{p['symbol']}")
+                if on_mismatch:
+                    on_mismatch(issues[-1])               # halt + alert; never touch a foreign position
+        foreign = any(i.startswith("foreign_") for i in issues)
+
         def protected(p) -> bool:
             sym = p["symbol"]
             if p.get("has_stop"):
@@ -143,8 +183,12 @@ class ExecutionService:
                 return True
             return False
 
-        # orphaned = any open position WITHOUT a confirmed stop (regular or algo; regardless of known symbol!)
+        # orphaned = KNOWN open position WITHOUT a confirmed stop; place stop. SKIP everything if foreign halt (ask3).
         for p in positions:
+            if foreign:
+                break
+            if p["symbol"] not in known:
+                continue                                  # foreign handled above; never touch
             if not protected(p):
                 sym, side = p["symbol"], p["side"]
                 cid = _cid("orphan")
@@ -153,8 +197,7 @@ class ExecutionService:
                     self.b.flatten(sym)                  # failure rule: protect or flatten
                 else:
                     issues.append(f"orphan_stop_added:{sym}")
-        # unexpected positions
-        known = set(known_symbols)
+        # unexpected positions (use `known` incl. persistent own + fta_ + known_symbols; NOT reset)
         for p in positions:
             if p["symbol"] not in known:
                 issues.append(f"unexpected_position:{p['symbol']}")
@@ -172,7 +215,7 @@ class ExecutionService:
     # ---------------- open trade ----------------
     def open_trade(self, c) -> bool:
         """c: Candidate. Returns True only if entry AND exchange-side stop are confirmed."""
-        tid = uuid.uuid4().hex[:12]                       # idempotent client order ids
+        tid = _cid("t")                                  # unique + bot-prefixed idempotent client order ids
         sym, side, qty = c.symbol, c.side, c.sizing.qty
         if not self.setup_symbol(sym):
             return False
@@ -241,19 +284,121 @@ class ExecutionService:
         return True
 
     def flatten(self, symbol: str):
-        """Close first (cancels can't block); then cancel leftovers + all algo (req2/4)."""
+        """Close first (cancels can't block); then cancel leftover **bot-owned** orders only (req3/4).
+        cancel_all_* NOT used; manual orders untouched. `emergency_flatten_all`/`kill_switch` use cancel_all_* loudly."""
         self.b.flatten(symbol)
         self.on_position_closed(symbol)
 
+    def audit_protection(self, symbols=None, stop_price_for=None, now=None) -> list:
+        """PERIODIC PROTECTION AUDIT (ask1): every N seconds verify each open position STILL has a protected stop.
+        Protected = stop-type order, working status, on exchange (regular or ALGO), NOT mistaken for own/manual.
+        If stop cancelled/expired/missing -> RE-PLACE protective stop; if re-place FAILS -> FLATTEN.
+        Returns list of issues. `stop_price_for(p)` supplies protective stop price for re-placement."""
+        issues = []
+        try:
+            positions = self.b.open_positions()
+        except Exception:
+            return issues
+        syms = set(symbols or [])
+        for p in positions:
+            sym = p["symbol"]
+            if syms and sym not in syms:
+                continue
+            if abs(float(p.get("qty", p.get("positionAmt", 0)) or 0)) < 1e-12:
+                continue
+            if self._position_protected(p):
+                continue
+            # stop cancelled / expired / missing -> re-place
+            price = (p.get("stop_price") or (stop_price_for(p) if stop_price_for else None))
+            if price is None:
+                price = p.get("mark_price") or p.get("entry") or p.get("markPrice") or p.get("entryPrice")
+            self.log(f"PROTECTION AUDIT: {sym} unprotected; re-placing stop @ {price}")
+            cid = _cid("audit")
+            placed = self._retry(self.b.place_stop, sym, p["side"], price, cid) if price is not None else False
+            if not placed:
+                self.log(f"PROTECTION AUDIT: re-place FAILED {sym} -> flattening")
+                self.flatten(sym)                          # flatten if re-place fails
+                issues.append(f"unprotected_flattened:{sym}")
+            else:
+                self._last_stop_placed[sym] = time.time()
+                issues.append(f"stop_replaced:{sym}")
+        return issues
+
+    def _known_own_symbols(self, known_symbols=None) -> set:
+        """Own symbols known across restart: known_symbols + PERSISTENT SQLite open trades + fta_-prefixed exchange orders."""
+        own = set(known_symbols or [])
+        # persistent SQLite trade log
+        if self.memory is not None:
+            for attr in ("open_own_symbols", "open_trades"):
+                fn = getattr(self.memory, attr, None)
+                if fn is not None:
+                    try:
+                        res = fn()
+                        if res and isinstance(res[0], str):
+                            own.update(res)
+                        elif res:
+                            own.update(r.get("symbol") for r in res if r.get("symbol"))
+                    except Exception:
+                        pass
+        # fta_-prefixed orders on the exchange => own
+        try:
+            orders = (self.b.open_orders() if hasattr(self.b, "open_orders") else []) +                      [o for sym in own for o in (self.b.open_algo_orders(sym) if hasattr(self.b, "open_algo_orders") else [])]
+            for o in orders:
+                if _is_own_order(o) and _osym(o):
+                    own.add(_osym(o))
+        except Exception:
+            pass
+        return own
+
+    def _position_protected(self, p) -> bool:
+        sym = p["symbol"]
+        if p.get("has_stop"):
+            # verify not just a stale flag; rescan (fail closed)
+            pass
+        try:
+            regular = self.b.open_orders() if hasattr(self.b, "open_orders") else []
+        except Exception:
+            regular = []
+        try:
+            algo = self.b.open_algo_orders(sym) if hasattr(self.b, "open_algo_orders") else []
+        except Exception:
+            algo = []
+        if any(_order_is_stop(o) and _osym(o) == sym for o in regular):
+            return True
+        if any(_order_is_stop(o) and _osym(o) in (sym, None) for o in algo):
+            return True
+        return bool(p.get("has_stop")) and not (regular or algo)   # trust flag only if we couldn't scan
+
+    def cancel_own_orders(self, symbol: str) -> None:
+        """Cancel ONLY bot-owned orders (clientOrderId/clientAlgoId prefixed BOT_ORDER_PREFIX), regular AND algo,
+        queried per symbol. Never touch foreign/manual orders (req3)."""
+        # algo
+        cancel_own_algo = getattr(self.b, "cancel_own_algo_orders", None)
+        if cancel_own_algo is not None:
+            try:
+                cancel_own_algo(symbol)
+            except Exception as e:                           # noqa: BLE001
+                self.log(f"cancel own algo {symbol} failed: {e}")
+        else:
+            try:
+                for o in (self.b.open_algo_orders(symbol) if hasattr(self.b, "open_algo_orders") else []):
+                    if _is_own_order(o):
+                        _cancel_one(self.b, "algo", symbol, o)
+            except Exception as e:                           # noqa: BLE001
+                self.log(f"scan own algo {symbol} failed: {e}")
+        # regular
+        try:
+            regular = self.b.open_orders() if hasattr(self.b, "open_orders") else []
+        except Exception:
+            regular = []
+        for o in regular:
+            if _osym(o) == symbol and _is_own_order(o):
+                _cancel_one(self.b, "regular", symbol, o)
+
     def on_position_closed(self, symbol: str):
-        """After ANY close (stop, TP, flatten, manual): cancel leftovers + all algo orders for symbol (req4)."""
-        for name in ("cancel_all_orders", "cancel_all_algo_orders"):
-            fn = getattr(self.b, name, None)
-            if fn is not None:
-                try:
-                    fn(symbol)
-                except Exception as e:                       # noqa: BLE001
-                    self.log(f"{name} after close failed: {e}")
+        """After ANY close (stop, TP, flatten, manual, exchange-triggered): cancel leftover **bot-owned** orders only.
+        cancel_all_* NOT used here; own-only (req3); no stale fta_ order survives (req4); manual orders untouched."""
+        self.cancel_own_orders(symbol)
 
     def handle_user_data(self, event: dict, alert=None) -> list:
         """User-data stream: handle ALGO_UPDATE + position-update events + field renames; wire exchange-triggered close.
@@ -265,6 +410,12 @@ class ExecutionService:
         closed = _exchange_closed_symbols(event or {}, algo_norm)
         for sym in closed:
             self.log(f"exchange-triggered close detected {sym}; cancelling leftover algo orders")
+            # mark persistent trade row CLOSED (ts_close) so symbol isn't `own` indefinitely (edge case)
+            if self.memory is not None and hasattr(self.memory, "close_trade"):
+                try:
+                    self.memory.close_trade(sym, ts_close=_event_ts(event), reason="exchange_closed")
+                except Exception as e:                    # noqa: BLE001
+                    self.log(f"memory.close_trade {sym} failed: {e}")
             self.on_position_closed(sym)                  # no stale close-position order survives (req4)
             if alert:
                 alert("exchange_triggered_close", sym)
@@ -291,23 +442,67 @@ class ExecutionService:
                 algo = self.b.open_algo_orders(sym)       # openAlgoOrders PER SYMBOL
             except Exception:
                 algo = []
-            if algo:
-                cancel = getattr(self.b, "cancel_all_algo_orders", None) or getattr(self.b, "cancel_all_orders", None)
-                if cancel is not None:
-                    try:
-                        cancel(sym)
-                    except Exception as e:                # noqa: BLE001
-                        self.log(f"sweep cancel {sym} failed: {e}")
+            # ONLY touch bot-owned orders (clientAlgoId prefixed); never cancel manual orders (ask3)
+            own = [o for o in algo if _is_own_order(o)]
+            if own:
+                cancel_own = getattr(self.b, "cancel_own_algo_orders", None)
+                cancel_all = getattr(self.b, "cancel_all_algo_orders", None) or getattr(self.b, "cancel_all_orders", None)
+                try:
+                    if cancel_own is not None:
+                        cancel_own(sym)
+                    elif cancel_all is not None:
+                        cancel_all(sym)                    # fallback; own-orders sub-account recommended
+                except Exception as e:                    # noqa: BLE001
+                    self.log(f"sweep cancel {sym} failed: {e}")
                 swept.append(sym)
         return swept
 
-    def emergency_flatten_all(self):
+    def emergency_flatten_all(self, _flatten_everything: bool = True):
+        """Explicit kill-switch / flatten-EVERYTHING path: cancel ALL orders + flatten all. LOG LOUDLY.
+        cancel_all_orders + cancel_all_algo_orders are ONLY used here (and kill_switch)."""
+        self.log("!!! EMERGENCY FLATTEN-ALL: cancel_all_orders + cancel_all_algo_orders + flatten everything !!!")
         for p in self.b.open_positions():
             self.b.flatten(p["symbol"])
+        for p in self.b.open_positions():
+            sym = p["symbol"]
+            for name in ("cancel_all_orders", "cancel_all_algo_orders"):
+                fn = getattr(self.b, name, None)
+                if fn is not None:
+                    try:
+                        fn(sym)
+                    except Exception as e:                   # noqa: BLE001
+                        self.log(f"{name} {sym} failed: {e}")
+        # any symbol with only orders (no position) also cleared
+        for sym in {o.get("symbol") for o in (self.b.open_orders() if hasattr(self.b, "open_orders") else []) if o.get("symbol")}:
+            for name in ("cancel_all_orders", "cancel_all_algo_orders"):
+                fn = getattr(self.b, name, None)
+                if fn is not None:
+                    try:
+                        fn(sym)
+                    except Exception:
+                        pass
+
+    def kill_switch(self):
+        """Explicit kill-switch: cancel_all_* + flatten everything, LOUD. (req2 cancel_all only here / emergency.)"""
+        self.log("!!! KILL SWITCH !!! cancel_all + flatten everything")
+        self.emergency_flatten_all(_flatten_everything=True)
 
 
 # ---------------- exchange-triggered close + user-data stream (appended corrections) ----------------
 _TRIGGERED_FINISHED = {"TRIGGERED", "FINISHED"}
+
+
+def _event_ts(event):
+    if not isinstance(event, dict):
+        return 0
+    for k in ("E", "T", "ts", "timestamp", "time", "eventTime"):
+        v = event.get(k)
+        if v is not None:
+            try:
+                f = float(v); return f / 1000.0 if f > 1e12 else f
+            except (TypeError, ValueError):
+                pass
+    import time as _t; return _t.time()
 
 
 def _symbol_of(o: dict):

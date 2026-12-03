@@ -77,8 +77,8 @@ def monitor(pos: Position, price: float, f5, ctx: MarketCtx, cfg: Config, now: f
             return MonitorResult("exit", reason="kill_switch")
         if state.realized_pnl_today <= -cfg.daily_loss_limit_pct * cfg.total_capital:
             return MonitorResult("exit", reason="daily_loss_limit")
-    if state is not None and state.halted:
-        return MonitorResult("exit", reason="halted_mismatch")
+    # NOTE (req2): `halted` blocks NEW ENTRIES only (risk.can_open / hard_gates); it does NOT stop
+    # auditing / protecting / tightening / flattening OWN open positions. kill_switch is separate (emergency).
 
     # update favorable excursion
     favorable = (price - pos.entry) * sgn
