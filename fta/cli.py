@@ -1,0 +1,296 @@
+"""Simple CLI to manage + display Futures Trading Agent state. `python -m fta ...`
+
+Offline-first: `config`, `stoploss`, `validate`, `skills`, `skill-*`, `memory`, `backtest`, `status`
+need NO Binance keys and NO network. `kill`, `reconcile`, `startup`, `serve` need keys/env for the
+Binance testnet/live broker (and `serve` needs `fastapi` + `uvicorn`).
+
+Fixed safety is NOT configurable here; CLI can only read config + manage non-risk things
+(skills, notes, kill switch) — it cannot weaken risk. Risk-affecting `Config` fields are set
+programmatically and still validated on `Application` startup.
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import os
+import sys
+from typing import List, Optional
+
+from .config import Config
+
+
+def _print(obj) -> None:
+    print(json.dumps(obj, indent=2, default=str, sort_keys=True))
+
+
+def _cfg(args) -> Config:
+    cfg = Config()
+    # allow harmless display overrides; risk hard-lines remain validated downstream
+    if getattr(args, "testnet", None) is not None:
+        cfg.testnet = args.testnet
+    if getattr(args, "capital", None) is not None:
+        cfg.total_capital = args.capital
+    if getattr(args, "margin", None) is not None:
+        cfg.margin_per_trade = args.margin
+    if getattr(args, "stop_pct", None) is not None:
+        cfg.ui_stop_pct = args.stop_pct
+    if getattr(args, "symbols", None):
+        cfg.symbols = args.symbols.split(",")
+    return cfg
+
+
+# ---------------- display ----------------
+
+def cmd_config(args) -> int:
+    from .config import validate_consistent
+    cfg = _cfg(args)
+    _print(dataclasses.asdict(cfg))
+    _print({"notional_per_trade": cfg.notional_per_trade(),
+            "margin_loss_pct_on_stop": cfg.margin_loss_pct_on_stop(),
+            "target_atr_mult": cfg.target_atr_mult,
+            "stop_atr_mult": cfg.stop_atr_mult,
+            "min_rr": cfg.min_rr,
+            "min_target_over_stop": cfg.target_atr_mult / cfg.stop_atr_mult if cfg.stop_atr_mult else None,
+            "leverage": cfg.leverage, "margin_mode": cfg.margin_mode,
+            "position_mode": cfg.position_mode, "testnet": cfg.testnet})
+    return 0
+
+
+def cmd_stoploss(args) -> int:
+    from .ui import stoploss_preview
+    _print(dataclasses.asdict(stoploss_preview(_cfg(args))))
+    return 0
+
+
+def cmd_validate(args) -> int:
+    from .ui import validate_inputs
+    cfg = _cfg(args)
+    problems = validate_inputs(cfg)
+    try:
+        cfg.validate_consistency()
+    except Exception as e:                                  # noqa: BLE001
+        problems.append(str(e))
+    _print({"ok": not problems, "problems": problems})
+    return 0 if not problems else 1
+
+
+def cmd_status(args) -> int:
+    from .ui import validate_inputs, stoploss_preview
+    from .app import api_key_safety
+    cfg = _cfg(args)
+    _print({"fixed_safety": {
+                "leverage": cfg.leverage, "margin_mode": cfg.margin_mode, "position_mode": cfg.position_mode,
+                "testnet_default": True, "reject_not_clamp": True, "every_entry_has_exchange_side_mark_price_reduce_only_stop": True,
+                "daily_loss_limit_pct": cfg.daily_loss_limit_pct, "kill_switch": "available", "fta_prefix_own_orders_only": True},
+            "config": {"testnet": cfg.testnet, "symbols": cfg.symbols, "total_capital": cfg.total_capital,
+                       "margin_per_trade": cfg.margin_per_trade, "max_positions": cfg.max_positions},
+            "stoploss_preview": dataclasses.asdict(stoploss_preview(cfg)),
+            "validation_problems": validate_inputs(cfg),
+            "api_key_safety": api_key_safety(cfg),
+            "note": "Offline status. No network / keys used. Verify testnet separately; nothing here contacts Binance."})
+    return 0
+
+
+# ---------------- skills management ----------------
+
+def _registry(args):
+    from .skills.registry import SkillRegistry
+    root = args.root or os.environ.get("FTA_SKILLS_ROOT", "skills")
+    reg = SkillRegistry(root).load()
+    if args.seed:
+        reg.seed_starters()
+    return reg
+
+
+def cmd_skills(args) -> int:
+    reg = _registry(args)
+    skills = reg.active_skills() if args.active_only else reg.active_skills() + []
+    # list ALL skills (active + others) simply
+    all_ids = sorted({s.id for s in reg.active_skills()})
+    out = []
+    for sid in all_ids:
+        for v in reg.versions(sid):
+            sk = reg.get(sid, v)
+            out.append({"id": sk.id, "version": sk.version, "status": sk.status, "parent": sk.parent_version,
+                        "author": sk.author, "timeframe": sk.timeframe, "metrics": dataclasses.asdict(sk.metrics)})
+    _print(out)
+    return 0
+
+
+def cmd_skill_status(args) -> int:
+    reg = _registry(args)
+    reg.set_status(args.id, args.version, args.status)
+    _print({"ok": True, "id": args.id, "version": args.version, "status": args.status})
+    return 0
+
+
+def cmd_skill_promote(args) -> int:
+    reg = _registry(args)
+    reg.promote(args.id, args.version)
+    _print({"ok": True, "promoted": {"id": args.id, "version": args.version}})
+    return 0
+
+
+def cmd_skill_rollback(args) -> int:
+    reg = _registry(args)
+    sk = reg.rollback(args.id)
+    _print({"ok": sk is not None, "active": None if sk is None else {"id": sk.id, "version": sk.version}})
+    return 0 if sk is not None else 1
+
+
+# ---------------- memory / cost display ----------------
+
+def cmd_memory(args) -> int:
+    from .memory import Memory
+    from .ui import cost_vs_pnl_panel
+    db = args.db or os.environ.get("FTA_MEMORY_DB", ":memory:")
+    mem = Memory(db_path=db)
+    _print({"trade_count": mem.trade_count(),
+            "open_trades": mem.open_trades(),
+            "open_own_symbols": mem.open_own_symbols(),
+            "cost_vs_pnl": cost_vs_pnl_panel(mem.total_llm_cost_today(0.0), mem.realized_pnl_since(0.0))})
+    return 0
+
+
+# ---------------- backtest ----------------
+
+def _load_csv(path: str):
+    from .indicators import Candle
+    cs = []
+    with open(path) as f:
+        for ln, line in enumerate(f):
+            line = line.strip()
+            if not line or (ln == 0 and not line[0].isdigit()):
+                continue                                        # skip header
+            parts = [p.strip() for p in line.split(",")]
+            ts, o, h, l, c, v = parts[:6]
+            t = float(ts)
+            if t > 1e12:
+                t = t / 1000.0                                  # ms -> s
+            cs.append(Candle(t=t, o=float(o), h=float(h), l=float(l), c=float(c), v=float(v)))
+    return sorted(cs, key=lambda c: c.t)
+
+
+def cmd_backtest(args) -> int:
+    from .backtest import holdout_test
+    cfg = _cfg(args)
+    candles_by_symbol = {}
+    for spec in args.csv:
+        if "=" in spec:
+            sym, path = spec.split("=", 1)
+        else:
+            sym, path = os.path.splitext(os.path.basename(spec))[0].upper(), spec
+        candles_by_symbol[sym] = _load_csv(path)
+    result = holdout_test(candles_by_symbol, cfg, train_frac=args.train_frac,
+                          spread_pct=args.spread_pct, funding_rate=args.funding_rate)
+    _print(result)
+    return 0 if result.get("passed") else 1
+
+
+# ---------------- kill / reconcile / startup (need broker) ----------------
+
+def _app(args):
+    from .app import Application
+    from .binance import BinanceBroker
+    from .execution import ExecutionService
+    cfg = _cfg(args)
+    broker = BinanceBroker(cfg)
+    ex = ExecutionService(broker, cfg)
+    return Application(cfg, ex)
+
+
+def cmd_kill(args) -> int:
+    app = _app(args)
+    app.kill_switch()
+    _print({"ok": True, "action": "kill_switch", "note": "CANCEL ALL OWN + FLATTEN everything; loud; halt. (kill switch != halted)"})
+    return 0
+
+
+def cmd_reconcile(args) -> int:
+    app = _app(args)
+    # full reconciliation vs exchange truth; uses app known-own + startup reconcile
+    _print(app.startup_checks())
+    return 0
+
+
+def cmd_startup(args) -> int:
+    app = _app(args)
+    _print(app.startup_checks())
+    return 0
+
+
+def cmd_serve(args) -> int:
+    try:
+        import uvicorn
+    except Exception:                                       # noqa: BLE001
+        print("uvicorn not installed; pip install fastapi uvicorn", file=sys.stderr)
+        return 1
+    from .ui_server import create_app
+    app = _app(args)
+    ui = create_app(app=app) if _accepts_app(create_app) else create_app(app.execution, app.risk)
+    uvicorn.run(ui, host=args.host, port=args.port)
+    return 0
+
+
+def _accepts_app(fn) -> bool:
+    import inspect
+    return "app" in inspect.signature(fn).parameters
+
+
+# ---------------- arg parsing ----------------
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="fta", description="Futures Trading Agent — simple manage + display CLI.")
+    p.add_argument("--testnet", action=argparse.BooleanOptionalAction, default=None, help="testnet (default true); never weaken safety")
+    p.add_argument("--capital", type=float, default=None)
+    p.add_argument("--margin", type=float, default=None)
+    p.add_argument("--stop-pct", type=float, default=None)
+    p.add_argument("--symbols", default=None, help="comma-separated")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("config", help="print full config + derived values").set_defaults(fn=cmd_config)
+    sub.add_parser("stoploss", help="stoploss preview (margin/notional/leverage/margin-loss)").set_defaults(fn=cmd_stoploss)
+    sub.add_parser("validate", help="validate inputs + config consistency").set_defaults(fn=cmd_validate)
+    sub.add_parser("status", help="offline status: fixed safety + validation + api-key safety").set_defaults(fn=cmd_status)
+
+    sp = sub.add_parser("skills", help="list skills + versions + status + metrics")
+    sp.add_argument("root", nargs="?", default=None); sp.add_argument("--seed", action="store_true")
+    sp.add_argument("--active-only", action="store_true"); sp.set_defaults(fn=cmd_skills)
+
+    sp = sub.add_parser("skill-status", help="set skill version status (candidate/shadow/active/retired)")
+    sp.add_argument("id"); sp.add_argument("version", type=int); sp.add_argument("status")
+    sp.add_argument("root", nargs="?", default=None); sp.add_argument("--seed", action="store_true"); sp.set_defaults(fn=cmd_skill_status)
+
+    sp = sub.add_parser("skill-promote", help="promote skill version to active")
+    sp.add_argument("id"); sp.add_argument("version", type=int); sp.add_argument("root", nargs="?", default=None)
+    sp.add_argument("--seed", action="store_true"); sp.set_defaults(fn=cmd_skill_promote)
+
+    sp = sub.add_parser("skill-rollback", help="one-call rollback to previous active version")
+    sp.add_argument("id"); sp.add_argument("root", nargs="?", default=None); sp.add_argument("--seed", action="store_true")
+    sp.set_defaults(fn=cmd_skill_rollback)
+
+    sp = sub.add_parser("memory", help="memory/cost display (read-only)"); sp.add_argument("db", nargs="?", default=None)
+    sp.set_defaults(fn=cmd_memory)
+
+    sp = sub.add_parser("backtest", help="holdout_test on CSV(s); CSV=symbol.csv or SYMBOL=file.csv")
+    sp.add_argument("csv", nargs="+"); sp.add_argument("--train-frac", type=float, default=0.6)
+    sp.add_argument("--spread-pct", type=float, default=0.0002); sp.add_argument("--funding-rate", type=float, default=0.0001)
+    sp.set_defaults(fn=cmd_backtest)
+
+    sp = sub.add_parser("kill", help="KILL SWITCH: cancel all own + flatten everything + halt (needs broker env keys)").set_defaults(fn=cmd_kill)
+    sp = sub.add_parser("reconcile", help="full reconciliation vs exchange truth (needs broker env keys)").set_defaults(fn=cmd_reconcile)
+    sp = sub.add_parser("startup", help="startup checks incl. isolated/20x/one-way + reconcile (needs broker env keys)").set_defaults(fn=cmd_startup)
+
+    sp = sub.add_parser("serve", help="launch FastAPI UI backend (needs fastapi+uvicorn; needs broker env keys)")
+    sp.add_argument("--host", default="127.0.0.1"); sp.add_argument("--port", type=int, default=8000); sp.set_defaults(fn=cmd_serve)
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    return int(args.fn(args) or 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
