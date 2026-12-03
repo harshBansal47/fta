@@ -2,3 +2,5 @@ __pycache__/
 *.pyc
 *.pyo
 .pytest_cache/
+fta_config.json
+fta_secrets.json

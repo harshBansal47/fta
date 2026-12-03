@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from fta.config import Config, SymbolInfo
+from fta.config import Config, SymbolInfo, DEFAULT_MIN_NOTIONAL
 from fta.risk import RiskManager
 from fta.execution import ExecutionService
 from fta.agent import BudgetGuard
@@ -28,7 +28,7 @@ def minimum_capital_required(cfg: Config, symbol_info: Optional[SymbolInfo], dai
     (c) measured daily cost of running the agent. If daily agent cost is large vs
         realistic daily edge on the capital, capital is too small -> run rules-only.
     """
-    min_notional = symbol_info.min_notional if symbol_info else cfg.min_notional
+    min_notional = symbol_info.min_notional if symbol_info else DEFAULT_MIN_NOTIONAL
     # (a) stop-based size: notional = risk / stop_frac; need notional>=min_notional AND margin=notional/L
     #     with notional ~ margin_per_trade*L; smallest margin to place min notional:
     min_margin_for_notional = min_notional / cfg.leverage
@@ -57,9 +57,12 @@ def api_key_safety(cfg: Config) -> list:
     """API key safety (doc 7): trade permission only, no withdrawals, IP whitelist; keys never reach agent."""
     notes = []
     # keys are read from env by the broker adapter; never stored in Config; agent code has no access.
+    # optional local gitignored fta_secrets.json only populates env (fta.secrets); env vars take precedence.
     notes.append("trade permission ONLY; disable withdrawals on the Binance API key")
     notes.append("IP-whitelist the key to this host")
-    notes.append("keys read from env; never in config file / notes / logs / agent sandbox")
+    notes.append("keys read from env; never in trading config (fta_config.json / Config) / notes / logs / agent sandbox")
+    notes.append("optional LOCAL gitignored fta_secrets.json (chmod 600, fta.secrets) only populates env; "
+                 "never returned/logged/sent to agent; existing env vars take precedence; env-only still works")
     if not cfg.testnet:
         notes.append("LIVE MODE: confirm you intend real money; passed all go-live gates (doc 12)")
     return notes

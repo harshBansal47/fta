@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>FTA · Inputs — configure before starting the agent</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ctext y='26' font-size='26'%3E%F0%9F%A4%96%3C/text%3E%3C/svg%3E">
+<style>
+:root{--bg:#f4f6f9;--card:#fff;--ink:#0f172a;--mut:#64748b;--line:#e2e8f0;--up:#0e9f6e;--down:#dc2626;--warn:#d97706;--acc:#4f46e5;--soft:#eef2f7;color-scheme:light}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0a0e16;--card:#121826;--ink:#e6eaf2;--mut:#8b96a9;--line:#232c3d;--up:#34d399;--down:#f87171;--warn:#fbbf24;--acc:#818cf8;--soft:#1a2234;color-scheme:dark}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:1100px;margin:0 auto;padding:16px}
+header{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:12px}
+h1{font-size:18px;margin:0}h2{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--mut);margin:0 0 6px;font-weight:600}
+a{color:var(--acc)}.sub{color:var(--mut);font-size:12px}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:99px;font-size:12px;font-weight:600;background:var(--soft);color:var(--mut)}
+fieldset.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 14px 16px;margin:0 0 14px;min-width:0}
+fieldset.card legend{padding:0 6px;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--mut);font-weight:600}
+.grid{display:grid;gap:10px 14px;grid-template-columns:repeat(auto-fill,minmax(260px,1fr))}
+.field{min-width:0}.field label{display:block;font-size:12px;color:var(--mut);margin:0 0 3px}
+.field .name{font-size:11px;color:var(--mut);opacity:.75;margin-left:4px}
+.field .help{font-size:11px;color:var(--mut);margin-top:3px;display:block}
+.field.ro{opacity:.8}
+input,textarea,select{font:inherit;width:100%;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink)}
+input[type=checkbox]{width:auto;margin:4px 0}
+input[readonly],input:disabled,textarea:disabled{background:var(--soft);color:var(--mut);cursor:not-allowed}
+input[type=number]{font-variant-numeric:tabular-nums}
+textarea{min-height:64px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;resize:vertical}
+button{font:inherit;cursor:pointer;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:8px;padding:8px 14px}
+button:hover{border-color:var(--acc)}
+button.primary{background:var(--acc);color:#fff;border-color:var(--acc);font-weight:700}
+button.ghost{padding:4px 10px;font-size:12px}
+.actions{position:sticky;bottom:0;background:var(--bg);border-top:1px solid var(--line);padding:12px 0;display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:8px}
+#out{white-space:pre-wrap;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px;margin-top:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;max-height:320px;overflow:auto;display:none}
+.ok{color:var(--up)}.bad{color:var(--down)}.warn{color:var(--warn)}
+.banner{background:var(--soft);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:14px;font-size:13px}
+.ro-tag{font-size:10px;font-weight:700;padding:1px 6px;border-radius:5px;background:var(--soft);color:var(--mut);margin-left:4px}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <h1>⚙️ Inputs <span class="pill" id="mode">…</span></h1>
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+    <a href="/">← Dashboard</a>
+    <button id="theme" class="ghost" title="Toggle theme">◐</button>
+  </div>
+</header>
+
+<div class="banner">
+  Configure everything <b>before starting the agent</b>. Every field is prefilled with its current value
+  (defaults come from <code>fta.config.Config</code>). Fields are grouped into related sections.
+  <b>Read-only</b> fields are fixed safety (20× isolated · one-way · testnet-first · kill switch is separate).
+  Saving rebuilds and validates a new config; nothing is applied unless every check passes.
+  API keys are <b>not</b> stored here — only env var <i>names</i>; keys are read from the environment at runtime.
+</div>
+
+<form id="f" onsubmit="return false">
+  <div id="sections"><p class="sub">Loading…</p></div>
+  <div class="actions">
+    <button id="save" class="primary" type="button">Save configuration</button>
+    <button id="start" class="primary" type="button">Save &amp; start agent</button>
+    <button id="reset" class="ghost" type="button" title="Reload current values from the backend">Reset</button>
+    <span class="sub" id="status"></span>
+  </div>
+</form>
+
+<pre id="out"></pre>
+<div class="sub" style="margin:14px 0">Saved config is persisted and applied before agent startup; agent startup checks still run on a connected broker. Kill switch: <a href="/">dashboard</a>.</div>
+</div>
+<script>
+(function(){
+"use strict";
+var $=function(i){return document.getElementById(i)};
+function E(s){return String(s==null?"":s).replace(/[&<>"']/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]})}
+var API=(new URLSearchParams(location.search).get("api"))||"";
+var SCHEMA=[];
+
+function get(p){return fetch(API+p,{headers:{accept:"application/json"}}).then(function(r){if(!r.ok)throw new Error(r.status);return r.json()})}
+function post(p,body){return fetch(API+p,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body||{})}).then(function(r){return r.json().then(function(j){return{ok:r.ok,status:r.status,json:j}})})}
+
+function renderField(f){
+  var id="in_"+f.name, ro=f.read_only;
+  var html="<div class='field"+(ro?" ro":"")+"' data-name='"+E(f.name)+"'>";
+  html+="<label for='"+id+"'>"+E(f.label)+"<span class='name'>"+E(f.name)+"</span>"+(ro?"<span class='ro-tag'>read-only</span>":"")+"</label>";
+  var val=f.value==null?"":f.value;
+  if(f.kind==="boolean"){
+    html+="<input id='"+id+"' name='"+E(f.name)+"' type='checkbox' data-kind='boolean'"+(f.value?" checked":"")+(ro?" disabled":"")+">";
+  }else if(f.kind==="json"){
+    var jtxt=(f.value==null)?"":JSON.stringify(f.value,null,2);
+    html+="<textarea id='"+id+"' name='"+E(f.name)+"' data-kind='json'"+(ro?" disabled":"")+">"+E(jtxt)+"</textarea>";
+  }else{
+    var type=(f.kind==="integer"||f.kind==="number")?"number":"text";
+    var step=f.kind==="integer"?"1":"any";
+    var ph=f.placeholder||(f.default==null?"":"default: "+f.default);
+    var vstr=(typeof val==="number"&&!isFinite(val))?"":val;
+    var listAttr=(f.choices&&!ro)?(" list='dl_"+id+"'"):"";
+    html+="<input id='"+id+"' name='"+E(f.name)+"' type='"+type+"' step='"+step+"' value='"+E(vstr)+"' placeholder='"+E(ph)+"' data-kind='"+E(f.kind)+"'"+(ro?" disabled":"")+listAttr+">";
+    if(f.choices&&!ro){html+="<datalist id='dl_"+id+"'>"+f.choices.map(function(c){return"<option value='"+E(c)+"'>"}).join("")+"</datalist>";}
+  }
+  if(f.help)html+="<span class='help'>"+E(f.help)+"</span>";
+  return html+"</div>";
+}
+
+function render(schema){
+  var h="";
+  schema.forEach(function(sec){
+    h+="<fieldset class='card'><legend>"+E(sec.title)+"</legend>";
+    h+="<div class='sub' style='margin:0 0 8px'>"+E(sec.description)+"</div>";
+    h+="<div class='grid'>"+sec.fields.map(renderField).join("")+"</div></fieldset>";
+  });
+  $("sections").innerHTML=h;
+}
+
+function collect(){
+  var values={};
+  document.querySelectorAll(".field").forEach(function(div){
+    var name=div.dataset.name, inp=div.querySelector("[name]");
+    if(!inp||inp.disabled)return;               /* read-only / disabled not submitted */
+    if(inp.dataset.kind==="boolean"){values[name]=inp.checked;return;}
+    var raw=inp.value;
+    if(raw===""){return;}                        /* empty -> keep current */
+    if(inp.dataset.kind==="json"){values[name]=raw;return;}   /* raw JSON text */
+    if(inp.dataset.kind==="integer"||inp.dataset.kind==="number"){values[name]=raw;return;}
+    values[name]=raw;
+  });
+  return values;
+}
+
+function show(msg,cls){$("status").innerHTML="<span class='"+(cls||"")+"'>"+E(msg)+"</span>"}
+function showOut(obj){$("out").style.display="block";$("out").textContent=JSON.stringify(obj,null,2)}
+
+function load(){
+  return get("/api/inputs").then(function(r){
+    SCHEMA=r.sections||[];
+    render(SCHEMA);
+    $("mode").textContent=(r.config&&r.config.testnet)?"TESTNET":"LIVE";
+    show("loaded "+SCHEMA.reduce(function(a,s){return a+s.fields.length},0)+" inputs");
+  }).catch(function(e){show("failed to load: "+e,"bad")});
+}
+
+function submit(path,btn){
+  var values=collect();btn.disabled=true;
+  return post(path,{values:values}).then(function(res){
+    var j=res.json||{};
+    if(j.ok){show((j.started?"agent started":"configuration saved"),"ok");}
+    else{show((j.problems&&j.problems.length?j.problems.length+" problem(s)":"failed"),"bad");}
+    showOut(j);
+  }).catch(function(e){show("request failed: "+e,"bad")}).then(function(){btn.disabled=false;});
+}
+
+$("save").addEventListener("click",function(){submit("/api/inputs",this)});
+$("start").addEventListener("click",function(){submit("/api/inputs/start",this)});
+$("reset").addEventListener("click",load);
+$("theme").addEventListener("click",function(){var r=document.documentElement,d=r.dataset.theme==="dark"||(!r.dataset.theme&&matchMedia("(prefers-color-scheme:dark)").matches);r.dataset.theme=d?"light":"dark"});
+load();
+})();
+</script>
+</body>
+</html>

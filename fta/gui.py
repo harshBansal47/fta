@@ -38,6 +38,7 @@ def _jsonable(o):
 
 def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                    skills_root: str = "skills", memory_db: str = ":memory:",
+                   config_path: Optional[str] = None,
                    kill_cb=None, promote_cb=None, rollback_cb=None) -> "FastAPI":
     if FastAPI is None:
         raise RuntimeError("FastAPI not installed; pip install fastapi uvicorn")
@@ -46,7 +47,15 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
     from fta.skills.registry import SkillRegistry
     from fta.memory import Memory
 
-    cfg = cfg or (app.cfg if app is not None else Config())
+    # persisted config target (Inputs page writes here); auto-loaded on cold start
+    config_path = config_path or os.environ.get("FTA_CONFIG_PATH") or DEFAULT_CONFIG_PATH
+
+    if cfg is not None:
+        pass
+    elif app is not None:
+        cfg = app.cfg
+    else:
+        cfg = _load_persisted_config(config_path) or Config()
     registry = SkillRegistry(skills_root).load(); registry.seed_starters()
     mem = Memory(db_path=memory_db)
     api = FastAPI(title="Futures Trading Agent — simple GUI")
@@ -57,10 +66,146 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
             return app.registry
         return registry
 
+    # ---------- Inputs page (human-operator config channel; agent can never edit config) ----------
+    def _apply_inputs(values: dict):
+        """Validate + apply a submitted form onto a NEW frozen Config; persist; sync live app.
+
+        Returns (ok, problems, applied_cfg). NOTHING is applied unless every check passes.
+        """
+        nonlocal cfg
+        from fta.inputs_spec import apply_overrides, sync_app
+        new_cfg, problems = apply_overrides(cfg, values)
+        if new_cfg is None:
+            return False, problems, None
+        # persist (human-set, re-validated; agent has no write path here)
+        try:
+            new_cfg.save(config_path)
+        except OSError as e:
+            problems.append(f"could not persist config to {config_path}: {e}")
+        cfg = new_cfg
+        sync_app(app, new_cfg)
+        return not problems, problems, new_cfg
+
+    @api.get("/api/inputs")
+    def inputs_schema_endpoint():
+        from fta.inputs_spec import inputs_schema, public_view, READ_ONLY_FIELDS
+        return {
+            "sections": inputs_schema(cfg),
+            "config": public_view(cfg),
+            "read_only_fields": sorted(READ_ONLY_FIELDS),
+            "config_path": config_path,
+            "agent_enabled": bool(cfg.agent_enabled),
+            "note": "Set everything BEFORE starting the agent. Validated config is applied + persisted; "
+                    "nothing applies unless all checks pass. Fixed safety is read-only. "
+                    "API keys are env vars, never config.",
+        }
+
+    @api.post("/api/inputs")
+    def apply_inputs(payload: Optional[dict] = None):
+        """Apply submitted values -> new validated Config (+persist). Body: {\"values\": {...}} or raw map."""
+        from fta.inputs_spec import public_view
+        payload = payload or {}
+        values = payload.get("values", payload) if isinstance(payload, dict) else payload
+        ok, problems, applied = _apply_inputs(values)
+        return {"ok": ok, "problems": problems, "config": public_view(cfg), "applied": public_view(applied) if applied else None}
+
+    @api.post("/api/inputs/start")
+    def apply_inputs_and_start(payload: Optional[dict] = None):
+        """Apply + validate + persist config, then run agent startup checks. Agent cannot start on problems."""
+        payload = payload or {}
+        values = payload.get("values", payload) if isinstance(payload, dict) else payload
+        ok, problems, applied = _apply_inputs(values)
+        result = {"ok": ok, "applied": bool(applied), "problems": list(problems),
+                  "started": False, "config_path": config_path}
+        if not ok:
+            result["note"] = ("agent NOT started. See problems. "
+                              "Configuration is applied only when every check passes.")
+            return result
+        # agent hard lines re-checked at startup; never weakened by this page
+        if app is None:
+            result["note"] = ("configuration saved; no Application/broker wired in this GUI instance, "
+                              "so the agent runtime itself is not started here. "
+                              "Start it with fta.startup + fta Runner on a connected broker.")
+            result["started"] = False
+            result["ok"] = True
+            return result
+        try:
+            checks = app.startup_checks()      # reconcile + fixed-safety verification BEFORE any action
+        except Exception as e:                 # noqa: BLE001
+            result["ok"] = False
+            result["note"] = f"startup checks raised: {e}"
+            return result
+        result["startup"] = checks
+        started = bool(checks.get("ok")) and not problems
+        result["started"] = started
+        result["ok"] = started
+        result["note"] = ("agent started (startup checks passed); risk manager has final veto; "
+                          "exchange-side stops on every entry." if started else
+                          "startup checks failed; agent NOT started. See problems/reconciliation.")
+        if not started:
+            result["problems"] = list(problems) + list(checks.get("problems", [])) + list(checks.get("reconciliation_issues", []))
+        return result
+
     # ---------- pages ----------
     @api.get("/", response_class=HTMLResponse)
     def index():
         return INDEX_HTML
+
+    @api.get("/inputs", response_class=HTMLResponse)
+    def inputs_page():
+        return INPUTS_HTML
+
+    # ---------- Secrets: WRITE-ONLY, separate file, never in Config/fta_config.json, never returned ----------
+    @api.post("/api/secrets")
+    def set_secrets(payload: Optional[dict] = None):
+        """Save Binance key/secret ONCE to a LOCAL gitignored secrets file (chmod 600).
+
+        Separate from `fta_config.json` / `Config`. Only env-var population; never returned,
+        never logged, never sent to agent. Existing env vars take precedence. Body keys:
+        `binance_api_key`/`binance_api_secret` (or `BINANCE_API_KEY`/`BINANCE_API_SECRET`).
+        """
+        from fta.secrets import save_secrets, load_secrets, status, secrets_path
+        payload = payload or {}
+        mapping = {"binance_api_key": "BINANCE_API_KEY", "BINANCE_API_KEY": "BINANCE_API_KEY",
+                   "binance_api_secret": "BINANCE_API_SECRET", "BINANCE_API_SECRET": "BINANCE_API_SECRET",
+                   "api_key": "BINANCE_API_KEY", "api_secret": "BINANCE_API_SECRET"}
+        values = {}
+        for k, v in payload.items():
+            canon = mapping.get(k)
+            if canon and isinstance(v, str) and v.strip():
+                values[canon] = v
+        if not values:
+            return {"ok": False, "problems": ["no recognized secret keys provided"], "status": status()}
+        key_env, sec_env = cfg.api_key_env, cfg.api_secret_env
+        stored = save_secrets(values, secrets_path())
+        load_secrets(key_env=key_env, sec_env=sec_env)
+        # sync an already-constructed broker; never expose key material in response
+        if app is not None:
+            broker = getattr(getattr(app, "execution", None), "b", None)
+            if broker is not None and hasattr(broker, "api_key"):
+                import os as _os
+                broker.api_key = _os.environ.get(key_env, broker.api_key)
+                broker.api_secret = _os.environ.get(sec_env, broker.api_secret)
+        return {"ok": True, "stored": stored, "path": secrets_path(),
+                "note": "saved locally, gitignored, chmod 600; never returned/logged/sent to agent; "
+                        "not in fta_config.json; env vars take precedence.",
+                "status": status()}
+
+    @api.get("/api/secrets/status")
+    def secrets_status():
+        """Presence ONLY — never reveal key material."""
+        from fta.secrets import status
+        return status()
+
+    @api.post("/api/secrets/clear")
+    def clear_secrets(payload: Optional[dict] = None):
+        from fta.secrets import clear_secret
+        key = (payload or {}).get("key")
+        canon = {"binance_api_key": "BINANCE_API_KEY", "BINANCE_API_SECRET": "BINANCE_API_SECRET",
+                 "binance_api_secret": "BINANCE_API_SECRET", "api_key": "BINANCE_API_KEY",
+                 "api_secret": "BINANCE_API_SECRET"}.get(key, key)
+        remaining = clear_secret(canon)
+        return {"ok": True, "remaining": remaining}
 
     # ---------- display ----------
     @api.get("/api/status")
@@ -255,11 +400,28 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
     return api
 
 
+DEFAULT_CONFIG_PATH = "fta_config.json"   # Inputs page persists re-validated human config here
+
+
+def _load_persisted_config(path: str) -> Optional[Config]:
+    """Reload a config previously saved through the Inputs page; invalid/missing -> None (use Config())."""
+    try:
+        if os.path.exists(path):
+            return Config.from_file(path)
+    except Exception:                                             # noqa: BLE001
+        pass
+    return None
+
+
 _HERE = os.path.dirname(os.path.abspath(__file__))
 try:
     INDEX_HTML = open(os.path.join(_HERE, "dashboard.html"), encoding="utf-8").read()   # fta_dashboard.html style
 except OSError:
     INDEX_HTML = "<!doctype html><title>Futures Trading Agent</title><h1>Futures Trading Agent</h1>"
+try:
+    INPUTS_HTML = open(os.path.join(_HERE, "inputs.html"), encoding="utf-8").read()
+except OSError:
+    INPUTS_HTML = "<!doctype html><title>FTA Inputs</title><h1>Inputs</h1><p>inputs.html missing</p>"
 
 
 def main():

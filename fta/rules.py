@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
-from fta.config import Config, SymbolInfo
+from fta.config import Config, DEFAULT_MIN_NOTIONAL, DEFAULT_LOT_STEP, DEFAULT_TICK_SIZE, SymbolInfo
 from fta.risk import RiskState, can_open, size_position, Sizing, round_stop, round_tick
 
 REQUIRED_FRAMES = ("1m", "5m", "15m", "1h", "4h")
@@ -181,7 +181,7 @@ def evaluate(symbol, frames: dict, ctx: MarketCtx, state: RiskState, cfg: Config
         return "no_setup"
 
     entry = f1m.close
-    tick = filters.tick_size if filters is not None else cfg.tick_size
+    tick = filters.tick_size if filters is not None else DEFAULT_TICK_SIZE
     stop = build_stop(side, entry, f5, cfg, tick=tick)
     sgn = 1 if side == "long" else -1
 
@@ -209,7 +209,7 @@ def evaluate(symbol, frames: dict, ctx: MarketCtx, state: RiskState, cfg: Config
 
     sizing = size_position(entry, stop, side, cfg, filters=filters,
                            risk_factor=(cfg.rules_only_size_factor if rules_only else 1.0),
-                           min_notional=cfg.min_notional, step=cfg.lot_step, tick=tick)
+                           min_notional=DEFAULT_MIN_NOTIONAL, step=DEFAULT_LOT_STEP, tick=tick)
     if not isinstance(sizing, Sizing):
         return sizing
 

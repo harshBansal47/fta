@@ -33,15 +33,72 @@ def setup_form_defaults(cfg: Config) -> dict:
     }
 
 
-def create_app(app: Application, kill_cb=None, promote_cb=None, rollback_cb=None):
+def create_app(app: Application, kill_cb=None, promote_cb=None, rollback_cb=None,
+               config_path: Optional[str] = None):
     if FastAPI is None:
         raise RuntimeError("FastAPI not installed; pip install fastapi uvicorn")
     api = FastAPI(title="Futures Trading Agent")
     alerts = []
+    import os
+    from fta.inputs_spec import apply_overrides, sync_app, inputs_schema, public_view, READ_ONLY_FIELDS
+    config_path = config_path or os.environ.get("FTA_CONFIG_PATH") or "fta_config.json"
 
     @api.get("/", response_class=HTMLResponse)
     def index():
         return INDEX_HTML
+
+    # ---------- standalone Inputs page (human-operator config channel; agent can never edit config) ----------
+    @api.get("/inputs", response_class=HTMLResponse)
+    def inputs_page():
+        return INPUTS_HTML
+
+    @api.get("/api/inputs")
+    def inputs():
+        return {"sections": inputs_schema(app.cfg), "config": public_view(app.cfg),
+                "read_only_fields": sorted(READ_ONLY_FIELDS), "config_path": config_path,
+                "agent_enabled": bool(app.cfg.agent_enabled),
+                "note": "Set everything BEFORE starting the agent; validated + persisted; nothing applies on any problem."}
+
+    def _apply_inputs(values: dict):
+        new_cfg, problems = apply_overrides(app.cfg, values)
+        if new_cfg is None:
+            return False, problems, None
+        try:
+            new_cfg.save(config_path)
+        except OSError as e:
+            problems.append(f"could not persist config to {config_path}: {e}")
+        sync_app(app, new_cfg)
+        return not problems, problems, new_cfg
+
+    @api.post("/api/inputs")
+    def apply_inputs(payload: Optional[dict] = None):
+        payload = payload or {}
+        values = payload.get("values", payload) if isinstance(payload, dict) else payload
+        ok, problems, applied = _apply_inputs(values)
+        return {"ok": ok, "problems": problems, "config": public_view(app.cfg),
+                "applied": public_view(applied) if applied else None}
+
+    @api.post("/api/inputs/start")
+    def apply_inputs_and_start(payload: Optional[dict] = None):
+        payload = payload or {}
+        values = payload.get("values", payload) if isinstance(payload, dict) else payload
+        ok, problems, applied = _apply_inputs(values)
+        result = {"ok": ok, "applied": bool(applied), "problems": list(problems), "started": False,
+                  "config_path": config_path}
+        if not ok:
+            result["note"] = "agent NOT started. See problems. Configuration is applied only when every check passes."
+            return result
+        try:
+            checks = app.startup_checks()
+        except Exception as e:                                # noqa: BLE001
+            result["ok"] = False; result["note"] = f"startup checks raised: {e}"; return result
+        result["startup"] = checks
+        started = bool(checks.get("ok"))
+        result["started"] = started; result["ok"] = started
+        result["note"] = "agent started; risk has final veto." if started else "startup checks failed; agent NOT started."
+        if not started:
+            result["problems"] = list(problems) + list(checks.get("problems", [])) + list(checks.get("reconciliation_issues", []))
+        return result
 
     @api.get("/api/setup")
     def setup():
@@ -106,6 +163,7 @@ INDEX_HTML = """<!doctype html><html><head><meta charset=utf-8><title>Futures Tr
 <body style="font-family:sans-serif;max-width:900px;margin:2em auto">
 <h1>Futures Trading Agent</h1>
 <p><b>Binance USDⓈ-M · 20x isolated · one-way · exchange-side mark-price stops · testnet default</b></p>
+<p><a href="/inputs">⚙ Inputs — configure everything before starting the agent</a></p>
 <h2>Setup</h2><div id=setup>loading…</div>
 <h2>Live positions &amp; PnL</h2><div id=pnl>…</div>
 <h2>Cost vs realized PnL</h2><div id=cost>…</div>
@@ -120,3 +178,11 @@ j('/api/cost').then(x=>cost.textContent=JSON.stringify(x,null,1))
 j('/api/skills').then(x=>skills.textContent=JSON.stringify(x,null,1))
 j('/api/alerts').then(x=>alerts.textContent=JSON.stringify(x,null,1))
 </script></body></html>"""
+
+
+# ---------- standalone Inputs page ----------
+try:
+    import os as _os
+    INPUTS_HTML = open(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "inputs.html"), encoding="utf-8").read()
+except OSError:
+    INPUTS_HTML = "<!doctype html><title>FTA Inputs</title><h1>Inputs</h1><p>inputs.html missing</p>"

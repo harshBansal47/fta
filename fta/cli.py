@@ -25,19 +25,20 @@ def _print(obj) -> None:
 
 
 def _cfg(args) -> Config:
-    cfg = Config()
-    # allow harmless display overrides; risk hard-lines remain validated downstream
+    # allow harmless display overrides; risk hard-lines remain validated downstream.
+    # Config is frozen; overrides build a NEW validated Config (dataclasses.replace).
+    overrides = {}
     if getattr(args, "testnet", None) is not None:
-        cfg.testnet = args.testnet
+        overrides["testnet"] = args.testnet
     if getattr(args, "capital", None) is not None:
-        cfg.total_capital = args.capital
+        overrides["total_capital"] = args.capital
     if getattr(args, "margin", None) is not None:
-        cfg.margin_per_trade = args.margin
+        overrides["margin_per_trade"] = args.margin
     if getattr(args, "stop_pct", None) is not None:
-        cfg.ui_stop_pct = args.stop_pct
+        overrides["ui_stop_pct"] = args.stop_pct
     if getattr(args, "symbols", None):
-        cfg.symbols = args.symbols.split(",")
-    return cfg
+        overrides["symbols"] = tuple(s.strip() for s in args.symbols.split(",") if s.strip())
+    return dataclasses.replace(Config(), **overrides)
 
 
 # ---------------- display ----------------
@@ -226,8 +227,25 @@ def cmd_serve(args) -> int:
         print("uvicorn not installed; pip install fastapi uvicorn", file=sys.stderr)
         return 1
     from fta.ui_server import create_app
-    app = _app(args)
-    ui = create_app(app=app) if _accepts_app(create_app) else create_app(app.execution, app.risk)
+    config_path = (getattr(args, "config_path", None) or os.environ.get("FTA_CONFIG_PATH")
+                   or "fta_config.json")
+    has_overrides = (getattr(args, "testnet", None) is not None
+                     or any(getattr(args, k, None) for k in ("capital", "margin", "stop_pct", "symbols")))
+    if has_overrides:
+        app = _app(args)
+    else:
+        # no CLI overrides -> reload config saved through the Inputs page (if present)
+        from fta.gui import _load_persisted_config
+        from fta.app import Application
+        from fta.binance import BinanceBroker
+        from fta.execution import ExecutionService
+        cfg = _load_persisted_config(config_path) or _cfg(args)
+        broker = BinanceBroker(cfg)
+        app = Application(cfg, ExecutionService(broker, cfg))
+    if _accepts_app(create_app):
+        ui = create_app(app=app, config_path=config_path)
+    else:
+        ui = create_app(app.execution, app.risk)
     uvicorn.run(ui, host=args.host, port=args.port)
     return 0
 
@@ -241,7 +259,12 @@ def cmd_gui(args) -> int:
         return 1
     from fta.gui import create_gui_app
     # offline GUI always; manage actions need keys/app via create_gui_app(app=...)
-    ui = create_gui_app(cfg=_cfg(args), skills_root=args.skills_root, memory_db=args.memory_db)
+    # no CLI overrides -> cfg=None so a config saved via the Inputs page can be reloaded
+    has_overrides = (getattr(args, "testnet", None) is not None
+                     or any(getattr(args, k, None) for k in ("capital", "margin", "stop_pct", "symbols")))
+    ui = create_gui_app(cfg=_cfg(args) if has_overrides else None,
+                        skills_root=args.skills_root, memory_db=args.memory_db,
+                        config_path=getattr(args, "config_path", None))
     uvicorn.run(ui, host=args.host, port=args.port)
     return 0
 
@@ -321,10 +344,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("gui", help="launch simple web GUI for EVERYTHING (FastAPI+HTML; offline)")
     sp.add_argument("--host", default="127.0.0.1"); sp.add_argument("--port", type=int, default=8000)
-    sp.add_argument("--skills-root", default="skills"); sp.add_argument("--memory-db", default=":memory:"); sp.set_defaults(fn=cmd_gui)
+    sp.add_argument("--skills-root", default="skills"); sp.add_argument("--memory-db", default=":memory:")
+    sp.add_argument("--config-path", default=None, help="where the Inputs page persists validated config (default fta_config.json)")
+    sp.set_defaults(fn=cmd_gui)
 
     sp = sub.add_parser("serve", help="launch FastAPI UI backend (needs fastapi+uvicorn; needs broker env keys)")
-    sp.add_argument("--host", default="127.0.0.1"); sp.add_argument("--port", type=int, default=8000); sp.set_defaults(fn=cmd_serve)
+    sp.add_argument("--host", default="127.0.0.1"); sp.add_argument("--port", type=int, default=8000)
+    sp.add_argument("--config-path", default=None, help="where the Inputs page persists validated config (default fta_config.json)")
+    sp.set_defaults(fn=cmd_serve)
     return p
 
 

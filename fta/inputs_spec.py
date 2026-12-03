@@ -1,0 +1,405 @@
+"""Schema + application logic for the standalone **Inputs** page (fta.gui `GET /inputs`).
+
+Every editable entry maps 1:1 to a `fta.config.Config` field. Defaults are read from the
+current config (which itself defaults to `Config()`); nothing here invents new knobs.
+
+Applying a form rebuilds a **NEW frozen `Config`** (`dataclasses.replace` + full
+`validate_consistency()` + `validate_inputs()`); nothing is applied unless every check
+passes. The agent can NEVER edit config; this is the human-operator channel, used to set
+configuration BEFORE starting the agent. Fixed-safety fields are shown read-only and are
+rejected if submitted:
+
+  version / exchange / leverage=20 / margin_mode=isolated / position_mode=one_way / kill_switch
+
+`kill_switch` has its own loud endpoint (`POST /api/kill_switch`). API keys are NOT config
+fields; only the *names* of env vars (`api_key_env` / `api_secret_env`) are editable.
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import math
+from typing import Any
+
+from fta.config import Config, ConfigError
+
+# ---------- fixed safety: rendered read-only, never editable from this page ----------
+READ_ONLY_FIELDS = frozenset({
+    "version",          # config schema version
+    "exchange",         # Binance USD-M perpetuals only
+    "leverage",         # FIXED 20
+    "margin_mode",      # FIXED isolated (never cross)
+    "position_mode",    # FIXED one_way
+    "kill_switch",      # runtime kill switch; use POST /api/kill_switch
+})
+
+# suggested values for constrained string fields (validation still applies)
+CHOICES = {
+    "max_daily_loss_action": ["block_entries", "flatten"],
+    "on_budget_exhausted": ["rules_only", "pause"],
+    "stop_trigger": ["MARK_PRICE", "LAST_PRICE", "INDEX_PRICE"],
+    "stop_order_type": ["STOP_MARKET", "STOP"],
+    "take_profit_order_type": ["TAKE_PROFIT_MARKET", "TAKE_PROFIT"],
+}
+
+# ---------- sections: (id, title, description, [config field names]) ----------
+SECTIONS = [
+    ("market_account", "Market & account",
+     "What is traded, on which exchange, with how much capital. Fixed safety is read-only.",
+     ["exchange", "symbols", "total_capital", "testnet",
+      "margin_mode", "position_mode", "version"]),
+    ("leverage_liquidation", "Leverage & liquidation",
+     "Leverage is fixed at 20x isolated; only maintenance margin rate is tunable.",
+     ["leverage", "maint_margin_rate"]),
+    ("position_sizing", "Position sizing",
+     "Margin per trade, stoploss cap, fixed-risk sizing, concurrency.",
+     ["margin_per_trade", "ui_stop_pct", "risk_per_trade_pct",
+      "max_positions", "max_margin_fraction", "max_same_side"]),
+    ("risk_limits", "Risk limits",
+     "Daily loss, loss streaks, cooldowns, stop-to-liquidation safety, kill switch state.",
+     ["daily_loss_limit_pct", "max_daily_loss_action",
+      "max_consecutive_losses", "cooldown_after_losses_min", "cooldown_minutes_after_stopout",
+      "max_stop_liq_fraction", "kill_switch"]),
+    ("fees_costs", "Fees & costs",
+     "Fees, slippage, spread/depth gates, reward-to-risk, funding.",
+     ["taker_fee", "maker_fee", "slippage_pct", "max_spread_pct", "min_book_depth_multiple",
+      "cost_multiple", "min_rr", "expected_move_min_mult", "funding_block_s", "funding_block_rate"]),
+    ("rule_engine", "Rule engine",
+     "Entry filters, volatility sanity, ATR stop/target construction, scoring.",
+     ["max_data_age_s", "atr_ratio_range", "min_adx",
+      "pullback_rsi_long", "pullback_rsi_short", "min_rel_vol",
+      "stop_atr_mult", "target_atr_mult", "cost_move_atr_mult",
+      "swing_lookback", "swing_buffer_atr", "min_swing_atr",
+      "min_score", "daily_trend_conflict_penalty",
+      "rules_only_min_score", "rules_only_size_factor"]),
+    ("position_monitoring", "Position monitoring",
+     "Breakeven, trailing, time stop, invalidation. Stops only ever tighten.",
+     ["breakeven_trigger_r", "trail_atr_mult", "time_stop_min", "time_stop_min_r",
+      "invalidation_use_momentum"]),
+    ("data_service", "Data service",
+     "Warmup and reconnect safety.",
+     ["warmup_candles", "ws_max_reconnect_gap_s"]),
+    ("agent_layer", "Agent layer",
+     "Agent on/off, advisory, cadence, LLM budgets, profit-linked budget.",
+     ["agent_enabled", "agent_advisory_mode", "agent_heartbeat_min",
+      "max_llm_calls_per_day", "daily_api_budget_usd",
+      "routine_model", "daily_review_model", "daily_review_enabled",
+      "on_budget_exhausted", "rules_only_on_agent_error",
+      "profit_linked_budget_fraction", "profit_linked_budget_floor_usd",
+      "profit_linked_budget_ceiling_usd", "starter_budget_usd", "rules_only_if_pnl_negative"]),
+    ("skills_memory", "Skills & memory",
+     "Versioned skills, shadow/promotion gates, rollback. Humans enable stages; code never advances itself.",
+     ["skills_dir", "skill_version",
+      "min_trades_for_skill_change", "skill_version_min_sample",
+      "skill_shadow_min_days", "skill_shadow_min_trades",
+      "skill_auto_rollback_floor", "skill_auto_rollback_window",
+      "max_promotions_per_skill_per_day", "max_skill_promotion_stage", "automatic_skill_promotion",
+      "skill_bounds", "skill_param_to_config"]),
+    ("execution", "Execution",
+     "Order type, retries, rate-limit backoff, protection audit, stop/TP order types.",
+     ["prefer_limit_entries", "order_retry_max", "rate_limit_backoff_base_s",
+      "protection_audit_interval_s", "stop_trigger", "stop_order_type", "take_profit_order_type"]),
+    ("api_keys", "API keys (env var names only)",
+     "Keys are read from env at runtime, NEVER stored in config/notes/logs. Trade permission only; no withdrawals.",
+     ["api_key_env", "api_secret_env"]),
+]
+
+# every Config field must appear in exactly one section; fixed ones are read-only
+_ALL_FIELDS = {f.name for f in dataclasses.fields(Config)}
+_SECTION_FIELDS = [name for _, _, _, names in SECTIONS for name in names]
+
+
+# ---------- human help for notable fields ----------
+FIELD_HELP = {
+    "symbols": "Comma-separated, e.g. BTCUSDT,ETHUSDT. Validated vs exchangeInfo + 20x brackets before start.",
+    "total_capital": "Max wallet balance the app may use; never exceeded.",
+    "margin_per_trade": "UI 'amount per trade' = MARGIN; notional = margin * 20x.",
+    "ui_stop_pct": "Max tolerated loss per trade, PRICE fraction (0<x<1). UI shows margin loss = price% * 20x. "
+                   "Internal stop is tighter/ATR-based; agent can only tighten.",
+    "risk_per_trade_pct": "Fixed risk % of total capital measured at stop.",
+    "max_positions": "Max concurrent open positions.",
+    "max_margin_fraction": "Max total margin in use as fraction of capital (buffer for adverse moves).",
+    "max_same_side": "Cap total same-direction risk (correlated crypto = one bet).",
+    "daily_loss_limit_pct": "Daily loss limit as fraction of capital; on hit, max_daily_loss_action + block entries.",
+    "max_daily_loss_action": "On daily loss limit: block new entries, or flatten.",
+    "max_consecutive_losses": "Consecutive-loss cooldown.",
+    "kill_switch": "Runtime kill switch state. Read-only here; use POST /api/kill_switch.",
+    "leverage": "FIXED 20 (isolated). Cannot be changed.",
+    "margin_mode": "FIXED isolated. Never cross.",
+    "position_mode": "FIXED one_way.",
+    "exchange": "Binance USD-M perpetual futures only.",
+    "testnet": "Testnet first (safe default). Live requires all go-live gates + explicit confirmation.",
+    "maint_margin_rate": "Maintenance margin rate; real value per symbol tier.",
+    "taker_fee": "Taker fee per side.", "maker_fee": "Maker fee per side.",
+    "slippage_pct": "Estimated slippage, fraction of price.",
+    "max_spread_pct": "Hard gate: spread < this fraction of price.",
+    "min_rr": "Reward:risk >= this AFTER costs.",
+    "cost_multiple": "Expected move >= this multiple of round-trip cost.",
+    "stop_atr_mult": "Stop distance ~x * ATR(5m) beyond swing.",
+    "target_atr_mult": "Initial target ~x * ATR(5m). Must satisfy target >= min_rr*stop and >= cost_move_atr_mult.",
+    "cost_move_atr_mult": "Conservative expected move ~x * 5m ATR for cost filter.",
+    "min_score": "Candidate score threshold for agent trigger.",
+    "rules_only_min_score": "Rules-only fallback: higher score bar.",
+    "agent_enabled": "Master switch; default OFF until advisory proves edge. Agent can never edit this.",
+    "agent_advisory_mode": "Log decisions, don't trade.",
+    "daily_api_budget_usd": "Hard daily LLM API budget cap.",
+    "on_budget_exhausted": "Budget exhausted -> rules-only fallback or pause.",
+    "automatic_skill_promotion": "Default off; human confirm click OR explicit flag. Code never advances itself.",
+    "max_skill_promotion_stage": "Highest stage a human may enable; code never advances itself.",
+    "skill_bounds": "Hard min/max bounds agent cannot edit; skills can only set knobs inside.",
+    "api_key_env": "Name of env var holding API key (not the key itself).",
+    "api_secret_env": "Name of env var holding API secret (not the secret itself).",
+    "atr_ratio_range": "Volatility sanity vs own recent average, as two numbers: lo,hi.",
+}
+
+_FIELDS_BY_NAME = {f.name: f for f in dataclasses.fields(Config)}
+
+
+def _kind(f: dataclasses.Field) -> str:
+    t = f.type if isinstance(f.type, str) else getattr(f.type, "__name__", str(f.type))
+    t = t.strip()
+    if t == "bool":
+        return "boolean"
+    if t == "int":
+        return "integer"
+    if t == "float":
+        return "number"
+    if t == "str":
+        return "text"
+    if t == "dict":
+        return "json"
+    if t == "tuple":
+        return {"symbols": "list", "atr_ratio_range": "pair"}.get(f.name, "list")
+    return "text"
+
+
+def _jsonable(o: Any):
+    """dataclass->dict; convert inf/nan floats to None (JSON-safe)."""
+    if isinstance(o, float) and (math.isinf(o) or math.isnan(o)):
+        return None
+    if isinstance(o, dict):
+        return {k: _jsonable(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_jsonable(v) for v in o]
+    return o
+
+
+def _default_of(f: dataclasses.Field):
+    if f.default is not dataclasses.MISSING:
+        return _jsonable(f.default)
+    if f.default_factory is not dataclasses.MISSING:  # type: ignore[misc]
+        return _jsonable(f.default_factory())         # type: ignore[misc]
+    return None
+
+
+def _label(name: str) -> str:
+    return name.replace("_", " ").strip().title()
+
+
+def inputs_schema(cfg: Config) -> list[dict]:
+    """Sections + fields; `value` = current config value, `default` = Config() default; JSON-safe."""
+    out = []
+    for sec_id, title, description, names in SECTIONS:
+        fields = []
+        for name in names:
+            f = _FIELDS_BY_NAME[name]
+            kind = _kind(f)
+            value = _jsonable(getattr(cfg, name))
+            if kind == "list" and isinstance(value, (list, tuple)):
+                value = ",".join(str(x) for x in value)
+            elif kind == "pair" and isinstance(value, (list, tuple)):
+                value = ",".join(str(x) for x in value)
+            entry = {
+                "name": name,
+                "label": _label(name),
+                "kind": kind,
+                "value": value,
+                "default": _default_of(f),
+                "read_only": name in READ_ONLY_FIELDS,
+                "help": FIELD_HELP.get(name, ""),
+            }
+            if name in CHOICES:
+                entry["choices"] = CHOICES[name]
+            fields.append(entry)
+        out.append({"id": sec_id, "title": title, "description": description, "fields": fields})
+    return out
+
+
+# ---------- applying submitted values ----------
+class _Skip:
+    pass
+
+
+SKIP = _Skip()
+
+
+def _coerce(f: dataclasses.Field, raw: Any) -> Any:
+    """Coerce a raw JSON value to the field type; SKIP = leave unchanged; raises ValueError."""
+    kind = _kind(f)
+    if raw is None:
+        return SKIP
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s == "":
+            return SKIP
+    else:
+        s = raw
+
+    if kind == "boolean":
+        if isinstance(s, bool):
+            return s
+        if isinstance(s, (int, float)):
+            return bool(s)
+        if isinstance(s, str) and s.lower() in ("true", "1", "yes", "on"):
+            return True
+        if isinstance(s, str) and s.lower() in ("false", "0", "no", "off"):
+            return False
+        raise ValueError(f"{f.name}: not a boolean: {raw!r}")
+
+    if kind == "integer":
+        if isinstance(s, bool):
+            raise ValueError(f"{f.name}: not an integer: {raw!r}")
+        try:
+            v = float(s)
+        except (TypeError, ValueError):
+            raise ValueError(f"{f.name}: not an integer: {raw!r}") from None
+        if v != int(v):
+            raise ValueError(f"{f.name}: not an integer: {raw!r}")
+        return int(v)
+
+    if kind == "number":
+        if isinstance(s, bool):
+            raise ValueError(f"{f.name}: not a number: {raw!r}")
+        try:
+            v = float(s)
+        except (TypeError, ValueError):
+            raise ValueError(f"{f.name}: not a number: {raw!r}") from None
+        if math.isnan(v):
+            raise ValueError(f"{f.name}: NaN not allowed")
+        # 'inf'/'null' handling: explicit inf string allowed for unbounded fields; null -> SKIP above
+        return v
+
+    if kind == "list":
+        if isinstance(s, str):
+            parts = [p.strip() for p in s.replace(";", ",").split(",") if p.strip()]
+        elif isinstance(s, (list, tuple)):
+            parts = [str(p).strip() for p in s if str(p).strip()]
+        else:
+            raise ValueError(f"{f.name}: expected comma-separated list")
+        return tuple(parts)
+
+    if kind == "pair":
+        if isinstance(s, str):
+            parts = [p.strip() for p in s.replace(";", ",").split(",") if p.strip()]
+        elif isinstance(s, (list, tuple)):
+            parts = list(s)
+        else:
+            raise ValueError(f"{f.name}: expected two numbers lo,hi")
+        if len(parts) != 2:
+            raise ValueError(f"{f.name}: expected exactly two numbers lo,hi")
+        try:
+            return (float(parts[0]), float(parts[1]))
+        except (TypeError, ValueError):
+            raise ValueError(f"{f.name}: expected two numbers lo,hi") from None
+
+    if kind == "json":
+        if isinstance(s, str):
+            try:
+                return json.loads(s)
+            except json.JSONDecodeError as e:
+                raise ValueError(f"{f.name}: invalid JSON: {e}") from None
+        if isinstance(s, (dict, list)):
+            return s
+        raise ValueError(f"{f.name}: expected JSON object/array")
+
+    # text
+    if not isinstance(s, str):
+        s = str(s)
+    return s
+
+
+def apply_overrides(cfg: Config, values: dict) -> tuple[Config | None, list[str]]:
+    """Build a NEW validated Config from `cfg` + submitted `values`. NOTHING applied on any problem."""
+    problems: list[str] = []
+    if not isinstance(values, dict):
+        return None, ["values must be a JSON object mapping config field -> value"]
+
+    kwargs: dict[str, Any] = {}
+    for key, raw in values.items():
+        if key not in _FIELDS_BY_NAME:
+            problems.append(f"unknown config field: {key}")
+            continue
+        if key in READ_ONLY_FIELDS:
+            problems.append(f"{key} is read-only / fixed safety and cannot be changed from this page")
+            continue
+        try:
+            v = _coerce(_FIELDS_BY_NAME[key], raw)
+        except ValueError as e:
+            problems.append(str(e))
+            continue
+        if v is SKIP:
+            continue
+        kwargs[key] = v
+
+    if problems:
+        return None, problems
+
+    try:
+        new_cfg = dataclasses.replace(cfg, **kwargs)        # __post_init__ -> validate_consistency()
+    except (ConfigError, TypeError, ValueError) as e:
+        return None, problems + [str(e)]
+
+    # belt & braces: re-validate the fully merged config
+    try:
+        new_cfg.validate_consistency()
+    except ConfigError as e:
+        return None, problems + [str(e)]
+
+    from fta.ui import validate_inputs
+    problems += validate_inputs(new_cfg)
+    if problems:
+        return None, problems
+    return new_cfg, problems
+
+
+def sync_app(app, new_cfg: Config) -> None:
+    """Point a live `Application` (and risk/execution/broker/budget) at the new config object."""
+    if app is None:
+        return
+    app.cfg = new_cfg
+    risk = getattr(app, "risk", None)
+    if risk is not None and hasattr(risk, "cfg"):
+        risk.cfg = new_cfg
+    ex = getattr(app, "execution", None)
+    if ex is not None:
+        if hasattr(ex, "cfg"):
+            ex.cfg = new_cfg
+        broker = getattr(ex, "b", None) or getattr(ex, "broker", None)
+        if broker is not None and hasattr(broker, "cfg"):
+            broker.cfg = new_cfg
+            # keep the endpoint aligned with testnet; live still requires keys + explicit
+            # non-testnet + startup checks + go-live gates (never silently weakened here)
+            if hasattr(broker, "base"):
+                try:
+                    from fta.binance import TESTNET_BASE, LIVE_BASE
+                    broker.base = TESTNET_BASE if new_cfg.testnet else LIVE_BASE
+                except Exception:                     # noqa: BLE001
+                    pass
+    budget = getattr(app, "budget", None)
+    if budget is not None:
+        for attr, field_name in (
+            ("daily_cap_usd", "daily_api_budget_usd"),
+            ("max_calls_per_day", "max_llm_calls_per_day"),
+            ("on_exhausted", "on_budget_exhausted"),
+            ("starter_budget_usd", "starter_budget_usd"),
+            ("profit_linked_fraction", "profit_linked_budget_fraction"),
+            ("floor_usd", "profit_linked_budget_floor_usd"),
+            ("ceiling_usd", "profit_linked_budget_ceiling_usd"),
+        ):
+            if hasattr(budget, attr):
+                setattr(budget, attr, getattr(new_cfg, field_name))
+
+
+def public_view(cfg: Config) -> dict:
+    """JSON-safe full config (inf/nan -> None)."""
+    return _jsonable(dataclasses.asdict(cfg))

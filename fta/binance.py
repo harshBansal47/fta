@@ -26,7 +26,7 @@ import urllib.parse
 import urllib.request
 from typing import Callable, Dict, List, Optional
 
-from fta.config import Config, SymbolInfo
+from fta.config import Config, SymbolInfo, DEFAULT_MIN_NOTIONAL, DEFAULT_LOT_STEP, DEFAULT_TICK_SIZE
 from fta.indicators import Candle
 from fta.risk import round_tick
 
@@ -160,6 +160,13 @@ class BinanceBroker:
                  request: Optional[Callable] = None, timeout: float = 10.0):
         self.cfg = cfg or Config()
         key_env = self.cfg.api_key_env; sec_env = self.cfg.api_secret_env
+        # optional LOCAL gitignored secrets file populates env ONLY (existing env wins);
+        # keys are read from env here; never in Config; agent has no access. See fta.secrets.
+        try:
+            from fta.secrets import load_secrets
+            load_secrets(key_env=key_env, sec_env=sec_env)
+        except Exception:                                # noqa: BLE001
+            pass
         self.api_key = api_key or os.environ.get(key_env, "")
         self.api_secret = api_secret or os.environ.get(sec_env, "")
         self.base = TESTNET_BASE if self.cfg.testnet else LIVE_BASE
@@ -203,7 +210,7 @@ class BinanceBroker:
         s = self._raw_symbol(symbol)
         if not s:
             return None
-        tick = step = min_qty = max_qty = 0.0; min_notional = self.cfg.min_notional
+        tick = step = min_qty = max_qty = 0.0; min_notional = DEFAULT_MIN_NOTIONAL
         price_min = 0.0; price_max = float("inf")
         for f in s.get("filters", []):
             t = f.get("filterType")
@@ -214,8 +221,8 @@ class BinanceBroker:
             elif t in ("MIN_NOTIONAL", "NOTIONAL"):
                 min_notional = float(f.get("notional", f.get("minNotional", min_notional)))
         return SymbolInfo(
-            symbol=symbol, min_notional=min_notional, lot_step=step or self.cfg.lot_step,
-            tick_size=tick or self.cfg.tick_size, min_qty=min_qty, max_qty=max_qty,
+            symbol=symbol, min_notional=min_notional, lot_step=step or DEFAULT_LOT_STEP,
+            tick_size=tick or DEFAULT_TICK_SIZE, min_qty=min_qty, max_qty=max_qty,
             price_min=price_min, price_max=price_max, status=s.get("status", "TRADING"),
             funding_interval_s=float(s.get("fundingIntervalHours", 8)) * 3600.0,
         )
@@ -308,7 +315,7 @@ class BinanceBroker:
         if self.cfg.prefer_limit_entries and price is not None:
             # marketable-limit: price to CROSS spread w/ slippage buffer, tick-rounded; partials handled upstream
             sgn = 1 if order_side == "BUY" else -1
-            info = self.symbol_info(symbol); tick = info.tick_size if info else self.cfg.tick_size
+            info = self.symbol_info(symbol); tick = info.tick_size if info else DEFAULT_TICK_SIZE
             px = price * (1 + sgn * max(self.cfg.slippage_pct, 0.0001))
             px = round_tick(px, tick, "up" if sgn > 0 else "down")
             params["type"] = "LIMIT"; params["price"] = px; params["timeInForce"] = "GTC"

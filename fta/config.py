@@ -19,6 +19,14 @@ from typing import Optional
 # Design doc section 4: timeframes resampled from the 1m base.
 TIMEFRAMES = ("1w", "1d", "4h", "1h", "30m", "15m", "5m", "1m")
 
+# Fixed safe exchange-filter fallbacks (were a removable config section; now code-only).
+# `BinanceBroker` re-reads REAL values from exchangeInfo + brackets at runtime and overrides
+# these; `SymbolInfo` carries per-symbol real filters; `risk.size_position` has its own
+# hardcoded `min_notional`/`step`. These are never user-editable.
+DEFAULT_MIN_NOTIONAL = 5.0      # MIN_NOTIONAL / NOTIONAL filter
+DEFAULT_LOT_STEP = 0.001        # LOT_SIZE stepSize
+DEFAULT_TICK_SIZE = 0.01        # PRICE_FILTER tickSize
+
 
 @dataclass(frozen=True)
 class Config:
@@ -132,13 +140,6 @@ class Config:
     stop_order_type: str = "STOP_MARKET"        # stop-market, reduce-only / close-position
     take_profit_order_type: str = "TAKE_PROFIT_MARKET"
 
-    # --- exchange filters fallbacks (VERIFY vs exchangeInfo; adapter overrides) ---
-    min_notional: float = 5.0                   # MIN_NOTIONAL / NOTIONAL filter
-    lot_step: float = 0.001                     # LOT_SIZE stepSize
-    tick_size: float = 0.01                     # PRICE_FILTER tickSize
-    price_min: float = 0.0
-    price_max: float = float("inf")
-
     # --- skill layer (appended requirement; skills are CORE, inside a FIXED safety envelope) ---
     skills_dir: str = "skills"                  # versioned skill Markdown files
     skill_version_min_sample: int = 30          # min supporting trades before any rule change (agent can't lower)
@@ -251,6 +252,9 @@ class Config:
             kw["symbols"] = tuple(kw["symbols"])
         if "atr_ratio_range" in kw:
             kw["atr_ratio_range"] = tuple(kw["atr_ratio_range"])
+        if isinstance(kw.get("skill_bounds"), dict):
+            kw["skill_bounds"] = {k: tuple(v) if isinstance(v, list) else v
+                                  for k, v in kw["skill_bounds"].items()}
         return cls(**kw)
 
     @classmethod
