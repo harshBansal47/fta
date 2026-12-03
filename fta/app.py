@@ -13,11 +13,11 @@ from __future__ import annotations
 
 from typing import Optional
 
-from .config import Config, SymbolInfo
-from .risk import RiskManager
-from .execution import ExecutionService
-from .agent import BudgetGuard
-from .ui import validate_inputs, stoploss_preview
+from fta.config import Config, SymbolInfo
+from fta.risk import RiskManager
+from fta.execution import ExecutionService
+from fta.agent import BudgetGuard
+from fta.ui import validate_inputs, stoploss_preview
 
 
 def minimum_capital_required(cfg: Config, symbol_info: Optional[SymbolInfo], daily_agent_cost_usd: float,

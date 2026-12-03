@@ -20,8 +20,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional, Protocol
 
-from .config import Config
-from .decision import validate_decision
+from fta.config import Config
+from fta.decision import validate_decision
 
 # ---------------- events that trigger an LLM call (design doc 5.9) ----------------
 class Trigger:

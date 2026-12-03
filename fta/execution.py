@@ -432,7 +432,7 @@ class ExecutionService:
         """User-data stream: handle ALGO_UPDATE + position-update events + field renames; wire exchange-triggered close.
         After ANY close (stop, TP, flatten, manual, exchange-triggered), on_position_closed cancels leftover algo orders.
         Returns list of symbols detected as closed."""
-        from .binance import parse_algo_update, normalize_algo_order, ALGO_UPDATE_EVENT
+        from fta.binance import parse_algo_update, normalize_algo_order, ALGO_UPDATE_EVENT
         et = (event or {}).get("e") or (event or {}).get("eventType") or (event or {}).get("type") or ""
         algo_norm = parse_algo_update(event) if (et == ALGO_UPDATE_EVENT or "algo" in str(et).lower()) else normalize_algo_order(event.get("o", event) if isinstance(event, dict) else {})
         closed = _exchange_closed_symbols(event or {}, algo_norm)

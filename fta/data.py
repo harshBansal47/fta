@@ -21,7 +21,7 @@ import os
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
 
-from .indicators import Candle, WARMUP
+from fta.indicators import Candle, WARMUP
 
 TIMEFRAME_SECONDS: Dict[str, int] = {
     "1m": 60, "5m": 300, "15m": 900, "30m": 1800,

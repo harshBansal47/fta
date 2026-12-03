@@ -9,7 +9,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Optional
 
-from .config import Config, SymbolInfo
+from fta.config import Config, SymbolInfo
 
 
 @dataclass

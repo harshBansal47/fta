@@ -117,7 +117,7 @@ class Memory:
         if version is not None:
             q += " AND CAST(skill_version AS INTEGER)=?"; args.append(version)
         rows = [dict(r) for r in self.db.execute(q, args).fetchall()]
-        from .skills.review import metrics_from_trades
+        from fta.skills.review import metrics_from_trades
         m = metrics_from_trades(rows)
         m.avg_cost_usd = sum(r.get("cost_usd", 0.0) or 0.0 for r in rows) / len(rows) if rows else 0.0
         return m.__dict__

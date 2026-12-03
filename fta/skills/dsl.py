@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .schema import Condition
+from fta.skills.schema import Condition
 
 
 def _get(situation: dict, field: str) -> Any:

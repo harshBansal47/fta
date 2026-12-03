@@ -14,9 +14,9 @@ import os
 import zipfile
 from typing import Callable, List, Optional
 
-from .data import Candle, merge_backfill, find_gaps, BASE_SECONDS
-from .data import ReconnectingStream, StreamHealth  # re-export
-from .binance import parse_algo_update, ALGO_UPDATE_EVENT, normalize_algo_order  # req5
+from fta.data import Candle, merge_backfill, find_gaps, BASE_SECONDS
+from fta.data import ReconnectingStream, StreamHealth  # re-export
+from fta.binance import parse_algo_update, ALGO_UPDATE_EVENT, normalize_algo_order  # req5
 
 # bulk data.binance.vision base
 BULK_BASE = "https://data.binance.vision"

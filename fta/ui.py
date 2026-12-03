@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, List, Optional
 
-from .config import Config
+from fta.config import Config
 
 
 @dataclass

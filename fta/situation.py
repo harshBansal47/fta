@@ -8,8 +8,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
-from .rules import MarketCtx, regime
-from .config import Config
+from fta.rules import MarketCtx, regime
+from fta.config import Config
 
 # sessions (UTC hours) — for skill `applies_when`
 def session_of(ts: float) -> str:

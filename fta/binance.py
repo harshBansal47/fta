@@ -26,9 +26,9 @@ import urllib.parse
 import urllib.request
 from typing import Callable, Dict, List, Optional
 
-from .config import Config, SymbolInfo
-from .indicators import Candle
-from .risk import round_tick
+from fta.config import Config, SymbolInfo
+from fta.indicators import Candle
+from fta.risk import round_tick
 
 LIVE_BASE = "https://fapi.binance.com"
 TESTNET_BASE = "https://testnet.binancefuture.com"

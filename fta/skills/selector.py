@@ -13,10 +13,10 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import List, Optional
 
-from ..config import Config
-from .dsl import eval_all
-from .registry import SkillRegistry
-from .schema import Skill, SkillError
+from fta.config import Config
+from fta.skills.dsl import eval_all
+from fta.skills.registry import SkillRegistry
+from fta.skills.schema import Skill, SkillError
 
 STAND_ASIDE = "stand_aside"
 

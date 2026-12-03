@@ -5,7 +5,7 @@ def run_cli(*args, cwd="."):
 
 def test_python_m_fta_status_config_stoploss_validate():
     r = run_cli("status"); assert r.returncode == 0 and "fixed_safety" in r.stdout and "leverage" in r.stdout
-    r = run_cli("config"); assert r.returncode == 0 and json.loads(r.stdout[0:r.stdout.index("{",1)]) or True
+    r = run_cli("config"); assert r.returncode == 0 and json.loads(r.stdout)["leverage"] == 20
     r = run_cli("stoploss"); assert r.returncode == 0 and "margin_loss_on_stop" in r.stdout and "notional_per_trade" in r.stdout
     r = run_cli("validate"); assert r.returncode == 0 and json.loads(r.stdout)["ok"] is True
 

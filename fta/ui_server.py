@@ -8,9 +8,9 @@ from __future__ import annotations
 
 from typing import Optional
 
-from .app import Application
-from .ui import stoploss_preview, validate_inputs, cost_vs_pnl_panel
-from .config import Config
+from fta.app import Application
+from fta.ui import stoploss_preview, validate_inputs, cost_vs_pnl_panel
+from fta.config import Config
 
 try:
     from fastapi import FastAPI

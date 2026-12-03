@@ -17,7 +17,7 @@ import os
 import sys
 from typing import List, Optional
 
-from .config import Config
+from fta.config import Config
 
 
 def _print(obj) -> None:
@@ -43,10 +43,9 @@ def _cfg(args) -> Config:
 # ---------------- display ----------------
 
 def cmd_config(args) -> int:
-    from .config import validate_consistent
     cfg = _cfg(args)
-    _print(dataclasses.asdict(cfg))
-    _print({"notional_per_trade": cfg.notional_per_trade(),
+    _print({"config": dataclasses.asdict(cfg),
+            "notional_per_trade": cfg.notional_per_trade(),
             "margin_loss_pct_on_stop": cfg.margin_loss_pct_on_stop(),
             "target_atr_mult": cfg.target_atr_mult,
             "stop_atr_mult": cfg.stop_atr_mult,
@@ -58,13 +57,13 @@ def cmd_config(args) -> int:
 
 
 def cmd_stoploss(args) -> int:
-    from .ui import stoploss_preview
+    from fta.ui import stoploss_preview
     _print(dataclasses.asdict(stoploss_preview(_cfg(args))))
     return 0
 
 
 def cmd_validate(args) -> int:
-    from .ui import validate_inputs
+    from fta.ui import validate_inputs
     cfg = _cfg(args)
     problems = validate_inputs(cfg)
     try:
@@ -76,8 +75,8 @@ def cmd_validate(args) -> int:
 
 
 def cmd_status(args) -> int:
-    from .ui import validate_inputs, stoploss_preview
-    from .app import api_key_safety
+    from fta.ui import validate_inputs, stoploss_preview
+    from fta.app import api_key_safety
     cfg = _cfg(args)
     _print({"fixed_safety": {
                 "leverage": cfg.leverage, "margin_mode": cfg.margin_mode, "position_mode": cfg.position_mode,
@@ -95,7 +94,7 @@ def cmd_status(args) -> int:
 # ---------------- skills management ----------------
 
 def _registry(args):
-    from .skills.registry import SkillRegistry
+    from fta.skills.registry import SkillRegistry
     root = args.root or os.environ.get("FTA_SKILLS_ROOT", "skills")
     reg = SkillRegistry(root).load()
     if args.seed:
@@ -142,8 +141,8 @@ def cmd_skill_rollback(args) -> int:
 # ---------------- memory / cost display ----------------
 
 def cmd_memory(args) -> int:
-    from .memory import Memory
-    from .ui import cost_vs_pnl_panel
+    from fta.memory import Memory
+    from fta.ui import cost_vs_pnl_panel
     db = args.db or os.environ.get("FTA_MEMORY_DB", ":memory:")
     mem = Memory(db_path=db)
     _print({"trade_count": mem.trade_count(),
@@ -156,7 +155,7 @@ def cmd_memory(args) -> int:
 # ---------------- backtest ----------------
 
 def _load_csv(path: str):
-    from .indicators import Candle
+    from fta.indicators import Candle
     cs = []
     with open(path) as f:
         for ln, line in enumerate(f):
@@ -173,7 +172,7 @@ def _load_csv(path: str):
 
 
 def cmd_backtest(args) -> int:
-    from .backtest import holdout_test
+    from fta.backtest import holdout_test
     cfg = _cfg(args)
     candles_by_symbol = {}
     for spec in args.csv:
@@ -191,9 +190,9 @@ def cmd_backtest(args) -> int:
 # ---------------- kill / reconcile / startup (need broker) ----------------
 
 def _app(args):
-    from .app import Application
-    from .binance import BinanceBroker
-    from .execution import ExecutionService
+    from fta.app import Application
+    from fta.binance import BinanceBroker
+    from fta.execution import ExecutionService
     cfg = _cfg(args)
     broker = BinanceBroker(cfg)
     ex = ExecutionService(broker, cfg)
@@ -226,7 +225,7 @@ def cmd_serve(args) -> int:
     except Exception:                                       # noqa: BLE001
         print("uvicorn not installed; pip install fastapi uvicorn", file=sys.stderr)
         return 1
-    from .ui_server import create_app
+    from fta.ui_server import create_app
     app = _app(args)
     ui = create_app(app=app) if _accepts_app(create_app) else create_app(app.execution, app.risk)
     uvicorn.run(ui, host=args.host, port=args.port)
@@ -240,7 +239,7 @@ def cmd_gui(args) -> int:
     except Exception:                                       # noqa: BLE001
         print("uvicorn not installed; pip install fastapi uvicorn", file=sys.stderr)
         return 1
-    from .gui import create_gui_app
+    from fta.gui import create_gui_app
     # offline GUI always; manage actions need keys/app via create_gui_app(app=...)
     ui = create_gui_app(cfg=_cfg(args), skills_root=args.skills_root, memory_db=args.memory_db)
     uvicorn.run(ui, host=args.host, port=args.port)
@@ -249,7 +248,7 @@ def cmd_gui(args) -> int:
 
 def cmd_pnl(args) -> int:
     """Display P&L of running trades in a day + ASSUMED estimated change 0.4% (fta.pnl). Offline-safe w/ app; no keys prints realized-only."""
-    from .pnl import day_pnl, day_pnl_text
+    from fta.pnl import day_pnl, day_pnl_text
     assumed = args.assumed_change_pct
     if app_available(args):
         app = _app(args)

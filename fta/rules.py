@@ -10,8 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
-from .config import Config, SymbolInfo
-from .risk import RiskState, can_open, size_position, Sizing, round_stop, round_tick
+from fta.config import Config, SymbolInfo
+from fta.risk import RiskState, can_open, size_position, Sizing, round_stop, round_tick
 
 REQUIRED_FRAMES = ("1m", "5m", "15m", "1h", "4h")
 

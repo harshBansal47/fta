@@ -13,17 +13,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
-from .config import Config
-from .risk import RiskManager
-from .execution import ExecutionService
-from .agent import BudgetGuard, Trigger, should_call_agent, run_agent
-from .rules import evaluate, MarketCtx, Candidate
-from .monitor import Position, monitor
-from .situation import build_situation
-from .skills.registry import SkillRegistry
-from .skills.selector import select_skill, apply_skill_params, skill_size_factor
-from .skills import review as skill_review
-from .alerts import Alerts
+from fta.config import Config
+from fta.risk import RiskManager
+from fta.execution import ExecutionService
+from fta.agent import BudgetGuard, Trigger, should_call_agent, run_agent
+from fta.rules import evaluate, MarketCtx, Candidate
+from fta.monitor import Position, monitor
+from fta.situation import build_situation
+from fta.skills.registry import SkillRegistry
+from fta.skills.selector import select_skill, apply_skill_params, skill_size_factor
+from fta.skills import review as skill_review
+from fta.alerts import Alerts
 
 MODES = {"backtest", "testnet_rules_only", "testnet_advisory", "testnet_agent", "live_tiny"}
 
@@ -114,7 +114,7 @@ class Runner:
         decision = None
         trigger = Trigger.CANDIDATE
         if self.agent_enabled and not rules_only and should_call_agent(trigger, eff_cfg, self.budget):
-            from .agent import build_packet
+            from fta.agent import build_packet
             shortlist_ids = [s.id for s in (selection.shortlist if selection else [])]
             packet = build_packet(cand, frames, ctx, regime_result=situation.regime,
                                   open_positions=state.positions, todays_pnl=state.realized_pnl_today,

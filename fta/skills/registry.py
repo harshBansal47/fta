@@ -12,7 +12,7 @@ import os
 from dataclasses import replace
 from typing import Dict, List, Optional
 
-from .schema import Skill, SkillError, Condition, PlaybookRule, SkillMetrics
+from fta.skills.schema import Skill, SkillError, Condition, PlaybookRule, SkillMetrics
 
 try:
     import yaml

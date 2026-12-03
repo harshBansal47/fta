@@ -13,12 +13,12 @@ import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-from .config import Config
-from .indicators import Candle, compute_frame, WARMUP
-from .data import all_timeframes, warmup, TIMEFRAME_SECONDS
-from .rules import evaluate, MarketCtx
-from .risk import RiskState, liquidation_price
-from .monitor import Position, monitor
+from fta.config import Config
+from fta.indicators import Candle, compute_frame, WARMUP
+from fta.data import all_timeframes, warmup, TIMEFRAME_SECONDS
+from fta.rules import evaluate, MarketCtx
+from fta.risk import RiskState, liquidation_price
+from fta.monitor import Position, monitor
 
 HOURS_PER_FUNDING = 8.0
 
@@ -66,7 +66,7 @@ def _precompute(candles_1m: List[Candle], cfg: Config) -> dict:
 
 def _frames_for_table(tbl, sec: int, warmup: int):
     """REQ1: compute per-timeframe indicator series ONCE (O(n)). Returns [(closed_ts, Frame)]. Closed-only."""
-    from .indicators import ema, rsi, atr, adx, macd, rel_volume, vwap, Frame, WARMUP
+    from fta.indicators import ema, rsi, atr, adx, macd, rel_volume, vwap, Frame, WARMUP
     if not tbl:
         return []
     h = [x.h for x in tbl]; l = [x.l for x in tbl]; c = [x.c for x in tbl]; v = [x.v for x in tbl]

@@ -15,9 +15,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field, field
 from typing import Optional
 
-from .config import Config
-from .risk import round_stop
-from .rules import MarketCtx
+from fta.config import Config
+from fta.risk import round_stop
+from fta.rules import MarketCtx
 
 
 @dataclass

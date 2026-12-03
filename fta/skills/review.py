@@ -18,9 +18,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional
 
-from ..config import Config
-from .registry import SkillRegistry
-from .schema import Skill, SkillPatch, SkillError, SkillMetrics
+from fta.config import Config
+from fta.skills.registry import SkillRegistry
+from fta.skills.schema import Skill, SkillPatch, SkillError, SkillMetrics
 
 # tolerance for drawdown / losing-streak no-worse-than
 DD_TOLERANCE = 1.05

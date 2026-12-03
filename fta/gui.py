@@ -14,7 +14,7 @@ import dataclasses
 import math
 from typing import Optional
 
-from .config import Config
+from fta.config import Config
 
 try:
     from fastapi import FastAPI
@@ -40,10 +40,10 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                    kill_cb=None, promote_cb=None, rollback_cb=None) -> "FastAPI":
     if FastAPI is None:
         raise RuntimeError("FastAPI not installed; pip install fastapi uvicorn")
-    from .app import Application, api_key_safety
-    from .ui import stoploss_preview, validate_inputs, cost_vs_pnl_panel
-    from .skills.registry import SkillRegistry
-    from .memory import Memory
+    from fta.app import Application, api_key_safety
+    from fta.ui import stoploss_preview, validate_inputs, cost_vs_pnl_panel
+    from fta.skills.registry import SkillRegistry
+    from fta.memory import Memory
 
     cfg = cfg or (app.cfg if app is not None else Config())
     registry = SkillRegistry(skills_root).load(); registry.seed_starters()
@@ -107,7 +107,7 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
     @api.get("/api/pnl_day")
     def pnl_day(assumed_change_pct: float = 0.004):
         """P&L of running trades in a day + ASSUMED estimated change `assumed_change_pct` (default 0.4%%) per trade."""
-        from .pnl import day_pnl
+        from fta.pnl import day_pnl
         if app is None:
             return day_pnl([], 0.0, total_capital=cfg.total_capital, assumed_change_pct=assumed_change_pct).to_dict()
         st = app.risk.state
