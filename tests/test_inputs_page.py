@@ -22,8 +22,15 @@ def test_sections_group_related_entries():
     assert len(ids) == len(set(ids)) and len(ids) >= 5
     # representative grouping sanity
     sec = {s[0]: set(s[3]) for s in SECTIONS}
-    assert {"margin_per_trade", "risk_per_trade_pct", "ui_stop_pct"} <= sec["position_sizing"]
-    assert {"agent_enabled", "daily_api_budget_usd", "max_llm_calls_per_day"} <= sec["agent_layer"]
+    # simple view: the few relevant inputs, grouped by purpose
+    assert {"symbols", "testnet"} == sec["basic_market"]
+    assert {"total_capital", "margin_per_trade"} == sec["basic_money"]
+    assert {"ui_stop_pct", "max_positions", "daily_loss_limit_pct", "max_daily_loss_action"} == sec["basic_risk"]
+    assert {"agent_enabled", "daily_api_budget_usd"} == sec["basic_agent"]
+    assert {"leverage", "margin_mode", "position_mode"} == sec["basic_fixed"]
+    assert sum(len(sec[k]) for k in sec if k.startswith("basic_")) <= 15
+    assert {"risk_per_trade_pct", "max_margin_fraction", "max_same_side"} <= sec["position_sizing"]
+    assert {"agent_advisory_mode", "max_llm_calls_per_day", "routine_model"} <= sec["agent_layer"]
     assert {"stop_atr_mult", "target_atr_mult", "min_adx"} <= sec["rule_engine"]
     assert {"min_rr", "taker_fee", "maker_fee"} <= sec["fees_costs"]
 
@@ -235,3 +242,21 @@ def test_fixed_safety_unchanged_after_apply(tmp_path):
     assert cfg["position_mode"] == "one_way" and cfg["kill_switch"] is False
 
 
+
+
+def test_schema_levels_basic_first_advanced_rest():
+    schema = inputs_schema(Config())
+    levels = [s["level"] for s in schema]
+    assert levels[:5] == ["basic"] * 5 and set(levels[5:]) == {"advanced"}
+    basic = [f["name"] for s in schema if s["level"] == "basic" for f in s["fields"]]
+    assert len(basic) == 13 and len(schema) > 5
+    flat = {f["name"]: f for s in schema for f in s["fields"]}
+    assert flat["ui_stop_pct"]["scale"] == 100 and flat["ui_stop_pct"]["unit"] == "% price"
+    assert flat["leverage"]["read_only"] and flat["max_positions"]["label"] == "Max open trades"
+
+
+def test_stoploss_wider_than_liquidation_share_is_rejected():
+    new, probs = apply_overrides(Config(), {"ui_stop_pct": 0.4})       # 40% price move, a unit mistake
+    assert new is None and any("too wide" in p for p in probs)
+    ok, probs = apply_overrides(Config(), {"ui_stop_pct": 0.004})
+    assert ok is not None and not probs

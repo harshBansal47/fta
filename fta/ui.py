@@ -53,6 +53,11 @@ def validate_inputs(cfg: Config, symbols_validator: Optional[Callable[[str], boo
         problems.append("amount per trade (margin) invalid")
     if not (0 < cfg.ui_stop_pct < 1):
         problems.append("stoploss must be 0<x<1 price fraction")
+    # a stop wider than 40% of the distance to liquidation can never be traded (risk manager rejects it)
+    max_stop = cfg.max_stop_liq_fraction * (1.0 / cfg.leverage - cfg.maint_margin_rate)
+    if cfg.ui_stop_pct > max_stop + 1e-12:
+        problems.append(f"stoploss {cfg.ui_stop_pct * 100:.2f}% is too wide: max is {max_stop * 100:.2f}% "
+                        f"({cfg.max_stop_liq_fraction * 100:.0f}% of the distance to liquidation)")
     # margin per trade * max concurrent + buffer <= total capital
     if cfg.margin_per_trade * cfg.max_positions > cfg.total_capital * cfg.max_margin_fraction + 1e-9:
         problems.append("amount per trade * max positions exceeds max margin in use")

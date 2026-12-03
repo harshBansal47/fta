@@ -35,6 +35,7 @@ button.ghost{padding:4px 10px;font-size:12px}
 .ok{color:var(--up)}.bad{color:var(--down)}.warn{color:var(--warn)}
 .banner{background:var(--soft);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:14px;font-size:13px}
 .ro-tag{font-size:10px;font-weight:700;padding:1px 6px;border-radius:5px;background:var(--soft);color:var(--mut);margin-left:4px}
+.pv{background:var(--soft);border-radius:8px;padding:8px 12px;font-size:12px;margin:8px 0 14px}details.adv{margin-top:14px}details.adv>summary{cursor:pointer;color:var(--mut);font-weight:600;padding:8px 0}select{font:inherit;width:100%;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink)}
 </style>
 </head>
 <body>
@@ -80,37 +81,47 @@ function get(p){return fetch(API+p,{headers:{accept:"application/json"}}).then(f
 function post(p,body){return fetch(API+p,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body||{})}).then(function(r){return r.json().then(function(j){return{ok:r.ok,status:r.status,json:j}})})}
 
 function renderField(f){
-  var id="in_"+f.name, ro=f.read_only;
+  var id="in_"+f.name, ro=f.read_only, sc=f.scale||1;
   var html="<div class='field"+(ro?" ro":"")+"' data-name='"+E(f.name)+"'>";
-  html+="<label for='"+id+"'>"+E(f.label)+"<span class='name'>"+E(f.name)+"</span>"+(ro?"<span class='ro-tag'>read-only</span>":"")+"</label>";
+  html+="<label for='"+id+"'>"+E(f.label)+(f.unit?" <span class='name'>"+E(f.unit)+"</span>":"")+(ro?"<span class='ro-tag'>read-only</span>":"")+"</label>";
   var val=f.value==null?"":f.value;
+  if(sc!==1&&typeof val==="number")val=Math.round(val*sc*1e6)/1e6;
   if(f.kind==="boolean"){
     html+="<input id='"+id+"' name='"+E(f.name)+"' type='checkbox' data-kind='boolean'"+(f.value?" checked":"")+(ro?" disabled":"")+">";
   }else if(f.kind==="json"){
     var jtxt=(f.value==null)?"":JSON.stringify(f.value,null,2);
     html+="<textarea id='"+id+"' name='"+E(f.name)+"' data-kind='json'"+(ro?" disabled":"")+">"+E(jtxt)+"</textarea>";
+  }else if(f.choices&&!ro){
+    var opts=f.choices.slice();if(opts.indexOf(f.value)<0&&f.value!=="")opts.unshift(f.value);
+    html+="<select id='"+id+"' name='"+E(f.name)+"' data-kind='"+E(f.kind)+"'>"+opts.map(function(c){return"<option value='"+E(c)+"'"+(c===f.value?" selected":"")+">"+E(c)+"</option>"}).join("")+"</select>";
   }else{
     var type=(f.kind==="integer"||f.kind==="number")?"number":"text";
     var step=f.kind==="integer"?"1":"any";
     var ph=f.placeholder||(f.default==null?"":"default: "+f.default);
     var vstr=(typeof val==="number"&&!isFinite(val))?"":val;
-    var listAttr=(f.choices&&!ro)?(" list='dl_"+id+"'"):"";
-    html+="<input id='"+id+"' name='"+E(f.name)+"' type='"+type+"' step='"+step+"' value='"+E(vstr)+"' placeholder='"+E(ph)+"' data-kind='"+E(f.kind)+"'"+(ro?" disabled":"")+listAttr+">";
-    if(f.choices&&!ro){html+="<datalist id='dl_"+id+"'>"+f.choices.map(function(c){return"<option value='"+E(c)+"'>"}).join("")+"</datalist>";}
+    html+="<input id='"+id+"' name='"+E(f.name)+"' type='"+type+"' step='"+step+"' value='"+E(vstr)+"' placeholder='"+E(ph)+"' data-kind='"+E(f.kind)+"' data-scale='"+sc+"' data-orig='"+E(vstr)+"'"+(ro?" disabled":"")+">";
   }
   if(f.help)html+="<span class='help'>"+E(f.help)+"</span>";
   return html+"</div>";
 }
 
-function render(schema){
-  var h="";
-  schema.forEach(function(sec){
-    h+="<fieldset class='card'><legend>"+E(sec.title)+"</legend>";
-    h+="<div class='sub' style='margin:0 0 8px'>"+E(sec.description)+"</div>";
-    h+="<div class='grid'>"+sec.fields.map(renderField).join("")+"</div></fieldset>";
-  });
-  $("sections").innerHTML=h;
+function renderSection(sec){
+  return "<fieldset class='card'><legend>"+E(sec.title)+"</legend><div class='sub' style='margin:0 0 8px'>"+E(sec.description)+"</div><div class='grid'>"+sec.fields.map(renderField).join("")+"</div></fieldset>";
 }
+
+function render(schema){
+  var basic=schema.filter(function(s){return s.level!=="advanced"}), adv=schema.filter(function(s){return s.level==="advanced"});
+  var nAdv=adv.reduce(function(a,s){return a+s.fields.length},0);
+  var h=basic.map(renderSection).join("<!--b-->");
+  h+="<div class='pv' id='pv'></div>";
+  if(adv.length)h+="<details class='adv'><summary>Advanced settings ("+nAdv+") &mdash; safe defaults, change only if you know why</summary>"+adv.map(renderSection).join("")+"</details>";
+  $("sections").innerHTML=h;preview();
+}
+
+function num(name){var e=document.getElementById("in_"+name);return e?parseFloat(e.value)||0:0}
+function preview(){var el=$("pv");if(!el)return;var m=num("margin_per_trade"),s=num("ui_stop_pct"),c=num("total_capital"),k=num("max_positions");
+  el.innerHTML="Position size <b>$"+(m*20).toLocaleString()+"</b> (20&times;) &middot; loss if the stop hits <b>"+(s*20).toFixed(1)+"%</b> of margin (about $"+(m*s/100*20).toFixed(2)+") &middot; margin in use at most <b>$"+(k*m).toLocaleString()+"</b> of $"+c.toLocaleString()+((k*m>c*0.3)?" &middot; <b class='bad'>above the 30% margin cap</b>":"")}
+document.addEventListener("input",function(e){if(e.target.closest&&e.target.closest("#sections"))preview()});
 
 function collect(){
   var values={};
@@ -121,6 +132,8 @@ function collect(){
     var raw=inp.value;
     if(raw===""){return;}                        /* empty -> keep current */
     if(inp.dataset.kind==="json"){values[name]=raw;return;}   /* raw JSON text */
+    var sc=parseFloat(inp.dataset.scale||"1");
+    if(sc!==1){if(raw===inp.dataset.orig)return;values[name]=parseFloat(raw)/sc;return;}   /* only send edited percent fields */
     if(inp.dataset.kind==="integer"||inp.dataset.kind==="number"){values[name]=raw;return;}
     values[name]=raw;
   });
@@ -135,7 +148,7 @@ function load(){
     SCHEMA=r.sections||[];
     render(SCHEMA);
     $("mode").textContent=(r.config&&r.config.testnet)?"TESTNET":"LIVE";
-    show("loaded "+SCHEMA.reduce(function(a,s){return a+s.fields.length},0)+" inputs");
+    show("loaded");
   }).catch(function(e){show("failed to load: "+e,"bad")});
 }
 

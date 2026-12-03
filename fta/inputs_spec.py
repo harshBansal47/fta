@@ -43,7 +43,7 @@ CHOICES = {
 }
 
 # ---------- sections: (id, title, description, [config field names]) ----------
-SECTIONS = [
+_FULL_SECTIONS = [
     ("market_account", "Market & account",
      "What is traded, on which exchange, with how much capital. Fixed safety is read-only.",
      ["exchange", "symbols", "total_capital", "testnet",
@@ -103,6 +103,48 @@ SECTIONS = [
      "Keys are read from env at runtime, NEVER stored in config/notes/logs. Trade permission only; no withdrawals.",
      ["api_key_env", "api_secret_env"]),
 ]
+
+# ---------- simple view: the few inputs an operator actually needs, grouped by purpose ----------
+# Everything else stays reachable under "Advanced" (collapsed in the page) with safe defaults.
+BASIC_SECTIONS = [
+    ("basic_market", "What to trade",
+     "Which coins, and whether this is practice money (testnet) or real money.",
+     ["symbols", "testnet"]),
+    ("basic_money", "Money",
+     "How much the bot may ever use, and how much margin each trade gets.",
+     ["total_capital", "margin_per_trade"]),
+    ("basic_risk", "Risk limits",
+     "The numbers that cap your losses.",
+     ["ui_stop_pct", "max_positions", "daily_loss_limit_pct", "max_daily_loss_action"]),
+    ("basic_agent", "Agent (optional)",
+     "Leave off until the rules-only bot shows an edge after costs.",
+     ["agent_enabled", "daily_api_budget_usd"]),
+    ("basic_fixed", "Fixed safety (read-only)",
+     "Always on. These cannot be changed here.",
+     ["leverage", "margin_mode", "position_mode"]),
+]
+BASIC_SECTION_IDS = frozenset(s[0] for s in BASIC_SECTIONS)
+_BASIC_NAMES = {n for s in BASIC_SECTIONS for n in s[3]}
+
+# friendly label / unit for basic fields. `scale`: shown value = config value * scale (percent <-> fraction).
+BASIC_META = {
+    "symbols": {"label": "Coins (comma-separated)"},
+    "testnet": {"label": "Use testnet (fake money)"},
+    "total_capital": {"label": "Total capital", "unit": "$"},
+    "margin_per_trade": {"label": "Amount per trade (margin)", "unit": "$"},
+    "ui_stop_pct": {"label": "Stoploss: max price move per trade", "unit": "% price", "scale": 100},
+    "max_positions": {"label": "Max open trades"},
+    "daily_loss_limit_pct": {"label": "Daily loss limit", "unit": "% of capital", "scale": 100},
+    "max_daily_loss_action": {"label": "When the limit is hit"},
+    "agent_enabled": {"label": "Use LLM agent"},
+    "daily_api_budget_usd": {"label": "Daily API budget", "unit": "$"},
+}
+
+# advanced = the original sections minus the fields moved above (empty sections dropped)
+ADVANCED_SECTIONS = [(i, t, d, [n for n in names if n not in _BASIC_NAMES])
+                     for i, t, d, names in _FULL_SECTIONS]
+ADVANCED_SECTIONS = [x for x in ADVANCED_SECTIONS if x[3]]
+SECTIONS = BASIC_SECTIONS + ADVANCED_SECTIONS
 
 # every Config field must appear in exactly one section; fixed ones are read-only
 _ALL_FIELDS = {f.name for f in dataclasses.fields(Config)}
@@ -220,8 +262,10 @@ def inputs_schema(cfg: Config) -> list[dict]:
             }
             if name in CHOICES:
                 entry["choices"] = CHOICES[name]
+            entry.update(BASIC_META.get(name, {}))
             fields.append(entry)
-        out.append({"id": sec_id, "title": title, "description": description, "fields": fields})
+        out.append({"id": sec_id, "title": title, "description": description, "fields": fields,
+                    "level": "basic" if sec_id in BASIC_SECTION_IDS else "advanced"})
     return out
 
 

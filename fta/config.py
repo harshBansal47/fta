@@ -61,9 +61,9 @@ class Config:
 
     # --- leverage / liquidation (design doc 2; VERIFY per symbol/bracket on Binance) ---
     maint_margin_rate: float = 0.005            # maintenance margin rate; real value per symbol tier
-    # --- fees (VERIFY against your Binance VIP tier) ---
-    taker_fee: float = 0.0005                   # taker 0.05% per side (VIP0 USDT-M)
-    maker_fee: float = 0.0002                   # maker 0.02% per side
+    # --- fees (Binance charges these; we ASSUME 0.2% per transaction; fee isn't our logic) ---
+    taker_fee: float = 0.002                    # assumed 0.2% per transaction (per side); Binance manages actual fees
+    maker_fee: float = 0.002                    # assumed 0.2% per transaction (per side); Binance manages actual fees
     # --- costs (design doc 5.6) ---
     slippage_pct: float = 0.0002                # estimated slippage, fraction of price
     max_spread_pct: float = 0.0003              # hard gate: spread < 0.03% of price
