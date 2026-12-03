@@ -12,7 +12,7 @@ Only AMBIGUOUS situations are escalated to the agent.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, field
 from typing import Optional
 
 from .config import Config
@@ -37,6 +37,7 @@ class Position:
     high_water: Optional[float] = None   # best price seen (long: max; short: min)
     skill_version: str = "0.1.0"
     skill_id: Optional[str] = None
+    stop_path: list = field(default_factory=list)   # recorded stop path (backtest + memory); never required for risk
 
     @property
     def r_unit(self) -> float:

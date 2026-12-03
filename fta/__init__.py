@@ -20,7 +20,7 @@ from .alerts import Alerts
 from .llm import LLMClient, FakeLLM
 from .data_live import BulkDownloader, LiveFeed, verify_checksum
 from .situation import Situation, build_situation
-from .backtest import run_backtest, walk_forward, compute_metrics, BacktestMetrics, split_walk_forward
+from .backtest import run_backtest, walk_forward, holdout_test, compute_metrics, BacktestMetrics, split_walk_forward
 from .binance import BinanceBroker
 from .app import Application, minimum_capital_required, api_key_safety
 from .ui import UiPreview, stoploss_preview, validate_inputs, cost_vs_pnl_panel

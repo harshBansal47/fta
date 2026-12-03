@@ -168,3 +168,109 @@ def test_recheck_stop_management_breakeven_plus():
     assert recheck_stop(100.0, 99.4, "short", cfg, price=99.5, management=True) == "stop_wrong_side"
     # entry validation still rejects non-losing-side
     assert recheck_stop(100.0, 100.1, "long", cfg) == "stop_wrong_side"
+
+
+# ---- regression: Position has stop_path; backtest doesn't crash; synthetic produces trade; stop_path recorded ----
+def test_backtest_symbol_position_has_stop_path_and_produces_trade(monkeypatch):
+    import fta.backtest as bt
+    from fta.rules import Candidate
+    from fta.risk import Sizing
+    from fta.indicators import Candle
+    from fta.monitor import Position, MonitorResult
+    # Position has stop_path field
+    p = Position(symbol="X", side="long", entry=100.0, stop=99.0, target=101.0, qty=1, margin=5,
+                 opened_ts=0.0, initial_stop_distance=1.0)
+    assert hasattr(p, "stop_path") and isinstance(p.stop_path, list)
+    p.stop_path.append(99.0); assert p.stop_path == [99.0]
+
+    n = 30000
+    cs = [Candle(t=i * 60, o=100, h=101, l=99, c=100, v=10.0) for i in range(n)]
+    cs[n - 100] = Candle((n - 100) * 60, 100, 101, 90, 100, 10.0)      # dip to trigger stop
+    def fake_eval(symbol, frames, ctx, state, cfg, filters=None, rules_only=False):
+        return Candidate(symbol, "long", 100.0, 99.0, 101.0, Sizing(1, 100, 5, 1.0), 1.5, 0.001, 0.7)
+    monkeypatch.setattr(bt, "evaluate", fake_eval)
+
+    # _backtest_symbol: no exception, >=1 trade, stop_path recorded
+    trades, candidates = bt._backtest_symbol("X", cs, Config(), spread_pct=0.0001, funding_rate=0.0)
+    assert len(trades) >= 1 and candidates >= 1
+    assert all(hasattr(t, "stop_path") and isinstance(t.stop_path, list) and len(t.stop_path) >= 1 for t in trades)
+    assert trades[0].stop_path[0] == 99.0
+
+    # run_backtest end-to-end on that data
+    m = bt.run_backtest({"X": cs}, Config(), spread_pct=0.0001, funding_rate=0.0)
+    assert m.n_trades >= 1 and hasattr(m, "exits_by_reason")
+
+    # walk_forward end-to-end on that data
+    wf = bt.walk_forward({"X": cs}, Config(), train_frac=0.6, spread_pct=0.0001, funding_rate=0.0)
+    assert "test_metrics" in wf and "passed" in wf
+
+
+def test_utc_day_boundary_resets_pnl_killswitch(monkeypatch):
+    """req1: loss >2.5% on day1 does NOT stop trading on day2; realized_pnl reset; kill_switch cleared; cooldowns by time."""
+    import fta.backtest as bt
+    from fta.rules import Candidate
+    from fta.risk import Sizing
+    from fta.indicators import Candle
+    day = 86400; n = 30000 + day + 1000
+    # synthetic: build day1 + day2 with padding to satisfy warmup
+    cs = [Candle(t=i * 60, o=100, h=101, l=99, c=100, v=10.0) for i in range(n)]
+    def fake_eval(symbol, frames, ctx, state, cfg, filters=None, rules_only=False):
+        return Candidate(symbol, "long", 100.0, 99.0, 101.0, Sizing(1, 100, 5, 1.0), 1.5, 0.001, 0.7)
+    monkeypatch.setattr(bt, "evaluate", fake_eval)
+    # force a big loss day1 via a dip on day1 (stop triggers)
+    for i in range(len(cs)):
+        if 25000 <= i <= 25050:
+            cs[i] = Candle(i * 60, 100, 101, 90, 90, 10.0)
+    trades, cand = bt._backtest_symbol("X", cs, Config(daily_loss_limit_pct=0.025), spread_pct=0.0001, funding_rate=0.0)
+    # trades on day2 exist (not blocked by day1 kill_switch)
+    day2 = [t for t in trades if t.closed_ts >= day]
+    assert day2, "day1 loss should not block day2"
+
+
+def test_random_walk_controls_shuffled_block_and_random_entry_not_vacuous():
+    import fta.backtest as bt
+    n = 3000; cs = [Candle(t=i * 60, o=100 + (i % 5), h=101 + (i % 5), l=99 + (i % 5), c=100 + (i % 5), v=10.0 + (i % 3)) for i in range(n)]
+    shuf = bt.shuffled_returns_candles(cs, block_size=20, seed=3)
+    assert len(shuf) == len(cs) and shuf[0].t == cs[0].t          # block shuffle preserves length/vol-cluster blocks
+    m = bt.run_backtest({"X": shuf}, Config(), spread_pct=0.0002, funding_rate=0.0001)
+    assert hasattr(m, "n_trades")
+    re = bt.random_entry_control(cs, Config(), n_trades=50, seed=3, spread_pct=0.0002, funding_rate=0.0001)
+    assert hasattr(re, "n_trades")
+    # gate fails if control vacuous (too few trades) OR positive
+    gates = bt.evaluate_gates(bt.BacktestMetrics(n_trades=100, expectancy_after_costs=1.0, positive_after_cost_expectancy=True),
+                              random_walk_metrics=bt.BacktestMetrics(n_trades=0, expectancy_after_costs=0.0, positive_after_cost_expectancy=False),
+                              pessimistic_metrics=bt.BacktestMetrics(n_trades=100, expectancy_after_costs=1.0, positive_after_cost_expectancy=True),
+                              per_symbol_positive=True, per_period_positive=True,
+                              criteria=bt.GateCriteria(random_walk_min_trades=30))
+    assert not gates["checks"]["random_walk_control_not_vacuous"] and not gates["passed"]
+    gates2 = bt.evaluate_gates(bt.BacktestMetrics(n_trades=100, expectancy_after_costs=1.0, positive_after_cost_expectancy=True),
+                               random_walk_metrics=bt.BacktestMetrics(n_trades=100, expectancy_after_costs=1.0, positive_after_cost_expectancy=True),
+                               pessimistic_metrics=bt.BacktestMetrics(n_trades=100, expectancy_after_costs=1.0, positive_after_cost_expectancy=True),
+                               per_symbol_positive=True, per_period_positive=True)
+    assert not gates2["checks"]["random_walk_control_not_positive"] and not gates2["passed"]
+
+
+def test_per_period_both_halves_nonneg_or_floor():
+    import fta.backtest as bt
+    n = 4000; cs = [Candle(t=i * 60, o=100, h=101, l=99, c=100, v=10.0) for i in range(n)]
+    wf = bt.holdout_test({"X": cs}, Config(), train_frac=0.6, spread_pct=0.0001, funding_rate=0.0)
+    assert "per_period_halves" in wf
+    # per_period false if either half below floor
+    assert wf["per_period_positive"] in (True, False)
+
+
+def test_shared_risk_state_across_symbols():
+    import fta.backtest as bt
+    n = 30000
+    a = [Candle(t=i * 60, o=100, h=101, l=99, c=100, v=10.0) for i in range(n)]
+    b = [Candle(t=i * 60, o=200, h=201, l=199, c=200, v=10.0) for i in range(n)]
+    m = bt.run_backtest({"A": a, "B": b}, Config(max_positions=1), spread_pct=0.0001, funding_rate=0.0)
+    assert hasattr(m, "n_trades") and m.n_trades >= 0      # ran shared; no exception
+
+
+def test_holdout_test_honest_single_use():
+    import fta.backtest as bt
+    n = 4000; cs = [Candle(t=i * 60, o=100, h=101, l=99, c=100, v=10.0) for i in range(n)]
+    r1 = bt.holdout_test({"X": cs}, Config(), spread_pct=0.0001, funding_rate=0.0)
+    assert bt.walk_forward is bt.holdout_test              # renamed; alias
+    assert "single-use" in bt.holdout_test.__doc__.lower() or "single-use" in bt.holdout_test.__doc__

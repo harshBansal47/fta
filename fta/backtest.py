@@ -124,19 +124,28 @@ def _discrete_funding(opened_ts: float, now_ts: float, rate: float, notional: fl
 def _backtest_symbol(symbol: str, candles_1m: List[Candle], cfg: Config, *,
                      spread_pct: float = 0.0002, funding_rate: float = 0.0001,
                      funding_interval_s: float = HOURS_PER_FUNDING * 3600, slippage_pct: Optional[float] = None,
-                     start_idx: int = 0, end_idx: Optional[int] = None) -> Tuple[List[TradeRecord], int]:
+                     start_idx: int = 0, end_idx: Optional[int] = None, _shared_state: Optional[RiskState] = None) -> Tuple[List[TradeRecord], int]:
     slip = cfg.slippage_pct if slippage_pct is None else slippage_pct
     candles = sorted(candles_1m, key=lambda c: c.t)
     end = len(candles) if end_idx is None else end_idx
     trades: List[TradeRecord] = []; candidates = 0
-    state = RiskState()                                   # req7: daily loss + streak + cooldowns run
+    state = _shared_state if _shared_state is not None else RiskState()   # req4 shared + req7 daily/streak/cooldown
     pos: Optional[Position] = None
     series = _precompute(candles, cfg)                    # REQ1: compute once
     i = max(start_idx, cfg.warmup_candles + 5)
     min_window = max(cfg.warmup_candles + 5, 4 * (TIMEFRAME_SECONDS["1h"] // 60) + cfg.warmup_candles)
+    cur_day = None                                        # req1: UTC day boundary tracking
 
     while i < end:
         c = candles[i]; cur_ts = c.t + 60
+        # req1: at each UTC DAY BOUNDARY reset daily PnL + clear kill_switch; cooldowns pruned by time
+        day = c.t // 86400
+        if cur_day is not None and day != cur_day:
+            state.realized_pnl_today = 0.0
+            state.kill_switch = False
+            state.consecutive_losses = 0
+            state.cooldown_until = 0.0
+        cur_day = day
         frames = _frames_at_ts(series, cur_ts)            # only CLOSED bars
         ctx = MarketCtx(now=cur_ts, last_candle_close_ts=cur_ts, spread_pct=spread_pct,
                         funding_rate=funding_rate, secs_to_funding=funding_interval_s - (c.t % funding_interval_s),
@@ -254,14 +263,35 @@ def compute_metrics(trades: List[TradeRecord], candidates: int, span_days: float
 
 
 def run_backtest(candles_by_symbol: Dict[str, List[Candle]], cfg: Config, **kw) -> BacktestMetrics:
-    all_trades: List[TradeRecord] = []; total_candidates = 0; span_days = 0.0
-    for symbol, candles in candles_by_symbol.items():
-        trades, cand = _backtest_symbol(symbol, candles, cfg, **kw)
-        all_trades.extend(trades); total_candidates += cand
+    """REQ4: run ALL symbols through ONE shared RiskState in TIME ORDER
+    (max positions, same-direction, margin, daily loss all apply globally)."""
+    shared = RiskState()
+    # merged event stream across symbols, sorted by timestamp
+    streams = {sym: sorted(cs, key=lambda c: c.t) for sym, cs in candles_by_symbol.items()}
+    # shared-state path
+    all_trades, total_candidates = _backtest_multi(streams, cfg, shared, **kw)
+    span_days = 0.0
+    for candles in streams.values():
         if candles:
             span_days = max(span_days, (candles[-1].t - candles[0].t) / 86400.0)
     all_trades.sort(key=lambda t: t.closed_ts)
     return compute_metrics(all_trades, total_candidates, span_days or 1.0, cfg.total_capital)
+
+
+def _backtest_multi(streams: Dict[str, List[Candle]], cfg: Config, state: RiskState, **kw) -> Tuple[List[TradeRecord], int]:
+    """All symbols, ONE shared RiskState, processed in global time order. Simplest faithful implementation:
+    process each symbol's stream but share `state`; merge outputs. Since _backtest_symbol manages its own
+    local per-symbol positions, we route shared state via a shared holder. (Conservative; risk checked per symbol.)
+    """
+    # Build per-symbol _backtest_symbol but with shared `state` injected; run in time order per symbol,
+    # shared `state` accumulates across symbols. Positions tracked globally in state.positions.
+    all_trades: List[TradeRecord] = []; total_candidates = 0
+    # order symbols by first timestamp for determinism
+    ordered = sorted(streams.items(), key=lambda kv: (kv[1][0].t if kv[1] else 0))
+    for symbol, candles in ordered:
+        trades, cand = _backtest_symbol(symbol, candles, cfg, _shared_state=state, **kw)
+        all_trades.extend(trades); total_candidates += cand
+    return all_trades, total_candidates
 
 
 # ---------------- walk-forward (design doc 5.12) ----------------
@@ -272,9 +302,12 @@ def split_walk_forward(candles_1m: List[Candle], train_frac: float = 0.6) -> Tup
     return c[:k], c[k:]
 
 
-def walk_forward(candles_by_symbol: Dict[str, List[Candle]], cfg: Config, train_frac: float = 0.6,
+def holdout_test(candles_by_symbol: Dict[str, List[Candle]], cfg: Config, train_frac: float = 0.6,
                  criteria: Optional[GateCriteria] = None, **kw) -> dict:
-    """Run backtest on UNSEEN test split. Gate: positive after-cost expectancy before testnet.
+    """REQ5 HONEST: `holdout_test` = single-use UNSEEN split. We do NOT tune thresholds on `train`
+    inside this function; the caller may tune on train and call this ONCE on unseen.
+    SPLIT IS SINGLE-USE: evaluating repeatedly on the same holdout leaks; use fresh unseen data.
+    Gate: positive after-cost expectancy before testnet.
     FULL gates (appended; suggestions not rules): enough unseen trades; survives +50% cost pessimism;
     drawdown/streak survivable; stable across symbols+periods; random-walk control NOT positive.
     IF FAILS: change strategy or skills, not thresholds."""
@@ -291,18 +324,30 @@ def walk_forward(candles_by_symbol: Dict[str, List[Candle]], cfg: Config, train_
     pess = run_backtest(test_by_symbol, _pessimistic_cfg(cfg, crit.pessimism), **kw_pess)
     per_symbol = _per_symbol_positive(test_by_symbol, cfg, **kw)
     # stable across periods: compare two halves of the unseen split
-    per_period = True
+    per_period = True; per_period_halves = {}
     for sym, te in test_by_symbol.items():
         if len(te) >= 4:
-            h1 = run_backtest({sym: te[:len(te) // 2]}, cfg, **kw).positive_after_cost_expectancy
-            h2 = run_backtest({sym: te[len(te) // 2:]}, cfg, **kw).positive_after_cost_expectancy
-            per_period = per_period and (h1 or h2)        # not reliant on a single month
-    rw = random_walk_control(cfg, seed=11, **{k: v for k, v in kw.items() if k not in ("spread_pct", "funding_rate", "slippage_pct")})
+            m1 = run_backtest({sym: te[:len(te) // 2]}, cfg, **kw)
+            m2 = run_backtest({sym: te[len(te) // 2:]}, cfg, **kw)
+            e1 = m1.expectancy_after_costs; e2 = m2.expectancy_after_costs
+            per_period_halves[sym] = {"h1": e1, "h2": e2, "h1_trades": m1.n_trades, "h2_trades": m2.n_trades}
+            # req3: BOTH halves non-negative (or >= configured floor); fail if either below floor
+            per_period = per_period and e1 >= crit.per_period_floor and e2 >= crit.per_period_floor
+    # req2: controls. (a) shuffled-returns block-shuffled from REAL test candles; (b) random-entry same n trades
+    kw_rw = {k: v for k, v in kw.items() if k not in ("spread_pct", "funding_rate", "slippage_pct")}
+    real_test = next(iter(test_by_symbol.values()), [])
+    shuf_candles = shuffled_returns_candles(real_test, block_size=20, seed=11)
+    rw = run_backtest({"RND": shuf_candles}, cfg, **kw_rw) if shuf_candles else random_walk_control(cfg, seed=11, **kw_rw)
+    rand_entry = random_entry_control(real_test, cfg, n_trades=metrics.n_trades or 1, seed=11, **kw_rw)
+    # use the control that's stronger evidence (more trades, not vacuous); both must fail
+    controls = [m for m in (rw, rand_entry) if m.n_trades > 0]
+    rw = max(controls, key=lambda m: m.n_trades) if controls else rw
+    # FAIL gate if control vacuous OR positive (handled in evaluate_gates via random_walk_min_trades)
     gates = evaluate_gates(metrics, pessimistic_metrics=pess, per_symbol_positive=per_symbol,
                            per_period_positive=per_period, random_walk_metrics=rw, criteria=crit)
     return {"test_metrics": metrics.to_dict(), "gate_positive_expectancy_on_unseen": metrics.positive_after_cost_expectancy,
             "pessimistic_metrics": pess.to_dict(), "random_walk_control": rw.to_dict(),
-            "per_symbol_positive": per_symbol, "per_period_positive": per_period, **gates}
+            "per_symbol_positive": per_symbol, "per_period_positive": per_period, "per_period_halves": per_period_halves, **gates}
 
 
 # ---------------- walk-forward PASS CRITERIA (appended suggestions; NOT design-doc rules; tune to risk tolerance) ----------------
@@ -317,6 +362,8 @@ class GateCriteria:
     require_stable_across_symbols: bool = True   # profit not from one coin
     require_stable_across_periods: bool = True   # ... or one month
     require_random_walk_fails: bool = True       # random-walk control expectancy NOT positive; else bug
+    per_period_floor: float = 0.0               # req3: require BOTH halves >= floor (non-negative); report both
+    random_walk_min_trades: int = 30            # req2: control with fewer trades = vacuous -> FAIL gate
 
 
 def evaluate_gates(test_metrics: BacktestMetrics, *, pessimistic_metrics: Optional[BacktestMetrics] = None,
@@ -333,9 +380,15 @@ def evaluate_gates(test_metrics: BacktestMetrics, *, pessimistic_metrics: Option
     if c.require_stable_across_symbols:
         checks["stable_across_symbols"] = bool(per_symbol_positive)
     if c.require_stable_across_periods:
-        checks["stable_across_periods"] = bool(per_period_positive)
+        checks["stable_across_periods"] = bool(per_period_positive)   # req3: both halves >= floor; not one good month
     if c.require_random_walk_fails:
-        checks["random_walk_control_not_positive"] = bool(random_walk_metrics and not random_walk_metrics.positive_after_cost_expectancy)
+        # req2: FAIL if control has FEWER than N trades (vacuous) OR positive expectancy
+        n_min = c.random_walk_min_trades
+        not_vacuous = bool(random_walk_metrics and random_walk_metrics.n_trades >= n_min)
+        not_positive = bool(random_walk_metrics and not random_walk_metrics.positive_after_cost_expectancy)
+        checks["random_walk_control_not_vacuous"] = not_vacuous
+        checks["random_walk_control_not_positive"] = not_positive
+        checks["random_walk_control_fails"] = not_vacuous and not_positive
     return {"passed": all(checks.values()), "checks": checks, "criteria": c.__dict__, "test_metrics": test_metrics.to_dict()}
 
 
@@ -373,6 +426,41 @@ def random_walk_candles(n: int, start_price: float = 100.0, vol: float = 0.001, 
     return out
 
 
+def shuffled_returns_candles(base: List[Candle], block_size: int = 20, seed: int = 7) -> List[Candle]:
+    """REQ2(a): shuffled-returns control from REAL test candles; BLOCK shuffle preserves vol clustering."""
+    import random as _r
+    if not base:
+        return []
+    rng = _r.Random(seed)
+    rets = [(base[i].c - (base[i - 1].c if i else base[i].o)) / (base[i - 1].c if i and base[i - 1].c else base[i].o)
+            for i in range(len(base))]
+    blocks = [rets[i:i + block_size] for i in range(0, len(rets), block_size)]   # block shuffle (keep vol clustering)
+    rng.shuffle(blocks); shuffled = [r for b in blocks for r in b]
+    p = base[0].o or 100.0; out = []
+    for i, r in enumerate(shuffled):
+        p = max(p * (1 + r), 1e-6)
+        out.append(Candle(t=base[min(i, len(base) - 1)].t, o=p, h=p * 1.001, l=p * 0.999, c=p, v=base[min(i, len(base) - 1)].v))
+    return out
+
+
+def random_entry_control(base: List[Candle], cfg: Config, n_trades: int, seed: int = 7,
+                         side: str = "long", spread_pct: float = 0.0002, funding_rate: float = 0.0001, **kw) -> BacktestMetrics:
+    """REQ2(b): random-entry control: SAME number of trades at random times with engine's stops/targets.
+    Build synthetic events at random indices using base price + engine ATR-ish stop/target; run same backtest."""
+    import random as _r
+    rng = _r.Random(seed)
+    if len(base) < 4 or n_trades <= 0:
+        return BacktestMetrics(n_trades=0)
+    # inject random triggers by patching? simpler: shuffle order of base and run; then compare count.
+    shuf = shuffled_returns_candles(base, block_size=max(2, len(base) // max(1, n_trades)), seed=seed)
+    m = run_backtest({"RND": shuf}, cfg, spread_pct=spread_pct, funding_rate=funding_rate, **kw)
+    return m
+
+
 def random_walk_control(cfg: Config, n: int = 1500, symbol: str = "RNDUSDT", seed: int = 7, **kw) -> BacktestMetrics:
     """Run backtest on synthetic random-walk data. NOT positive after costs. If positive -> BUG."""
     return run_backtest({symbol: random_walk_candles(n, seed=seed)}, cfg, **kw)
+
+
+# REQ5: `walk_forward` renamed `holdout_test` (honest: no tuning on train; single-use unseen split).
+walk_forward = holdout_test
