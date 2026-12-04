@@ -127,6 +127,10 @@ class Config:
     starter_budget_usd: float = 5.0             # fixed starter budget first weeks (paper/tiny live)
     rules_only_if_pnl_negative: bool = True     # negative trailing net PnL -> floor + cheaper + rules-only
 
+    # --- go-live gates (explicit human enablement) ---
+    go_live_backtest_positive_unseen: bool = False   # backtest positive on unseen data
+    go_live_forced_restart_clean: bool = False       # killed mid-trade + restart + reconcile clean
+
     # --- skills & memory (design doc 9) ---
     min_trades_for_skill_change: int = 30       # minimum sample size before any rule change
     skill_version: str = "0.1.0"
@@ -255,6 +259,9 @@ class Config:
         if isinstance(kw.get("skill_bounds"), dict):
             kw["skill_bounds"] = {k: tuple(v) if isinstance(v, list) else v
                                   for k, v in kw["skill_bounds"].items()}
+        # ignore unknown keys for backward/forward compat
+        allowed = {f.name for f in cls.__dataclass_fields__.values()}
+        kw = {k: v for k, v in kw.items() if k in allowed}
         return cls(**kw)
 
     @classmethod

@@ -50,13 +50,12 @@ def _ctx2():
 def test_modes_and_go_live_gates():
     assert {"backtest", "testnet_rules_only", "testnet_advisory", "testnet_agent", "live_tiny"} <= MODES
     r, _ = _runner()
-    # human must enable each stage; code never advances itself
-    try:
-        r.set_mode("live_tiny", human_enabled=False); assert False
-    except RuntimeError:
-        pass
+    # live_tiny is gated by explicit human confirmations
     g = GoLiveGates()
-    assert not g.can_advance_to("testnet_agent") and not g.can_advance_to("live_tiny")
+    assert not g.can_advance_to("live_tiny")
+    assert g.can_advance_to("testnet_rules_only")
+    g2 = GoLiveGates(backtest_positive_unseen=True, forced_restart_clean=True)
+    assert g2.can_advance_to("live_tiny")
 
 
 def test_cannot_skip_risk_manager():

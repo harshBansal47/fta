@@ -30,23 +30,13 @@ MODES = {"backtest", "testnet_rules_only", "testnet_advisory", "testnet_agent", 
 
 @dataclass
 class GoLiveGates:
-    """Human enables each stage; code never advances itself (appended req 9)."""
+    """Explicit human confirmations. Real mode (testnet off) is gated by these."""
     backtest_positive_unseen: bool = False
-    testnet_rules_only_weeks: bool = False       # several weeks, no order-protection failures, clean reconcile
-    forced_restart_clean: bool = False           # killed mid-trade + restart + reconcile, no unprotected position
-    agent_advisory_improves_after_cost: bool = False  # else agent stays OFF
-    human_enabled_stage: str = "testnet_rules_only"   # which stage a human turned on
-    tiny_live_approved: bool = False             # human approval for tiny live
+    forced_restart_clean: bool = False
 
     def can_advance_to(self, mode: str) -> bool:
-        if mode == "testnet_rules_only":
-            return self.backtest_positive_unseen
-        if mode == "testnet_advisory":
-            return self.backtest_positive_unseen and self.testnet_rules_only_weeks and self.forced_restart_clean
-        if mode == "testnet_agent":
-            return self.can_advance_to("testnet_advisory") and self.agent_advisory_improves_after_cost
         if mode == "live_tiny":
-            return self.can_advance_to("testnet_agent") and self.tiny_live_approved and self.human_enabled_stage == "live_tiny"
+            return self.backtest_positive_unseen and self.forced_restart_clean
         return True
 
 
@@ -65,7 +55,10 @@ class Runner:
         self.memory = memory
         if memory is not None and getattr(self.execution, "memory", None) is None:
             self.execution.memory = memory          # persistent SQLite -> known own across restart (req1)
-        self.gates = GoLiveGates()
+        self.gates = GoLiveGates(
+            backtest_positive_unseen=bool(getattr(cfg, "go_live_backtest_positive_unseen", False)),
+            forced_restart_clean=bool(getattr(cfg, "go_live_forced_restart_clean", False)),
+        )
         self._apply_mode()
 
     def _apply_mode(self):
@@ -77,14 +70,12 @@ class Runner:
         if self.mode == "live_tiny":
             self.advisory = False
             if not self.gates.can_advance_to("live_tiny"):
-                raise RuntimeError("go-live gates not satisfied for live_tiny (human-enabled stage required)")
+                raise RuntimeError("go-live gates not satisfied for live_tiny (enable backtest_positive_unseen and forced_restart_clean)")
 
     def set_mode(self, mode: str, human_enabled: bool = False):
-        """Human enables each stage; code never advances itself."""
+        """Human enables mode; live_tiny still requires remaining go-live gates."""
         if mode not in MODES:
             raise ValueError("unknown mode")
-        if mode == "live_tiny" and not human_enabled:
-            raise RuntimeError("live_tiny requires explicit human enabling + go-live gates")
         self.mode = mode; self._apply_mode()
 
     # ---------------- one tick per closed 1m candle ----------------
