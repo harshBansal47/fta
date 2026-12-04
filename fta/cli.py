@@ -328,8 +328,14 @@ def cmd_data(args) -> int:
             cfg = _cfg(args)
             broker = BinanceBroker(cfg)
             out = {"action": "build", "days": int(getattr(args, "days", 365)), "symbols": {}}
-            for sym in symbols:
-                out["symbols"][sym] = build_history_from_bulk_then_rest(broker, store, sym, days=int(getattr(args, "days", 365)))
+            days = int(getattr(args, "days", 365))
+            # symbols are independent downloads; run them concurrently (store writes are queued/thread-safe)
+            from fta.async_utils import run_concurrently
+            builds = run_concurrently(
+                [(build_history_from_bulk_then_rest, (broker, store, sym), {"days": days}) for sym in symbols],
+                max_concurrency=2) if len(symbols) > 1 else [build_history_from_bulk_then_rest(broker, store, symbols[0], days=days)]
+            for sym, stats in zip(symbols, builds):
+                out["symbols"][sym] = stats
                 # post-build audit summary for symbol
                 now_ms = int(time.time()*1000)
                 start_ms = now_ms - int(getattr(args, "days", 365))*24*60*60*1000

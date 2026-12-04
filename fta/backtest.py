@@ -136,7 +136,10 @@ def _backtest_symbol(symbol: str, candles_1m: List[Candle], cfg: Config, *,
     min_window = max(cfg.warmup_candles + 5, 4 * (TIMEFRAME_SECONDS["1h"] // 60) + cfg.warmup_candles)
     cur_day = None                                        # req1: UTC day boundary tracking
 
+    from fta.log import debug
     while i < end:
+        if i % 50000 == 0:
+            debug(f"backtest {symbol}: {i}/{end} candles, trades={len(trades)} candidates={candidates}")
         c = candles[i]; cur_ts = c.t + 60
         # req1: at each UTC DAY BOUNDARY reset daily PnL + clear kill_switch; cooldowns pruned by time
         day = c.t // 86400
@@ -210,6 +213,7 @@ def _backtest_symbol(symbol: str, candles_1m: List[Candle], cfg: Config, *,
             pos = None
         i += 1
 
+    debug(f"backtest {symbol}: done {end} candles, trades={len(trades)} candidates={candidates}")
     return trades, candidates
 
 

@@ -40,9 +40,19 @@ def format_line(msg: str, level: str = "info", *, color: bool = False) -> str:
     return f"[{tag}] {msg}"
 
 
+_ORDER = {"debug": 10, "info": 20, "ok": 20, "warn": 30, "error": 40}
+
+
+def min_level() -> str:
+    """`FTA_LOG_LEVEL` (default `debug` = show everything; set `info` to quiet debug lines)."""
+    return os.environ.get("FTA_LOG_LEVEL", "debug").strip().lower()
+
+
 def log(msg: str, level: str = "info", *, stream=None, color: Optional[bool] = None) -> None:
     """Print one coloured line. Warnings/errors default to stderr."""
     lvl = str(level).lower()
+    if _ORDER.get(lvl, 20) < _ORDER.get(min_level(), 10):
+        return
     st = stream or (sys.stderr if lvl in ("warn", "error") else sys.stdout)
     if color is None:
         color = color_enabled(st)

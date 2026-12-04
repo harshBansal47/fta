@@ -118,8 +118,12 @@ class PaperBroker:
     def order_book_depth_usd(self, symbol: str, levels: int = 5) -> float:
         return self.delegate.order_book_depth_usd(symbol, levels=levels)
 
-    def rest_klines(self, symbol: str, interval: str = "1m", start=None, end=None, limit: int = 1000):
-        return self.delegate.rest_klines(symbol, interval=interval, start=start, end=end, limit=limit)
+    def rest_klines(self, symbol: str, interval: str = "1m", start=None, end=None, limit: int = 1000, timeout=None):
+        try:
+            return self.delegate.rest_klines(symbol, interval=interval, start=start, end=end, limit=limit,
+                                             timeout=timeout)
+        except TypeError:                                  # older delegate without timeout support
+            return self.delegate.rest_klines(symbol, interval=interval, start=start, end=end, limit=limit)
 
     # bracket data is simulated locally (never signed)
     def leverage_brackets(self, symbol: str) -> list:

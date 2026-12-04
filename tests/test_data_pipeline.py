@@ -1,4 +1,5 @@
 import os, time
+import pytest
 from fta.indicators import Candle
 from fta.data import CandleStore, CandleBook
 from fta.data.store import sync_closed_1m
@@ -202,3 +203,61 @@ def test_parse_bulk_csv():
     assert len(rows) == 1
     assert rows[0].t == 1717200000
     assert rows[0].o == 1.0 and rows[0].v == 10.0
+
+
+def test_rest_retries_timeout_then_succeeds(tmp_path, capsys):
+    src = {(NOW - i * BASE_MS) // 1000: mk(NOW - i * BASE_MS, 100 + i * 0.01) for i in range(1, 1201)}
+
+    class FlakyBroker(FakeBroker):
+        def __init__(self, source):
+            super().__init__(source)
+            self.failures = 2
+
+        def rest_klines(self, symbol, interval="1m", start=None, end=None, limit=1000):
+            if self.failures:
+                self.failures -= 1
+                raise TimeoutError("read timed out")
+            return super().rest_klines(symbol, interval=interval, start=start, end=end, limit=limit)
+
+    store = CandleStore(path=str(tmp_path / "c.db"))
+    try:
+        b = FlakyBroker(src)
+        r = rest_fetch_range_resumable(b, store, SYM, NOW - 1200 * BASE_MS, NOW, page=1000,
+                                      pause_s=0, max_retries=4, max_concurrency=1)
+        assert r["fetched"] > 0 and b.failures == 0
+        assert len(store.fetch_range(SYM, NOW - 1200 * BASE_MS, NOW)) > 0
+        err = capsys.readouterr().err
+        assert "retry" in err and "TimeoutError" in err       # retries are visible, not silent
+    finally:
+        store.close()
+
+
+def test_rest_permanent_error_is_logged_and_raised(tmp_path, capsys):
+    class BrokenBroker(FakeBroker):
+        def rest_klines(self, *a, **k):
+            raise ValueError("bad request")
+
+    store = CandleStore(path=str(tmp_path / "c.db"))
+    try:
+        with pytest.raises(ValueError):
+            rest_fetch_range_resumable(BrokenBroker({}), store, SYM, NOW - 10 * BASE_MS, NOW,
+                                       pause_s=0, max_retries=2)
+        err = capsys.readouterr().err
+        assert "failed permanently" in err and "bad request" in err
+    finally:
+        store.close()
+
+
+def test_rest_pages_fetched_concurrently_are_written_in_order(tmp_path):
+    src = {(NOW - i * BASE_MS) // 1000: mk(NOW - i * BASE_MS, 100.0) for i in range(1, 3501)}
+    b = FakeBroker(src)
+    store = CandleStore(path=str(tmp_path / "c.db"))
+    try:
+        r = rest_fetch_range_resumable(b, store, SYM, NOW - 3500 * BASE_MS, NOW, page=1000,
+                                      pause_s=0, max_concurrency=3)
+        rows = store.fetch_range(SYM, NOW - 3500 * BASE_MS, NOW)
+        assert r["fetched"] == 3500 and len(rows) == 3500
+        assert [c.t for c in rows] == sorted(c.t for c in rows)
+        assert store.duplicates(SYM) == 0
+    finally:
+        store.close()

@@ -60,7 +60,11 @@ class Memory:
         cur = self.db.execute(
             f"INSERT INTO trades ({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})",
             [data[c] for c in cols])
-        self.db.commit(); return cur.lastrowid
+        self.db.commit()
+        from fta.log import info
+        info(f"trade recorded {kw.get('symbol')} {kw.get('side')} pnl={kw.get('pnl_usd')} "
+             f"reason={kw.get('reason')} skill={kw.get('skill_id')}")
+        return cur.lastrowid
 
     def record_llm_call(self, ts, trigger, model, packet_hash, prompt_tokens, completion_tokens,
                         cost_usd, action, output, skill_version, rejected=0, skill_id=None, situation_tags=None) -> int:

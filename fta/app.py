@@ -107,8 +107,16 @@ class Application:
             problems.append("could not confirm one-way position mode")
             if setup_detail:
                 problems.append(setup_detail)
-        for sym in self.cfg.symbols:
-            if not (paper or self.execution.setup_symbol(sym)):
+        syms = list(self.cfg.symbols)
+        if paper or len(syms) <= 1:
+            setup_results = [(sym, True if paper else self.execution.setup_symbol(sym)) for sym in syms]
+        else:
+            # independent exchange calls per symbol -> run concurrently (bounded)
+            from fta.async_utils import run_concurrently
+            setup_results = list(zip(syms, run_concurrently(
+                [(self.execution.setup_symbol, (sym,), {}) for sym in syms], max_concurrency=3)))
+        for sym, setup_ok in setup_results:
+            if not setup_ok:
                 problems.append(f"could not confirm {self.cfg.margin_mode} {self.cfg.leverage}x for {sym}")
                 broker = getattr(self.execution, "b", None)
                 setup_detail = getattr(broker, "last_setup_error", "") if broker is not None else ""
@@ -124,6 +132,14 @@ class Application:
             problems.append("insufficient minimum capital (doc 10)")
         ok = not problems and not issues and not self.risk.state.halted
         self._started = ok
+        from fta.log import info, warn
+        (info if ok else warn)(f"startup checks {'passed' if ok else 'FAILED'}: "
+                               f"problems={len(problems)} reconciliation={len(issues)} "
+                               f"halted={self.risk.state.halted}")
+        for p in problems:
+            warn(f"startup problem: {p}")
+        for i in issues:
+            warn(f"reconciliation issue: {i}")
         return {"ok": ok,
                 "problems": problems, "reconciliation_issues": issues,
                 "minimum_capital": cap, "key_safety": api_key_safety(self.cfg),

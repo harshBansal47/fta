@@ -161,6 +161,18 @@ def build_stop(side: str, entry: float, f5, cfg: Config, atr5: Optional[float] =
 def evaluate(symbol, frames: dict, ctx: MarketCtx, state: RiskState, cfg: Config,
              filters: Optional[SymbolInfo] = None, rules_only: bool = False):
     """frames keys at least 1m,5m,15m,1h,4h (+ optional 30m,1d,1w). Returns Candidate or reject string."""
+    res = _evaluate(symbol, frames, ctx, state, cfg, filters=filters, rules_only=rules_only)
+    from fta.log import debug, info
+    if isinstance(res, str):
+        debug(f"rules {symbol}: reject {res}")
+    else:
+        info(f"rules {symbol}: CANDIDATE {res.side} entry={res.entry:.6g} stop={res.stop:.6g} "
+             f"target={res.target:.6g} rr={res.rr} score={res.score} margin={res.sizing.margin:.4g}")
+    return res
+
+
+def _evaluate(symbol, frames: dict, ctx: MarketCtx, state: RiskState, cfg: Config,
+              filters: Optional[SymbolInfo] = None, rules_only: bool = False):
     for k in REQUIRED_FRAMES:
         if frames.get(k) is None:
             return "insufficient_data"

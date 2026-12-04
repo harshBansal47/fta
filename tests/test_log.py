@@ -30,3 +30,24 @@ def test_warn_and_error_go_to_stderr(capsys):
     log("bad", "error", color=False)
     cap = capsys.readouterr()
     assert "[WARN] careful" in cap.err and "[ERROR] bad" in cap.err and cap.out == ""
+
+
+def test_level_filter_via_env(capsys, monkeypatch):
+    from fta.log import debug, warn
+    debug("hidden-debug", color=False)
+    assert "hidden-debug" in capsys.readouterr().out          # default shows everything
+    monkeypatch.setenv("FTA_LOG_LEVEL", "info")
+    debug("quiet-debug", color=False)
+    warn("loud-warn", color=False)
+    cap = capsys.readouterr()
+    assert "quiet-debug" not in cap.out and "loud-warn" in cap.err
+
+
+def test_rules_and_skill_selection_logged(capsys):
+    from fta.config import Config
+    from fta.rules import evaluate
+    from fta.risk import RiskState
+    from fta.rules import MarketCtx
+    out = evaluate("BTCUSDT", {}, MarketCtx(now=0, last_candle_close_ts=0, spread_pct=0.0, funding_rate=0.0, secs_to_funding=0.0), RiskState(), Config())
+    assert out == "insufficient_data"
+    assert "rules BTCUSDT: reject insufficient_data" in capsys.readouterr().out

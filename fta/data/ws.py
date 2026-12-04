@@ -80,6 +80,8 @@ class KlineWS:
         c.quote_volume = float(k.get("q", 0) or 0)
         c.trades = int(k.get("n", 0) or 0)
         c.taker_buy_base = float(k.get("V", 0) or 0)
+        from fta.log import debug
+        debug(f"kline WS {self.book.symbol}: closed {c.t} o={c.o} h={c.h} l={c.l} c={c.c} v={c.v}")
         last = self.book.last_open_time_ms
         if last is not None and ot > last + BASE_MS:
             self._backfill(last + BASE_MS, ot)

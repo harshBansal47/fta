@@ -62,6 +62,8 @@ class Runner:
     # ---------------- one tick per closed 1m candle ----------------
     def tick(self, symbol: str, frames: dict, ctx: MarketCtx, *, filters=None, agent_choice=None,
              extra_size_factor=1.0, skill_perf=None) -> dict:
+        from fta.log import debug
+        debug(f"tick {symbol} mode={self.mode} agent_enabled={self.agent_enabled} advisory={self.advisory}")
         state = self.risk.state
         situation = build_situation(symbol, frames, ctx, self.cfg, skill_perf=skill_perf or {})
         # ---- skill selection (appended req 4) ----

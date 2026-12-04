@@ -264,6 +264,8 @@ class Config:
 
     @classmethod
     def from_file(cls, path: str) -> "Config":
+        from fta.log import info
+        info(f"config: loading {path}")
         with open(path) as f:
             return cls.from_dict(json.load(f))
 

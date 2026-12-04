@@ -186,6 +186,8 @@ class CandleStore:
     def _flush(self, rows: List[dict]) -> None:
         if not rows:
             return
+        from fta.log import debug
+        debug(f"candle store: flushing {len(rows)} rows")
         by_part: Dict[str, List[dict]] = {}
         for r in rows:
             p = self._partition_path(r["symbol"], r["interval"], int(r["open_time"]))
@@ -219,8 +221,9 @@ class CandleStore:
                 try:
                     meta.execute("INSERT OR REPLACE INTO gaps(symbol,interval,start,end,detected_at,filled_at,attempts,status) VALUES(?,?,?,?,?,?,?,?)",
                                  (sym, rows[0]["interval"], 0, 0, _now_ms(), None, 0, "open"))
-                except Exception:
-                    pass
+                except Exception as e:                  # noqa: BLE001
+                    from fta.log import warn
+                    warn(f"candle store: could not record gap for {sym}: {e}")
         for row in rows:
             ot = int(row["open_time"])
             old = existing.get(ot)
@@ -295,7 +298,9 @@ class CandleStore:
         for p in self._iter_partition_paths(symbol, interval):
             try:
                 table = pq.read_table(p)
-            except Exception:
+            except Exception as e:                      # noqa: BLE001
+                from fta.log import warn
+                warn(f"candle store: skipping unreadable partition {p}: {e}")
                 continue
             for r in table.to_pylist():
                 r = _normalize_row(r)
@@ -314,7 +319,9 @@ class CandleStore:
             try:
                 table = pq.read_table(p)
                 rows.extend([_normalize_row(r) for r in table.to_pylist()])
-            except Exception:
+            except Exception as e:                      # noqa: BLE001
+                from fta.log import warn
+                warn(f"candle store: skipping unreadable partition {p}: {e}")
                 continue
             if len(rows) >= n * 2:
                 break
@@ -453,8 +460,9 @@ class CandleStore:
                 try:
                     t = pq.read_table(p, columns=["open_time"]).column("open_time").to_pylist()
                     dup += len(t) - len(set(t))
-                except Exception:
-                    pass
+                except Exception as e:                  # noqa: BLE001
+                    from fta.log import warn
+                    warn(f"candle store: duplicate check skipped {p}: {e}")
         return dup
 
     def _all_symbols(self) -> List[str]:
@@ -753,7 +761,9 @@ def load_parquet_candles(path_or_root: str, symbol: Optional[str] = None, start_
     for f in files:
         try:
             table = pq.read_table(f)
-        except Exception:
+        except Exception as e:                          # noqa: BLE001
+            from fta.log import warn
+            warn(f"candle store: skipping unreadable parquet {f}: {e}")
             continue
         d = table.to_pydict()
         n = len(d.get("open_time", []))

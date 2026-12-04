@@ -42,6 +42,14 @@ def no_trade_default(registry: SkillRegistry) -> Optional[Skill]:
 
 
 def select_skill(registry: SkillRegistry, situation, agent_choice: Optional[str] = None) -> Selection:
+    sel = _select_skill(registry, situation, agent_choice)
+    from fta.log import debug
+    debug(f"skill select: shortlist={[s.id for s in sel.shortlist]} chosen="
+          f"{sel.chosen.id if sel.chosen else None} no_trade={sel.no_trade} reason={sel.reason}")
+    return sel
+
+
+def _select_skill(registry: SkillRegistry, situation, agent_choice: Optional[str] = None) -> Selection:
     sit = situation.to_dict() if hasattr(situation, "to_dict") else situation
     matches = shortlist(registry, sit)
 

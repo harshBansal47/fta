@@ -180,6 +180,9 @@ def run_agent(agent: Optional[Agent], packet: dict, *, cfg: Config, budget: Budg
     model = cfg.daily_review_model if trigger == Trigger.DAILY_REVIEW else cfg.routine_model
 
     def finish(ok, action, reason, raw):
+        from fta.log import debug
+        debug(f"agent[{trigger}] ok={ok} action={action} reason={reason} advisory={advisory} "
+              f"model={model} cost={cost_usd} hash={ph}")
         rec = DecisionRecord(ok=ok, action=action, reason=reason, raw=raw, packet_hash=ph,
                              skill_version=skill_version, advisory=advisory, model=model, cost_usd=cost_usd)
         if on_log:

@@ -669,14 +669,19 @@ class BinanceBroker:
 
     # ---------------- historical klines (REST gap fill; doc 4) ----------------
     def rest_klines(self, symbol: str, interval: str = "1m", start: Optional[int] = None,
-                    end: Optional[int] = None, limit: int = 1000) -> List[Candle]:
-        """REST klines. start/end in SECONDS (converted to ms). Closed candles; respect rate limits upstream."""
+                    end: Optional[int] = None, limit: int = 1000,
+                    timeout: Optional[float] = None) -> List[Candle]:
+        """REST klines. start/end in SECONDS (converted to ms). Closed candles; respect rate limits upstream.
+
+        `timeout` overrides the socket timeout for this call (history pages can be slow)."""
         params = {"symbol": symbol, "interval": interval, "limit": min(limit, 1000)}
         if start is not None:
             params["startTime"] = int(start * 1000)
         if end is not None:
             params["endTime"] = int(end * 1000)
-        data = self._public("/fapi/v1/klines", params)
+        q = urllib.parse.urlencode(params)
+        url = f"{self.base}/fapi/v1/klines" + (f"?{q}" if q else "")
+        data = self.request("GET", url, None, None, timeout or self.timeout)
         out = []
         for k in data:
             out.append(Candle(t=int(k[0]) // 1000, o=float(k[1]), h=float(k[2]), l=float(k[3]),
