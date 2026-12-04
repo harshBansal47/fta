@@ -166,7 +166,7 @@ WebSocket is connected with a recent message. A failed bulk file triggers REST r
 not just small gaps. If REST cannot supply a missing candle, status remains blocked and the gap is reported.
 
 ### One trading path for testnet and live
-The testnet toggle in Inputs is the single environment switch. It changes the REST/WS endpoints and selects
+The TESTNET/LIVE switch on the dashboard is the single environment switch. It changes the REST/WS endpoints and selects
 the matching saved credentials (`BINANCE_TESTNET_API_KEY`/`_SECRET` vs `BINANCE_LIVE_API_KEY`/`_SECRET`,
 stored in the local gitignored `fta_secrets.json`; the legacy `BINANCE_API_KEY`/`_SECRET` pair remains a
 fallback for either mode). The Inputs page shows only TWO write-only credential inputs: they are testnet

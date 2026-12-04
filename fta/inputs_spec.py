@@ -45,7 +45,7 @@ CHOICES = {
 }
 
 # Write-only pseudo fields: credentials go to the LOCAL gitignored secrets JSON, never to Config.
-# Only two are shown; they follow the testnet toggle (testnet keys when ON, live keys when OFF).
+# Only two are shown; they follow the environment set on the dashboard (testnet keys when ON, live keys when OFF).
 CREDENTIAL_FIELDS = {
     "binance_api_key": ("api_key", "API key"),
     "binance_api_secret": ("api_secret", "API secret"),
@@ -55,7 +55,7 @@ CREDENTIAL_FIELDS = {
 _FULL_SECTIONS = [
     ("market_account", "Market & account",
      "What is traded, on which exchange, with how much capital. Fixed safety is read-only.",
-     ["exchange", "symbols", "total_capital", "testnet", "position_mode", "version"]),
+     ["exchange", "symbols", "total_capital", "position_mode", "version"]),
     ("leverage_liquidation", "Leverage & liquidation",
      "Leverage (5x-100x) and margin mode are applied on Binance. Higher leverage tightens the stop-to-liquidation gate.",
      ["leverage", "margin_mode", "maint_margin_rate"]),
@@ -108,7 +108,7 @@ _FULL_SECTIONS = [
      ["prefer_limit_entries", "order_retry_max", "rate_limit_backoff_base_s",
       "protection_audit_interval_s", "stop_trigger", "stop_order_type", "take_profit_order_type"]),
     ("api_keys", "API credentials (write-only)",
-     "These two inputs follow the testnet toggle: testnet keys when testnet is ON, live keys when OFF. "
+     "These two inputs follow the environment set on the dashboard: testnet keys when TESTNET, live keys when LIVE. "
      "Saved only to the local gitignored secrets JSON, never to config; leave empty to keep what is stored.",
      ["binance_api_key", "binance_api_secret"]),
 ]
@@ -117,8 +117,8 @@ _FULL_SECTIONS = [
 # Everything else stays reachable under "Advanced" (collapsed in the page) with safe defaults.
 BASIC_SECTIONS = [
     ("basic_market", "What to trade",
-     "Which coins, and whether this is practice money (testnet) or real money.",
-     ["symbols", "testnet"]),
+     "Which coins are traded. The testnet/live switch is on the dashboard.",
+     ["symbols"]),
     ("basic_money", "Money",
      "How much the bot may ever use, and how much margin each trade gets.",
      ["total_capital", "margin_per_trade"]),
@@ -141,7 +141,6 @@ _BASIC_NAMES = {n for s in BASIC_SECTIONS for n in s[3]}
 # friendly label / unit for basic fields. `scale`: shown value = config value * scale (percent <-> fraction).
 BASIC_META = {
     "symbols": {"label": "Coins (comma-separated)"},
-    "testnet": {"label": "Use testnet (fake money)"},
     "total_capital": {"label": "Total capital", "unit": "$"},
     "margin_per_trade": {"label": "Amount per trade (margin)", "unit": "$"},
     "ui_stop_pct": {"label": "Stoploss: max price move per trade", "unit": "% price", "scale": 100},
@@ -184,7 +183,6 @@ FIELD_HELP = {
     "margin_mode": "isolated (risk capped to position margin) or cross (whole wallet backs positions; much riskier). Sent to Binance.",
     "position_mode": "FIXED one_way.",
     "exchange": "Binance USD-M perpetual futures only.",
-    "testnet": "Testnet first (safe default). Live trades real money with the saved LIVE keys.",
     "maint_margin_rate": "Maintenance margin rate; real value per symbol tier.",
     "taker_fee": "Taker fee per side.", "maker_fee": "Maker fee per side.",
     "slippage_pct": "Estimated slippage, fraction of price.",
@@ -390,8 +388,8 @@ def _coerce(f: dataclasses.Field, raw: Any) -> Any:
 def extract_credentials(cfg: Config, values: dict) -> dict:
     """Pull write-only credential fields from a submitted form into canonical secrets names.
 
-    The mode comes from the submitted `testnet` value when present, otherwise the current config,
-    so a form that flips testnet and submits keys stores them under the correct environment.
+    The mode comes from the current config (set on the dashboard), so credentials are always stored
+    under the active environment.
     """
     raw_testnet = values.get("testnet", cfg.testnet)
     if isinstance(raw_testnet, str):

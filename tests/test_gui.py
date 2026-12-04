@@ -1,3 +1,4 @@
+import json
 from fastapi.testclient import TestClient
 
 def test_gui_web_offline_all_endpoints():
@@ -66,3 +67,20 @@ def test_runner_data_readiness_requires_recent_healthy_candles_and_ws():
     result = _runner_data_readiness(book, ws, frames, blocking_gaps=False,
                                     cfg=Config(), history_ready=True, now=1000)
     assert not result["ready"] and result["reason"] == "unhealthy_candles"
+
+
+def test_dashboard_environment_switch(tmp_path):
+    from fta.gui import create_gui_app
+    c = TestClient(create_gui_app(skills_root="skills", memory_db=":memory:",
+                                  config_path=str(tmp_path / "cfg.json")))
+    assert 'id="envToggle"' in c.get("/").text
+    j = c.get("/api/inputs").json()
+    assert all(f["name"] != "testnet" for s in j["sections"] for f in s["fields"])
+    r = c.post("/api/environment", json={"testnet": False})
+    assert r.json()["ok"] and r.json()["mode"] == "LIVE"
+    assert c.get("/api/config").json()["testnet"] is False
+    assert json.loads((tmp_path / "cfg.json").read_text())["testnet"] is False
+    r = c.post("/api/environment", json={"testnet": True})
+    assert r.json()["ok"] and r.json()["mode"] == "TESTNET"
+    assert c.get("/api/config").json()["testnet"] is True
+    assert c.post("/api/environment", json={"testnet": "maybe"}).json()["ok"] is False

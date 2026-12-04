@@ -342,6 +342,34 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
     def runner_status():
         return _runner_status()
 
+    @api.post("/api/environment")
+    def set_environment(payload: Optional[dict] = None):
+        """Dashboard environment switch: testnet ON/OFF (endpoint + credentials + config)."""
+        nonlocal cfg
+        from fta.inputs_spec import apply_overrides, sync_app
+        body = payload or {}
+        val = body.get("testnet", body.get("mode"))
+        if isinstance(val, str):
+            v = val.strip().lower()
+            if v in ("live", "off", "false", "0", "no"):
+                val = False
+            elif v in ("testnet", "on", "true", "1", "yes"):
+                val = True
+        if not isinstance(val, bool):
+            return {"ok": False, "reason": "testnet must be a boolean"}
+        new_cfg, problems = apply_overrides(cfg, {"testnet": val})
+        if new_cfg is None:
+            return {"ok": False, "problems": problems}
+        try:
+            new_cfg.save(config_path)
+        except OSError as e:                            # noqa: BLE001
+            return {"ok": False, "problems": [f"could not persist config: {e}"]}
+        cfg = new_cfg
+        sync_app(app, new_cfg)                          # endpoint, credentials, leverage/margin
+        return {"ok": True, "testnet": cfg.testnet,
+                "mode": "LIVE" if not cfg.testnet else "TESTNET",
+                "note": "Endpoint and credentials switched; market data store is shared."}
+
     @api.post("/api/runner/start")
     def runner_start():
         if app is None:

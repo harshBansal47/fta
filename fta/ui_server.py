@@ -79,6 +79,31 @@ def create_app(app: Application, kill_cb=None, promote_cb=None, rollback_cb=None
         sync_app(app, new_cfg)
         return not problems, problems, new_cfg
 
+    @api.post("/api/environment")
+    def set_environment(payload: Optional[dict] = None):
+        """Dashboard environment switch (testnet ON/OFF)."""
+        body = payload or {}
+        val = body.get("testnet", body.get("mode"))
+        if isinstance(val, str):
+            v = val.strip().lower()
+            if v in ("live", "off", "false", "0", "no"):
+                val = False
+            elif v in ("testnet", "on", "true", "1", "yes"):
+                val = True
+        if not isinstance(val, bool):
+            return {"ok": False, "reason": "testnet must be a boolean"}
+        new_cfg, problems = apply_overrides(app.cfg, {"testnet": val})
+        if new_cfg is None:
+            return {"ok": False, "problems": problems}
+        try:
+            new_cfg.save(config_path)
+        except OSError as e:                            # noqa: BLE001
+            return {"ok": False, "problems": [f"could not persist config: {e}"]}
+        app.cfg = new_cfg
+        sync_app(app, new_cfg)
+        return {"ok": True, "testnet": new_cfg.testnet,
+                "mode": "LIVE" if not new_cfg.testnet else "TESTNET"}
+
     @api.post("/api/inputs")
     def apply_inputs(payload: Optional[dict] = None):
         payload = payload or {}

@@ -71,6 +71,7 @@ svg text{fill:var(--mut);font-size:10px}.foot{color:var(--mut);font-size:11px;te
     <span class="pill" id="clock"></span>
     <a href="/inputs" class="pill" style="text-decoration:none" title="Configure everything before starting the agent">⚙ Inputs</a>
     <button id="theme" class="sm" title="Toggle theme">◐</button>
+    <button id="envToggle" class="sm" title="Switch between testnet and live trading">Switch to LIVE</button>
     <button id="runStart" class="sm">Start runner</button>
     <button id="runStop" class="sm">Stop runner</button>
     <button id="resetKill" class="sm">Reset kill/halt</button>
@@ -217,7 +218,7 @@ function poll(){
     // optional endpoints (add to ui_server.py; see brief): status, equity, decisions
     get("/api/equity").then(function(e){S.eq=e}).catch(function(){});
     get("/api/decisions").then(function(d){S.feed=d}).catch(function(){});
-    get("/api/status").then(function(s){S.live=(s.mode?s.mode!=="TESTNET":!!s.live);setConn(!!s.connected,s.connected?"Application wired":"Offline mode");S.pipe=s.pipeline||S.pipe;S.pipeNote=s.note||"";S.risk=Object.assign(S.risk,s.risk||{});S.stats=s.stats||S.stats;S.capital=s.capital||S.capital;S.dailyLimit=s.daily_loss_limit||S.dailyLimit;S.maxPos=s.max_positions||S.maxPos;S.marginFraction=(typeof s.margin_fraction==="number"?s.margin_fraction:S.marginFraction);S.account=s.account||S.account;
+    get("/api/status").then(function(s){S.live=(s.mode?s.mode!=="TESTNET":!!s.live);setConn(!!s.connected,s.connected?"Application wired":"Offline mode");S.pipe=s.pipeline||S.pipe;S.pipeNote=s.note||"";S.risk=Object.assign(S.risk,s.risk||{});S.stats=s.stats||S.stats;S.capital=s.capital||S.capital;S.dailyLimit=s.daily_loss_limit||S.dailyLimit;S.maxPos=s.max_positions||S.maxPos;S.marginFraction=(typeof s.margin_fraction==="number"?s.margin_fraction:S.marginFraction);S.account=s.account||S.account;if($("envToggle"))$("envToggle").textContent=S.live?"Switch to LIVE":"Switch to TESTNET";
       if(!S.previewLoaded&&s.config){S.previewLoaded=true;$("i_cap").value=s.config.total_capital;$("i_mar").value=s.config.margin_per_trade;$("i_sl").value=n(s.config.ui_stop_pct*100,2).replace(/,/g,"");$("i_rk").value=n(s.config.risk_per_trade_pct*100,2).replace(/,/g,"")}
       render()}).catch(function(){});
     get("/api/runner/status").then(function(r){S.runner=r||S.runner}).catch(function(){});
@@ -228,6 +229,16 @@ document.addEventListener("click",function(e){var b=e.target.closest("button[dat
   if(connected)post(path).then(poll).catch(function(){alert("error","request failed")});
   else{S.skills.forEach(function(s){if(s.id===id){if(a==="promote")s.status="active";else s.status="retired"}});feed("tighten","demo: skill "+id+" "+a,"");render()}});
 $("runStart").addEventListener("click",function(){if(!connected){feed("info","demo: runner start (connect backend)","");render();return} post("/api/runner/start").then(function(){feed("info","runner start requested","");poll()}).catch(function(){feed("warn","runner start failed","");render()})});
+
+$("envToggle").addEventListener("click",function(){
+  var goLive=!S.live;
+  if(!confirm(goLive?"Switch to LIVE trading? Real money, live endpoint and saved LIVE keys will be used.":"Switch to TESTNET? Fake money and saved TESTNET keys will be used."))return;
+  if(!connected){feed("warn","switch requires the running backend","");render();return}
+  post("/api/environment",{testnet:!goLive}).then(function(r){
+    if(r.ok===false){feed("warn","environment switch failed: "+((r.reason)||(r.problems||[]).join(", ")),"");render();return}
+    S.live=goLive;feed("warn","environment switched to "+(goLive?"LIVE":"TESTNET"),"");poll();
+  }).catch(function(){feed("warn","environment switch request failed","");render()});
+});
 $("runStop").addEventListener("click",function(){if(!connected){feed("info","demo: runner stop (connect backend)","");render();return} post("/api/runner/stop").then(function(){feed("info","runner stop requested","");poll()}).catch(function(){feed("warn","runner stop failed","");render()})});
 var armed=0,kt;$("kill").addEventListener("click",function(){var b=$("kill");
   if(!armed){armed=1;b.textContent="Press again to CONFIRM";kt=setTimeout(function(){armed=0;b.textContent="Kill switch"},5000);return}

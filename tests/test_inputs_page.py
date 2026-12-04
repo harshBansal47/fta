@@ -17,7 +17,7 @@ def test_every_config_field_in_exactly_one_section():
     assert _SECTION_FIELDS and len(_SECTION_FIELDS) == len(set(_SECTION_FIELDS))
     # two env-name fields are hidden from the UI; two write-only credential pseudo-fields stand in
     assert set(CREDENTIAL_FIELDS) <= set(_SECTION_FIELDS)
-    assert set(n for n in _SECTION_FIELDS if n not in CREDENTIAL_FIELDS) == _ALL_FIELDS - {"api_key_env", "api_secret_env"}
+    assert set(n for n in _SECTION_FIELDS if n not in CREDENTIAL_FIELDS) == _ALL_FIELDS - {"api_key_env", "api_secret_env", "testnet"}
     assert _ALL_FIELDS == {f.name for f in dataclasses.fields(Config)}
 
 
@@ -27,7 +27,7 @@ def test_sections_group_related_entries():
     # representative grouping sanity
     sec = {s[0]: set(s[3]) for s in SECTIONS}
     # simple view: the few relevant inputs, grouped by purpose
-    assert {"symbols", "testnet"} == sec["basic_market"]
+    assert {"symbols"} == sec["basic_market"]
     assert {"total_capital", "margin_per_trade"} == sec["basic_money"]
     assert {"ui_stop_pct", "max_positions", "daily_loss_limit_pct", "max_daily_loss_action"} == sec["basic_risk"]
     assert {"agent_enabled", "daily_api_budget_usd"} == sec["basic_agent"]
@@ -165,7 +165,7 @@ def test_api_inputs_schema_and_apply_and_persist(tmp_path):
     c = _client(tmp_path)
     j = c.get("/api/inputs").json()
     assert len(j["sections"]) >= 5
-    n = sum(len(s["fields"]) for s in j["sections"]); assert n == len(_ALL_FIELDS)
+    n = sum(len(s["fields"]) for s in j["sections"]); assert n == len(_ALL_FIELDS) - 1  # testnet on dashboard
     assert j["config"]["leverage"] == 20
 
     r = c.post("/api/inputs", json={"values": {"total_capital": 5000, "margin_per_trade": 100,
@@ -270,7 +270,7 @@ def test_schema_levels_basic_first_advanced_rest():
     levels = [s["level"] for s in schema]
     assert levels[:6] == ["basic"] * 6 and set(levels[6:]) == {"advanced"}
     basic = [f["name"] for s in schema if s["level"] == "basic" for f in s["fields"]]
-    assert len(basic) == 13 and len(schema) > 5
+    assert len(basic) == 12 and len(schema) > 5
     flat = {f["name"]: f for s in schema for f in s["fields"]}
     assert flat["ui_stop_pct"]["scale"] == 100 and flat["ui_stop_pct"]["unit"] == "% price"
     assert not flat["leverage"]["read_only"] and flat["max_positions"]["label"] == "Max open trades"
