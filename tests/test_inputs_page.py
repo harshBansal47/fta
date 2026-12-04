@@ -7,6 +7,7 @@ import pytest
 from fta.config import Config, ConfigError
 from fta.inputs_spec import (
     SECTIONS, READ_ONLY_FIELDS, apply_overrides, inputs_schema, _ALL_FIELDS, _SECTION_FIELDS,
+    CREDENTIAL_FIELDS,
 )
 
 
@@ -14,7 +15,10 @@ from fta.inputs_spec import (
 
 def test_every_config_field_in_exactly_one_section():
     assert _SECTION_FIELDS and len(_SECTION_FIELDS) == len(set(_SECTION_FIELDS))
-    assert set(_SECTION_FIELDS) == _ALL_FIELDS == {f.name for f in dataclasses.fields(Config)}
+    # two env-name fields are hidden from the UI; two write-only credential pseudo-fields stand in
+    assert set(CREDENTIAL_FIELDS) <= set(_SECTION_FIELDS)
+    assert set(n for n in _SECTION_FIELDS if n not in CREDENTIAL_FIELDS) == _ALL_FIELDS - {"api_key_env", "api_secret_env"}
+    assert _ALL_FIELDS == {f.name for f in dataclasses.fields(Config)}
 
 
 def test_sections_group_related_entries():
@@ -27,7 +31,8 @@ def test_sections_group_related_entries():
     assert {"total_capital", "margin_per_trade"} == sec["basic_money"]
     assert {"ui_stop_pct", "max_positions", "daily_loss_limit_pct", "max_daily_loss_action"} == sec["basic_risk"]
     assert {"agent_enabled", "daily_api_budget_usd"} == sec["basic_agent"]
-    assert {"leverage", "margin_mode", "position_mode"} == sec["basic_fixed"]
+    assert {"position_mode"} == sec["basic_fixed"]
+    assert {"leverage", "margin_mode"} == sec["basic_account"]
     assert sum(len(sec[k]) for k in sec if k.startswith("basic_")) <= 15
     assert {"risk_per_trade_pct", "max_margin_fraction", "max_same_side"} <= sec["position_sizing"]
     assert {"agent_advisory_mode", "max_llm_calls_per_day", "routine_model"} <= sec["agent_layer"]
@@ -40,8 +45,8 @@ def test_schema_defaults_come_from_config_and_are_json_safe():
     flat = {f["name"]: f for s in schema for f in s["fields"]}
     assert flat["total_capital"]["value"] == Config().total_capital == 1000.0
     assert flat["total_capital"]["default"] == 1000.0
-    assert flat["leverage"]["value"] == 20 and flat["leverage"]["read_only"]
-    assert flat["margin_mode"]["value"] == "isolated" and flat["margin_mode"]["read_only"]
+    assert flat["leverage"]["value"] == 20 and not flat["leverage"]["read_only"]
+    assert flat["margin_mode"]["value"] == "isolated" and not flat["margin_mode"]["read_only"]
     assert flat["position_mode"]["value"] == "one_way" and flat["position_mode"]["read_only"]
     assert flat["kill_switch"]["read_only"]
     assert flat["symbols"]["value"] == "BTCUSDT"
@@ -58,13 +63,14 @@ def test_read_only_fields_rejected():
 
 def test_cannot_weaken_fixed_safety():
     cfg = Config()
-    for payload in ({"leverage": 10}, {"margin_mode": "cross"}, {"position_mode": "hedge"},
-                    {"kill_switch": True}, {"exchange": "x"}):
+    for payload in ({"position_mode": "hedge"}, {"kill_switch": True}, {"exchange": "x"},
+                    {"leverage": 4}, {"leverage": 101}, {"margin_mode": "hedge"}):
         new, problems = apply_overrides(cfg, payload)
         assert new is None and problems, payload
-    # and leverage=20 isn't settable anyway; consistency holds on applied config
-    new, _ = apply_overrides(cfg, {"leverage": 20})
-    assert new is None  # read-only
+    # leverage/margin are human-editable and validated; agent skills still cannot touch them
+    new, problems = apply_overrides(cfg, {"leverage": 50, "margin_mode": "cross"})
+    assert new is not None and not problems and new.leverage == 50 and new.margin_mode == "cross"
+    new.validate_consistency()
 
 
 # ---------------- apply_overrides ----------------
@@ -178,7 +184,7 @@ def test_api_inputs_schema_and_apply_and_persist(tmp_path):
 def test_api_inputs_rejects_without_applying(tmp_path):
     c = _client(tmp_path)
     before = c.get("/api/config").json()
-    for values in ({"leverage": 10}, {"bogus": 1}, {"total_capital": "nope"},
+    for values in ({"leverage": 4}, {"margin_mode": "hedge"}, {"bogus": 1}, {"total_capital": "nope"},
                    {"stop_atr_mult": 1.5, "target_atr_mult": 2.0}, {"margin_per_trade": 1e9}):
         r = c.post("/api/inputs", json={"values": values})
         assert r.json()["ok"] is False and r.json()["problems"], values
@@ -262,12 +268,12 @@ def test_persistence_failure_does_not_apply_or_sync(tmp_path):
 def test_schema_levels_basic_first_advanced_rest():
     schema = inputs_schema(Config())
     levels = [s["level"] for s in schema]
-    assert levels[:5] == ["basic"] * 5 and set(levels[5:]) == {"advanced"}
+    assert levels[:6] == ["basic"] * 6 and set(levels[6:]) == {"advanced"}
     basic = [f["name"] for s in schema if s["level"] == "basic" for f in s["fields"]]
     assert len(basic) == 13 and len(schema) > 5
     flat = {f["name"]: f for s in schema for f in s["fields"]}
     assert flat["ui_stop_pct"]["scale"] == 100 and flat["ui_stop_pct"]["unit"] == "% price"
-    assert flat["leverage"]["read_only"] and flat["max_positions"]["label"] == "Max open trades"
+    assert not flat["leverage"]["read_only"] and flat["max_positions"]["label"] == "Max open trades"
 
 
 def test_stoploss_wider_than_liquidation_share_is_rejected():
@@ -275,3 +281,45 @@ def test_stoploss_wider_than_liquidation_share_is_rejected():
     assert new is None and any("too wide" in p for p in probs)
     ok, probs = apply_overrides(Config(), {"ui_stop_pct": 0.004})
     assert ok is not None and not probs
+
+
+def test_credentials_are_write_only_and_follow_testnet_toggle(tmp_path, monkeypatch):
+    sp = tmp_path / "secrets.json"
+    monkeypatch.setenv("FTA_SECRETS_PATH", str(sp))
+    for name in ("BINANCE_API_KEY", "BINANCE_API_SECRET", "BINANCE_TESTNET_API_KEY",
+                 "BINANCE_TESTNET_API_SECRET", "BINANCE_LIVE_API_KEY", "BINANCE_LIVE_API_SECRET"):
+        monkeypatch.delenv(name, raising=False)
+    c = _client(tmp_path)
+    schema = c.get("/api/inputs").json()
+    flat = {f["name"]: f for s in schema["sections"] for f in s["fields"]}
+    assert flat["binance_api_key"]["write_only"] and flat["binance_api_key"]["secret"]
+    assert flat["binance_api_key"]["value"] == "" and flat["binance_api_secret"]["value"] == ""
+
+    body = {"values": {"total_capital": 2000, "binance_api_key": "TK", "binance_api_secret": "TS"}}
+    r = c.post("/api/inputs", json=body)
+    assert r.json()["ok"] is True
+    raw = json.loads(sp.read_text())
+    assert raw["BINANCE_TESTNET_API_KEY"] == "TK" and raw["BINANCE_TESTNET_API_SECRET"] == "TS"
+    saved = json.loads((tmp_path / "cfg.json").read_text())
+    for secret in ("TK", "TS"):
+        assert secret not in json.dumps(saved) and secret not in r.text and secret not in c.get("/api/inputs").text
+
+    # same two inputs store LIVE credentials when the toggle is OFF
+    r = c.post("/api/inputs", json={"values": {"testnet": False,
+                                              "binance_api_key": "LK", "binance_api_secret": "LS"}})
+    assert r.json()["ok"] is True
+    raw = json.loads(sp.read_text())
+    assert raw["BINANCE_LIVE_API_KEY"] == "LK" and raw["BINANCE_LIVE_API_SECRET"] == "LS"
+    assert c.get("/api/inputs").json()["config"]["testnet"] is False
+
+    # invalid config: nothing applied and credentials are NOT saved
+    r = c.post("/api/inputs", json={"values": {"leverage": 4, "binance_api_key": "BAD"}})
+    assert r.json()["ok"] is False
+    assert "BAD" not in json.dumps(json.loads(sp.read_text()))
+
+
+def test_extract_credentials_uses_submitted_toggle():
+    from fta.config import Config
+    from fta.inputs_spec import extract_credentials
+    assert extract_credentials(Config(), {"binance_api_key": "K"}) == {"BINANCE_TESTNET_API_KEY": "K"}
+    assert extract_credentials(Config(), {"testnet": "false", "binance_api_key": "K"}) == {"BINANCE_LIVE_API_KEY": "K"}

@@ -63,7 +63,6 @@ button.ghost{padding:4px 10px;font-size:12px}
   <h1>⚙️ Inputs <span class="pill" id="mode">…</span></h1>
   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
     <a href="/">← Dashboard</a>
-    <button id="secretsOpen" class="ghost" type="button">API connection</button>
     <button id="theme" class="ghost" title="Toggle theme">◐</button>
   </div>
 </header>
@@ -71,30 +70,12 @@ button.ghost{padding:4px 10px;font-size:12px}
 <div class="banner">
   Configure everything <b>before starting the agent</b>. Every field is prefilled with its current value
   (defaults come from <code>fta.config.Config</code>). Fields are grouped into related sections.
-  <b>Read-only</b> fields are fixed safety (20× isolated · one-way · testnet-first · kill switch is separate).
+  <b>Read-only</b> fields are fixed safety (one-way · testnet-first · kill switch is separate). Leverage and margin mode are editable and are applied on Binance.
   Saving rebuilds and validates a new config; nothing is applied unless every check passes.
-  API keys are <b>not</b> stored here — only env var <i>names</i>; keys are read from the environment at runtime.
+  API credentials entered in the last section are written <b>only</b> to a local gitignored secrets file — never to config, responses, or logs. Leave them empty to keep what is saved.
 </div>
 
-<section class="secrets-card" id="secretsCard" aria-label="API connection">
-  <div>
-    <h2>API connection</h2>
-    <div class="sub">Separate keys for TESTNET and LIVE. Flipping the testnet toggle switches keys together with the endpoint. Keys stay in a local chmod-600 secrets file, are never shown by the API, and never reach the agent.</div>
-  </div>
-  <div class="grid secrets-grid">
-    <div class="field"><label for="testnetKey">Testnet API key</label><input id="testnetKey" type="password" autocomplete="off"></div>
-    <div class="field"><label for="testnetSecret">Testnet API secret</label><input id="testnetSecret" type="password" autocomplete="off"></div>
-    <div class="field"><label for="liveKey">Live API key</label><input id="liveKey" type="password" autocomplete="off"></div>
-    <div class="field"><label for="liveSecret">Live API secret</label><input id="liveSecret" type="password" autocomplete="off"></div>
-  </div>
-  <div class="actions inline">
-    <button id="secretsSave" class="primary" type="button">Save connection</button>
-    <button id="clearTestnet" class="ghost" type="button">Clear testnet</button>
-    <button id="clearLive" class="ghost" type="button">Clear live</button>
-    <button id="secretsClear" class="ghost" type="button">Clear all</button>
-    <span class="sub" id="secretsStatus">checking connection…</span>
-  </div>
-</section>
+
 
 <form id="f" onsubmit="return false">
   <div id="sections"><p class="sub">Loading…</p></div>
@@ -138,9 +119,9 @@ function renderField(f){
     var opts=f.choices.slice();if(opts.indexOf(f.value)<0&&f.value!=="")opts.unshift(f.value);
     html+="<select id='"+id+"' name='"+E(f.name)+"' data-kind='"+E(f.kind)+"'>"+opts.map(function(c){return"<option value='"+E(c)+"'"+(c===f.value?" selected":"")+">"+E(c)+"</option>"}).join("")+"</select>";
   }else{
-    var type=(f.kind==="integer"||f.kind==="number")?"number":"text";
+    var type=(f.kind==="integer"||f.kind==="number")?"number":(f.secret?"password":"text");
     var step=f.kind==="integer"?"1":"any";
-    var ph=f.placeholder||(f.default==null?"":"default: "+f.default);
+    var ph=f.secret?"":(f.placeholder||(f.default==null?"":"default: "+f.default));
     var vstr=(typeof val==="number"&&!isFinite(val))?"":val;
     html+="<input id='"+id+"' name='"+E(f.name)+"' type='"+type+"' step='"+step+"' value='"+E(vstr)+"' placeholder='"+E(ph)+"' data-kind='"+E(f.kind)+"' data-scale='"+sc+"' data-orig='"+E(vstr)+"'"+(ro?" disabled":"")+">";
   }
@@ -162,10 +143,18 @@ function render(schema){
 }
 
 function num(name){var e=document.getElementById("in_"+name);return e?parseFloat(e.value)||0:0}
-function preview(){var el=$("pv");if(!el)return;var m=num("margin_per_trade"),s=num("ui_stop_pct"),c=num("total_capital"),k=num("max_positions");
+function preview(){var el=$("pv");if(!el)return;var m=num("margin_per_trade"),s=num("ui_stop_pct"),c=num("total_capital"),k=num("max_positions"),L=num("leverage")||20;
   var cap=c*MARGIN_FRACTION;
-  el.innerHTML="Position size <b>$"+(m*20).toLocaleString()+"</b> (20&times;) &middot; loss if the stop hits <b>"+(s*20).toFixed(1)+"%</b> of margin (about $"+(m*s/100*20).toFixed(2)+") &middot; margin in use at most <b>$"+(k*m).toLocaleString()+"</b> of $"+cap.toLocaleString()+((k*m>cap)?" &middot; <b class='bad'>above the configured margin cap</b>":"")}
+  el.innerHTML="Position size <b>$"+(m*L).toLocaleString()+"</b> ("+L+"&times;) &middot; loss if the stop hits <b>"+(s*L).toFixed(1)+"%</b> of margin (about $"+(m*s/100*L).toFixed(2)+") &middot; margin in use at most <b>$"+(k*m).toLocaleString()+"</b> of $"+cap.toLocaleString()+((k*m>cap)?" &middot; <b class='bad'>above the configured margin cap</b>":"")}
 document.addEventListener("input",function(e){if(e.target.closest&&e.target.closest("#sections"))preview()});
+document.addEventListener("change",function(e){
+  if(!e.target||e.target.id!=="in_testnet")return;
+  var m=e.target.checked?"Testnet":"Live";
+  [["binance_api_key","API key"],["binance_api_secret","API secret"]].forEach(function(p){
+    var lab=document.querySelector(".field[data-name='"+p[0]+"'] label");
+    if(lab&&lab.firstChild)lab.firstChild.textContent=m+" "+p[1]+" ";
+  });
+});
 
 function collect(){
   var values={};
@@ -198,14 +187,6 @@ function load(){
   }).catch(function(e){show("failed to load: "+e,"bad")});
 }
 
-function refreshSecrets(){
-  return get("/api/secrets/status").then(function(s){
-    var m=s.modes||{}, t=m.testnet||{}, l=m.live||{};
-    var pair=function(x){return (x.api_key_present?"key":"no key")+" / "+(x.api_secret_present?"secret":"no secret")};
-    var active=s.active_mode||($("mode").textContent==="LIVE"?"live":"testnet");
-    $("secretsStatus").textContent="Testnet: "+pair(t)+" · Live: "+pair(l)+" · Active: "+active;
-  }).catch(function(){ $("secretsStatus").textContent="connection status unavailable"});
-}
 
 function submit(path,btn){
   var values=collect();btn.disabled=true;
@@ -220,39 +201,8 @@ function submit(path,btn){
 $("save").addEventListener("click",function(){submit("/api/inputs",this)});
 $("start").addEventListener("click",function(){submit("/api/inputs/start",this)});
 $("reset").addEventListener("click",load);
-$("secretsOpen").addEventListener("click",function(){ $("secretsCard").scrollIntoView({behavior:"smooth",block:"start"})});
-$("secretsSave").addEventListener("click",function(){
-  var tk=$("testnetKey").value.trim(),ts=$("testnetSecret").value.trim();
-  var lk=$("liveKey").value.trim(),ls=$("liveSecret").value.trim();
-  var body={};
-  if(tk||ts){ if(!tk||!ts){show("Enter both testnet key and secret","bad");return} body.binance_testnet_api_key=tk; body.binance_testnet_api_secret=ts; }
-  if(lk||ls){ if(!lk||!ls){show("Enter both live key and secret","bad");return} body.binance_live_api_key=lk; body.binance_live_api_secret=ls; }
-  if(!Object.keys(body).length){show("Enter at least one key/secret pair","bad");return}
-  var btn=$("secretsSave");btn.disabled=true;
-  post("/api/secrets",body).then(function(res){
-    var j=res.json||{}; if(j.ok){
-      $("testnetKey").value="";$("testnetSecret").value="";$("liveKey").value="";$("liveSecret").value="";
-      show("API connection saved for "+((j.stored||[]).length)+" key(s)","ok");
-    } else show("Could not save API connection","bad");
-    refreshSecrets();
-  }).catch(function(){show("API connection request failed","bad")}).then(function(){btn.disabled=false});
-});
-function clearMode(mode){
-  var keys=mode==="testnet"?["BINANCE_TESTNET_API_KEY","BINANCE_TESTNET_API_SECRET"]:["BINANCE_LIVE_API_KEY","BINANCE_LIVE_API_SECRET"];
-  if(!confirm("Clear locally saved "+mode.toUpperCase()+" credentials?"))return;
-  Promise.all(keys.map(function(k){return post("/api/secrets/clear",{key:k})}))
-    .then(function(){refreshSecrets();show(mode.toUpperCase()+" credentials cleared","ok")})
-    .catch(function(){show("Could not clear credentials","bad")});
-}
-$("clearTestnet").addEventListener("click",function(){clearMode("testnet")});
-$("clearLive").addEventListener("click",function(){clearMode("live")});
-$("secretsClear").addEventListener("click",function(){
-  if(!confirm("Clear ALL locally saved Binance API credentials?"))return;
-  post("/api/secrets/clear",{}).then(function(){refreshSecrets();show("API credentials cleared","ok")}).catch(function(){show("Could not clear credentials","bad")});
-});
 $("theme").addEventListener("click",function(){var r=document.documentElement,d=r.dataset.theme==="dark"||(!r.dataset.theme&&matchMedia("(prefers-color-scheme:dark)").matches);r.dataset.theme=d?"light":"dark"});
 load();
-refreshSecrets();
 })();
 </script>
 </body>

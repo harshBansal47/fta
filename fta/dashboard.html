@@ -94,7 +94,7 @@ svg text{fill:var(--mut);font-size:10px}.foot{color:var(--mut);font-size:11px;te
   <div class="card s7" id="activity"><h2>Agent activity</h2><div class="feed" id="feed"></div></div>
   <div class="card s5"><h2>Skills</h2><div id="skills"></div></div>
 
-  <div class="card s6"><h2>Setup preview (20× isolated)</h2>
+  <div class="card s6"><h2>Setup preview <span class="sub" id="prevLeverage"></span></h2>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
       <div><label>Total capital ($)</label><input id="i_cap" type="number" value="1000"></div>
       <div><label>Margin per trade ($)</label><input id="i_mar" type="number" value="50"></div>
@@ -185,7 +185,7 @@ function render(){
   var mp=S.risk.margin/S.risk.marginMax*100;
   $("risk").innerHTML="<div class='sub'>Margin in use</div><div class='bar'><i style='width:"+Math.min(100,mp)+"%'></i></div><div class='sub'>$"+n(S.risk.margin,0)+" of $"+n(S.risk.marginMax,0)+" allowed</div>"+
     "<div style='margin-top:10px'><span class='pill "+(S.risk.audit==="all protected"?"ok":"bad")+"'><span class='dot'></span>"+esc(S.risk.audit)+"</span></div><div class='sub' style='margin-top:4px'>Protection audit "+S.risk.auditAge+"s ago · exchange-side stops</div>"+
-    "<div class='sub' style='margin-top:10px'>Loss streak "+S.risk.streak+" · 20× isolated · one-way</div>";
+    "<div class='sub' style='margin-top:10px'>Loss streak "+S.risk.streak+" · "+S.account.leverage+"× "+S.account.margin_mode+" · one-way</div>";
   // positions
   $("pos").innerHTML=S.pos.length?S.pos.map(function(p){var sgn=p.side==="long"?1:-1,u=(p.mark-p.entry)*sgn*p.qty,r=Math.abs(p.entry-p.stop)||1,R=(p.mark-p.entry)*sgn/r,pos=Math.max(0,Math.min(1,(p.mark-p.stop)/((p.target-p.stop)||1)));
     return"<tr><td><b>"+esc(p.symbol)+"</b></td><td><span class='side "+esc(p.side)+"'>"+esc(p.side).toUpperCase()+"</span></td><td>"+n(p.entry)+"</td><td>"+n(p.mark)+"</td><td>"+n(p.stop)+"</td><td>"+n(p.target)+"</td><td><div class='rng'><i style='left:"+(pos*100).toFixed(0)+"%'></i></div></td><td class='"+(u>=0?"up":"down")+"'>"+sg(u)+"</td><td class='"+(R>=0?"up":"down")+"'>"+n(R,2)+"R</td><td>"+esc(p.skill)+"</td></tr>"}).join(""):"<tr><td colspan='10' class='sub'>Flat. Waiting for a qualified setup.</td></tr>";
@@ -194,11 +194,12 @@ function render(){
     (s.status!=="active"&&s.status!=="retired"?"<button class='sm' data-a='promote' data-id='"+esc(s.id)+"' data-v='"+s.version+"'>Promote</button> ":"")+(s.status==="active"?"<button class='sm' data-a='rollback' data-id='"+esc(s.id)+"'>Rollback</button>":"")+"</div></div>"}).join("")||"<div class='sub'>No skills loaded.</div>";
   $("alerts").innerHTML=S.alerts.map(function(a){return"<div class='ev'><time>"+new Date(a.t||Date.now()).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})+"</time><span class='chip'>"+esc(a.kind)+"</span><span>"+esc(a.message)+"</span></div>"}).join("")||"<div class='sub'>No alerts.</div>";
   $("banner").style.display=S.killed?"block":"none";
+  if($("prevLeverage"))$("prevLeverage").textContent="("+S.account.leverage+"× "+S.account.margin_mode+")";
   preview();
 }
-function preview(){var c=+$("i_cap").value||0,m=+$("i_mar").value||0,s=+$("i_sl").value||0,r=+$("i_rk").value||0;
+function preview(){var c=+$("i_cap").value||0,m=+$("i_mar").value||0,s=+$("i_sl").value||0,r=+$("i_rk").value||0,L=S.account.leverage||20;
   var cap=c*S.marginFraction;
-  $("prev").innerHTML="Notional per trade at 20× = <b>$"+n(m*20,0)+"</b> · loss at the stop = "+n(s*20,1)+"% of margin (≈ $"+n(m*s/100*20)+" if sized to the cap) · risk budget $"+n(c*r/100)+" per trade"+(m>cap?" · <b class='down'>margin exceeds "+n(S.marginFraction*100,0)+"% of capital</b>":"")}
+  $("prev").innerHTML="Notional per trade at "+L+"× = <b>$"+n(m*L,0)+"</b> · loss at the stop = "+n(s*L,1)+"% of margin (≈ $"+n(m*s/100*L)+" if sized to the cap) · risk budget $"+n(c*r/100)+" per trade"+(m>cap?" · <b class='down'>margin exceeds "+n(S.marginFraction*100,0)+"% of capital</b>":"")}
 ["i_cap","i_mar","i_sl","i_rk"].forEach(function(i){$(i).addEventListener("input",preview)});
 
 /* ---------- backend (ui_server.py) with demo fallback ---------- */
@@ -216,7 +217,7 @@ function poll(){
     // optional endpoints (add to ui_server.py; see brief): status, equity, decisions
     get("/api/equity").then(function(e){S.eq=e}).catch(function(){});
     get("/api/decisions").then(function(d){S.feed=d}).catch(function(){});
-    get("/api/status").then(function(s){S.live=(s.mode?s.mode!=="TESTNET":!!s.live);setConn(!!s.connected,s.connected?"Application wired":"Offline mode");S.pipe=s.pipeline||S.pipe;S.pipeNote=s.note||"";S.risk=Object.assign(S.risk,s.risk||{});S.stats=s.stats||S.stats;S.capital=s.capital||S.capital;S.dailyLimit=s.daily_loss_limit||S.dailyLimit;S.maxPos=s.max_positions||S.maxPos;S.marginFraction=(typeof s.margin_fraction==="number"?s.margin_fraction:S.marginFraction);
+    get("/api/status").then(function(s){S.live=(s.mode?s.mode!=="TESTNET":!!s.live);setConn(!!s.connected,s.connected?"Application wired":"Offline mode");S.pipe=s.pipeline||S.pipe;S.pipeNote=s.note||"";S.risk=Object.assign(S.risk,s.risk||{});S.stats=s.stats||S.stats;S.capital=s.capital||S.capital;S.dailyLimit=s.daily_loss_limit||S.dailyLimit;S.maxPos=s.max_positions||S.maxPos;S.marginFraction=(typeof s.margin_fraction==="number"?s.margin_fraction:S.marginFraction);S.account=s.account||S.account;
       if(!S.previewLoaded&&s.config){S.previewLoaded=true;$("i_cap").value=s.config.total_capital;$("i_mar").value=s.config.margin_per_trade;$("i_sl").value=n(s.config.ui_stop_pct*100,2).replace(/,/g,"");$("i_rk").value=n(s.config.risk_per_trade_pct*100,2).replace(/,/g,"")}
       render()}).catch(function(){});
     get("/api/runner/status").then(function(r){S.runner=r||S.runner}).catch(function(){});

@@ -9,7 +9,9 @@ passes. The agent can NEVER edit config; this is the human-operator channel, use
 configuration BEFORE starting the agent. Fixed-safety fields are shown read-only and are
 rejected if submitted:
 
-  version / exchange / leverage=20 / margin_mode=isolated / position_mode=one_way / kill_switch
+  version / exchange / position_mode=one_way / kill_switch
+
+Leverage (5x-100x) and margin mode (isolated/cross) are human-editable here and are applied on Binance at runtime.
 
 `kill_switch` has its own loud endpoint (`POST /api/kill_switch`). API keys are NOT config
 fields; only the *names* of env vars (`api_key_env` / `api_secret_env`) are editable.
@@ -22,19 +24,19 @@ import math
 from typing import Any
 
 from fta.config import Config, ConfigError
+from fta.secrets import MODE_SECRETS
 
 # ---------- fixed safety: rendered read-only, never editable from this page ----------
 READ_ONLY_FIELDS = frozenset({
     "version",          # config schema version
     "exchange",         # Binance USD-M perpetuals only
-    "leverage",         # FIXED 20
-    "margin_mode",      # FIXED isolated (never cross)
     "position_mode",    # FIXED one_way
     "kill_switch",      # runtime kill switch; use POST /api/kill_switch
 })
 
 # suggested values for constrained string fields (validation still applies)
 CHOICES = {
+    "margin_mode": ["isolated", "cross"],
     "max_daily_loss_action": ["block_entries", "flatten"],
     "on_budget_exhausted": ["rules_only", "pause"],
     "stop_trigger": ["MARK_PRICE", "LAST_PRICE", "INDEX_PRICE"],
@@ -42,15 +44,21 @@ CHOICES = {
     "take_profit_order_type": ["TAKE_PROFIT_MARKET", "TAKE_PROFIT"],
 }
 
+# Write-only pseudo fields: credentials go to the LOCAL gitignored secrets JSON, never to Config.
+# Only two are shown; they follow the testnet toggle (testnet keys when ON, live keys when OFF).
+CREDENTIAL_FIELDS = {
+    "binance_api_key": ("api_key", "API key"),
+    "binance_api_secret": ("api_secret", "API secret"),
+}
+
 # ---------- sections: (id, title, description, [config field names]) ----------
 _FULL_SECTIONS = [
     ("market_account", "Market & account",
      "What is traded, on which exchange, with how much capital. Fixed safety is read-only.",
-     ["exchange", "symbols", "total_capital", "testnet",
-      "margin_mode", "position_mode", "version"]),
+     ["exchange", "symbols", "total_capital", "testnet", "position_mode", "version"]),
     ("leverage_liquidation", "Leverage & liquidation",
-     "Leverage is fixed at 20x isolated; only maintenance margin rate is tunable.",
-     ["leverage", "maint_margin_rate"]),
+     "Leverage (5x-100x) and margin mode are applied on Binance. Higher leverage tightens the stop-to-liquidation gate.",
+     ["leverage", "margin_mode", "maint_margin_rate"]),
     ("position_sizing", "Position sizing",
      "Margin per trade, stoploss cap, fixed-risk sizing, concurrency.",
      ["margin_per_trade", "ui_stop_pct", "risk_per_trade_pct",
@@ -99,9 +107,10 @@ _FULL_SECTIONS = [
      "Order type, retries, rate-limit backoff, protection audit, stop/TP order types.",
      ["prefer_limit_entries", "order_retry_max", "rate_limit_backoff_base_s",
       "protection_audit_interval_s", "stop_trigger", "stop_order_type", "take_profit_order_type"]),
-    ("api_keys", "API keys (env var names only)",
-     "Keys are read from env at runtime, NEVER stored in config/notes/logs. Trade permission only; no withdrawals.",
-     ["api_key_env", "api_secret_env"]),
+    ("api_keys", "API credentials (write-only)",
+     "These two inputs follow the testnet toggle: testnet keys when testnet is ON, live keys when OFF. "
+     "Saved only to the local gitignored secrets JSON, never to config; leave empty to keep what is stored.",
+     ["binance_api_key", "binance_api_secret"]),
 ]
 
 # ---------- simple view: the few inputs an operator actually needs, grouped by purpose ----------
@@ -116,12 +125,15 @@ BASIC_SECTIONS = [
     ("basic_risk", "Risk limits",
      "The numbers that cap your losses.",
      ["ui_stop_pct", "max_positions", "daily_loss_limit_pct", "max_daily_loss_action"]),
+    ("basic_account", "Leverage & margin mode",
+     "Applied on Binance at startup and before every entry. Cross margin risks the whole wallet.",
+     ["leverage", "margin_mode"]),
     ("basic_agent", "Agent (optional)",
      "Leave off until the rules-only bot shows an edge after costs.",
      ["agent_enabled", "daily_api_budget_usd"]),
     ("basic_fixed", "Fixed safety (read-only)",
      "Always on. These cannot be changed here.",
-     ["leverage", "margin_mode", "position_mode"]),
+     ["position_mode"]),
 ]
 BASIC_SECTION_IDS = frozenset(s[0] for s in BASIC_SECTIONS)
 _BASIC_NAMES = {n for s in BASIC_SECTIONS for n in s[3]}
@@ -138,6 +150,8 @@ BASIC_META = {
     "max_daily_loss_action": {"label": "When the limit is hit"},
     "agent_enabled": {"label": "Use LLM agent"},
     "daily_api_budget_usd": {"label": "Daily API budget", "unit": "$"},
+    "leverage": {"label": "Leverage (5-100x)", "unit": "x"},
+    "margin_mode": {"label": "Margin mode (cross risks whole wallet)"},
 }
 
 # advanced = the original sections minus the fields moved above (empty sections dropped)
@@ -153,10 +167,10 @@ _SECTION_FIELDS = [name for _, _, _, names in SECTIONS for name in names]
 
 # ---------- human help for notable fields ----------
 FIELD_HELP = {
-    "symbols": "Comma-separated, e.g. BTCUSDT,ETHUSDT. Validated vs exchangeInfo + 20x brackets before start.",
+    "symbols": "Comma-separated, e.g. BTCUSDT,ETHUSDT. Validated vs exchangeInfo + leverage brackets before start.",
     "total_capital": "Max wallet balance the app may use; never exceeded.",
-    "margin_per_trade": "UI 'amount per trade' = MARGIN; notional = margin * 20x.",
-    "ui_stop_pct": "Max tolerated loss per trade, PRICE fraction (0<x<1). UI shows margin loss = price% * 20x. "
+    "margin_per_trade": "UI 'amount per trade' = MARGIN; notional = margin * leverage.",
+    "ui_stop_pct": "Max tolerated loss per trade, PRICE fraction (0<x<1). UI shows margin loss = price% * leverage. "
                    "Internal stop is tighter/ATR-based; agent can only tighten.",
     "risk_per_trade_pct": "Fixed risk % of total capital measured at stop.",
     "max_positions": "Max concurrent open positions.",
@@ -166,11 +180,11 @@ FIELD_HELP = {
     "max_daily_loss_action": "On daily loss limit: block new entries, or flatten.",
     "max_consecutive_losses": "Consecutive-loss cooldown.",
     "kill_switch": "Runtime kill switch state. Read-only here; use POST /api/kill_switch.",
-    "leverage": "FIXED 20 (isolated). Cannot be changed.",
-    "margin_mode": "FIXED isolated. Never cross.",
+    "leverage": "Integer 5..100. Sent to Binance before entries; must be supported by the symbol's leverage bracket at planned size.",
+    "margin_mode": "isolated (risk capped to position margin) or cross (whole wallet backs positions; much riskier). Sent to Binance.",
     "position_mode": "FIXED one_way.",
     "exchange": "Binance USD-M perpetual futures only.",
-    "testnet": "Testnet first (safe default). Live requires all go-live gates + explicit confirmation.",
+    "testnet": "Testnet first (safe default). Live trades real money with the saved LIVE keys.",
     "maint_margin_rate": "Maintenance margin rate; real value per symbol tier.",
     "taker_fee": "Taker fee per side.", "maker_fee": "Maker fee per side.",
     "slippage_pct": "Estimated slippage, fraction of price.",
@@ -244,6 +258,17 @@ def inputs_schema(cfg: Config) -> list[dict]:
     for sec_id, title, description, names in SECTIONS:
         fields = []
         for name in names:
+            if name in CREDENTIAL_FIELDS:
+                mode = "testnet" if cfg.testnet else "live"
+                which, suffix = CREDENTIAL_FIELDS[name]
+                fields.append({
+                    "name": name, "label": f"{mode.title()} {suffix}", "kind": "text",
+                    "value": "", "default": None, "read_only": False, "secret": True,
+                    "write_only": True,
+                    "help": "Write-only: stored in the local secrets file, never shown again, never in config. "
+                            "Leave empty to keep the currently saved key.",
+                })
+                continue
             f = _FIELDS_BY_NAME[name]
             kind = _kind(f)
             value = _jsonable(getattr(cfg, name))
@@ -362,6 +387,25 @@ def _coerce(f: dataclasses.Field, raw: Any) -> Any:
     return s
 
 
+def extract_credentials(cfg: Config, values: dict) -> dict:
+    """Pull write-only credential fields from a submitted form into canonical secrets names.
+
+    The mode comes from the submitted `testnet` value when present, otherwise the current config,
+    so a form that flips testnet and submits keys stores them under the correct environment.
+    """
+    raw_testnet = values.get("testnet", cfg.testnet)
+    if isinstance(raw_testnet, str):
+        raw_testnet = raw_testnet.strip().lower() in ("true", "1", "yes", "on")
+    mode = "testnet" if bool(raw_testnet) else "live"
+    canon_key, canon_secret = MODE_SECRETS[mode]
+    out = {}
+    for name, (which, _label) in CREDENTIAL_FIELDS.items():
+        v = values.get(name)
+        if isinstance(v, str) and v.strip():
+            out[canon_key if which == "api_key" else canon_secret] = v.strip()
+    return out
+
+
 def apply_overrides(cfg: Config, values: dict) -> tuple[Config | None, list[str]]:
     """Build a NEW validated Config from `cfg` + submitted `values`. NOTHING applied on any problem."""
     problems: list[str] = []
@@ -370,6 +414,8 @@ def apply_overrides(cfg: Config, values: dict) -> tuple[Config | None, list[str]
 
     kwargs: dict[str, Any] = {}
     for key, raw in values.items():
+        if key in CREDENTIAL_FIELDS:
+            continue                              # handled by extract_credentials (write-only)
         if key not in _FIELDS_BY_NAME:
             problems.append(f"unknown config field: {key}")
             continue
@@ -433,6 +479,16 @@ def sync_app(app, new_cfg: Config) -> None:
                 refresher = getattr(broker, "refresh_credentials", None)
                 if callable(refresher):
                     refresher()
+            except Exception:                     # noqa: BLE001
+                pass
+            # Apply the human-set leverage/margin mode on the exchange right away. Best-effort:
+            # `execution.setup_symbol` is also called before every entry and at startup, so a
+            # rejected change (e.g. position open) is enforced again there.
+            try:
+                setup = getattr(ex, "setup_symbol", None)
+                if callable(setup):
+                    for sym in (getattr(new_cfg, "symbols", ()) or ()):
+                        setup(sym)
             except Exception:                     # noqa: BLE001
                 pass
     budget = getattr(app, "budget", None)

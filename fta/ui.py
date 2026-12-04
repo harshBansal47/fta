@@ -41,10 +41,10 @@ def stoploss_preview(cfg: Config) -> UiPreview:
 def validate_inputs(cfg: Config, symbols_validator: Optional[Callable[[str], bool]] = None) -> List[str]:
     """Validate UI inputs before start (doc 3). Returns list of problems (empty = ok)."""
     problems = []
-    if cfg.leverage != 20:
-        problems.append("leverage must be 20")
-    if cfg.margin_mode != "isolated":
-        problems.append("margin mode must be isolated (never cross)")
+    if not isinstance(cfg.leverage, int) or isinstance(cfg.leverage, bool) or not (5 <= cfg.leverage <= 100):
+        problems.append("leverage must be an integer in 5..100")
+    if cfg.margin_mode not in ("isolated", "cross"):
+        problems.append("margin_mode must be isolated or cross")
     if cfg.position_mode != "one_way":
         problems.append("position mode must be one_way")
     if cfg.total_capital <= 0:
@@ -64,7 +64,7 @@ def validate_inputs(cfg: Config, symbols_validator: Optional[Callable[[str], boo
     if symbols_validator is not None:
         for s in cfg.symbols:
             if not symbols_validator(s):
-                problems.append(f"symbol not tradable / no 20x at size: {s}")
+                problems.append(f"symbol not tradable / configured leverage unsupported at size: {s}")
     return problems
 
 

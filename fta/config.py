@@ -34,8 +34,8 @@ class Config:
 
     # --- market / account (design doc 1, 3) ---
     exchange: str = "binance_usds_m_futures"   # USDⓈ-M perpetual futures only
-    leverage: int = 20                          # isolated margin only
-    margin_mode: str = "isolated"               # NEVER cross
+    leverage: int = 20                          # human-set 5x..100x; applied on Binance at runtime
+    margin_mode: str = "isolated"               # "isolated" or "cross" (human-set; applied on Binance)
     position_mode: str = "one_way"              # one-way position mode
     testnet: bool = True                        # testnet/live toggle; default SAFE
 
@@ -180,10 +180,10 @@ class Config:
 
     def validate_consistency(self) -> None:
         """Refuse a config where a candidate is mathematically impossible or invariants break. Raises ConfigError."""
-        if self.leverage != 20:
-            raise ConfigError("leverage must be 20")
-        if self.margin_mode != "isolated":
-            raise ConfigError("margin mode must be isolated (never cross)")
+        if not isinstance(self.leverage, int) or isinstance(self.leverage, bool) or not (5 <= self.leverage <= 100):
+            raise ConfigError("leverage must be an integer in 5..100")
+        if self.margin_mode not in ("isolated", "cross"):
+            raise ConfigError("margin_mode must be isolated or cross")
         if self.position_mode != "one_way":
             raise ConfigError("position mode must be one_way")
         if not (0 < self.ui_stop_pct < 1):
@@ -276,7 +276,7 @@ class ConfigError(ValueError):
 @dataclass(frozen=True)
 class SymbolInfo:
     symbol: str
-    supports_leverage: int = 20                 # max leverage at tier for planned notional
+    supports_leverage: int = 100                # max leverage at tier for planned notional (fallback when brackets unavailable)
     min_notional: float = 5.0
     lot_step: float = 0.001
     tick_size: float = 0.01

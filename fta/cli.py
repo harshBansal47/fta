@@ -400,7 +400,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("kill", help="KILL SWITCH: cancel all own + flatten everything + halt (needs broker env keys)").set_defaults(fn=cmd_kill)
     sp = sub.add_parser("reconcile", help="full reconciliation vs exchange truth (needs broker env keys)").set_defaults(fn=cmd_reconcile)
-    sp = sub.add_parser("startup", help="startup checks incl. isolated/20x/one-way + reconcile (needs broker env keys)").set_defaults(fn=cmd_startup)
+    sp = sub.add_parser("startup", help="startup checks incl. margin mode/leverage/one-way + reconcile (needs broker env keys)").set_defaults(fn=cmd_startup)
 
     sp = sub.add_parser("gui", help="launch simple web GUI for EVERYTHING (FastAPI+HTML; offline by default, --online wires broker)")
     sp.add_argument("--host", default="127.0.0.1"); sp.add_argument("--port", type=int, default=8000)

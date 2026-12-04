@@ -375,7 +375,7 @@ def evaluate_gates(test_metrics: BacktestMetrics, *, pessimistic_metrics: Option
     checks["enough_unseen_trades"] = test_metrics.n_trades >= c.min_unseen_trades
     if c.require_pessimistic_positive:
         checks["survives_pessimism_+50pct_costs"] = bool(pessimistic_metrics and pessimistic_metrics.positive_after_cost_expectancy)
-    checks["drawdown_survivable_20x"] = test_metrics.max_drawdown <= c.max_drawdown
+    checks["drawdown_survivable"] = test_metrics.max_drawdown <= c.max_drawdown
     checks["longest_losing_streak_survivable"] = test_metrics.longest_losing_streak <= c.max_longest_losing_streak
     if c.require_stable_across_symbols:
         checks["stable_across_symbols"] = bool(per_symbol_positive)

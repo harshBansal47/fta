@@ -8,7 +8,8 @@
   reject stale data.
 - Startup reconciliation BEFORE any action: fetch positions, open orders, balances; rebuild state;
   orphaned positions get a stop immediately; unexpected position/balance mismatch -> halt + alert.
-- Leverage & margin: set isolated + 20x per symbol on start and verify exchange confirms; one-way mode.
+- Leverage & margin: set the configured margin mode (isolated/cross) + leverage (5x-100x) per symbol on
+  start and before every entry, and verify exchange confirms; one-way mode.
 - Crash safety: exchange-side stops survive app crash / lost internet.
 """
 from __future__ import annotations
@@ -22,6 +23,7 @@ from typing import Callable, Optional, Protocol
 class Broker(Protocol):
     # margin mode / leverage / position mode (doc 8); verify exchange confirms
     def set_isolated_leverage(self, symbol: str, leverage: int) -> bool: ...
+    def set_margin_mode_and_leverage(self, symbol: str, leverage: int, margin_mode: str) -> bool: ...
     def place_entry(self, symbol, side, qty, client_id, price=None) -> dict: ...   # limit/marketable-limit preferred
     def place_stop(self, symbol, side, stop_price, client_id) -> bool: ...     # reduce-only, MARK_PRICE trigger
     def place_take_profit(self, symbol, side, price, client_id) -> bool: ...
@@ -115,10 +117,15 @@ class ExecutionService:
 
     # ---------------- startup / leverage ----------------
     def setup_symbol(self, symbol: str) -> bool:
-        """Set isolated margin + `leverage` per symbol; verify exchange confirms. One-way mode once."""
-        ok = self.b.set_isolated_leverage(symbol, self.cfg.leverage)
+        """Set the human-configured margin mode + leverage per symbol; verify exchange confirms."""
+        setter = getattr(self.b, "set_margin_mode_and_leverage", None)
+        if callable(setter):
+            ok = setter(symbol, self.cfg.leverage, self.cfg.margin_mode)
+        else:                                            # older broker stubs
+            ok = self.b.set_isolated_leverage(symbol, self.cfg.leverage)
         if not ok:
-            self.log(f"leverage/margin-mode not confirmed for {symbol}; abort"); return False
+            self.log(f"{self.cfg.margin_mode} {self.cfg.leverage}x not confirmed for {symbol}; abort")
+            return False
         return True
 
     def ensure_one_way(self) -> bool:

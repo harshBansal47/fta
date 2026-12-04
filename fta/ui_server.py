@@ -25,7 +25,7 @@ def setup_form_defaults(cfg: Config) -> dict:
     p = stoploss_preview(cfg)
     return {
         "coins": list(cfg.symbols), "total_capital": cfg.total_capital, "margin_per_trade": cfg.margin_per_trade,
-        "notional_per_trade": p.notional_per_trade, "leverage": cfg.leverage, "margin_mode": "isolated",
+        "notional_per_trade": p.notional_per_trade, "leverage": cfg.leverage, "margin_mode": cfg.margin_mode,
         "position_mode": "one_way", "ui_stop_pct": p.ui_stop_pct, "margin_loss_on_stop_pct": p.margin_loss_on_stop_pct,
         "margin_loss_on_stop_usd": p.margin_loss_on_stop_usd, "internal_stop_note": p.internal_stop_note,
         "max_positions": cfg.max_positions, "daily_loss_limit_pct": cfg.daily_loss_limit_pct,
@@ -60,9 +60,18 @@ def create_app(app: Application, kill_cb=None, promote_cb=None, rollback_cb=None
                 "note": "Set everything BEFORE starting the agent; validated + persisted; nothing applies on any problem."}
 
     def _apply_inputs(values: dict):
+        from fta.inputs_spec import extract_credentials
+        creds = extract_credentials(app.cfg, values)
         new_cfg, problems = apply_overrides(app.cfg, values)
         if new_cfg is None:
             return False, problems, None
+        if creds:
+            try:
+                from fta.secrets import save_secrets, secrets_path
+                save_secrets(creds, secrets_path())
+            except OSError as e:
+                problems.append(f"could not persist credentials: {e}")
+                return False, problems, None
         try:
             new_cfg.save(config_path)
         except OSError as e:
@@ -162,7 +171,7 @@ def create_app(app: Application, kill_cb=None, promote_cb=None, rollback_cb=None
 INDEX_HTML = """<!doctype html><html><head><meta charset=utf-8><title>Futures Trading Agent</title></head>
 <body style="font-family:sans-serif;max-width:900px;margin:2em auto">
 <h1>Futures Trading Agent</h1>
-<p><b>Binance USDⓈ-M · 20x isolated · one-way · exchange-side mark-price stops · testnet default</b></p>
+<p><b>Binance USDⓈ-M · configurable leverage (5x-100x) and margin mode · one-way · exchange-side mark-price stops · testnet default</b></p>
 <p><a href="/inputs">⚙ Inputs — configure everything before starting the agent</a></p>
 <h2>Setup</h2><div id=setup>loading…</div>
 <h2>Live positions &amp; PnL</h2><div id=pnl>…</div>

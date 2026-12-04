@@ -85,6 +85,18 @@ def test_order_params_markprice_reduceonly_oneway_isolated():
     assert all("signature=" in u for m, u, h in calls if "fapi" in u)
 
 
+def test_margin_mode_and_leverage_sent_to_exchange():
+    b = make(); calls.clear()
+    assert b.set_margin_mode_and_leverage("BTCUSDT", 50, "cross")
+    urls = " ".join(u for _m, u, _h in calls)
+    assert "marginType=CROSSED" in urls and "leverage=50" in urls
+    calls.clear()
+    assert b.set_margin_mode_and_leverage("BTCUSDT", 5, "isolated")
+    urls = " ".join(u for _m, u, _h in calls)
+    assert "marginType=ISOLATED" in urls and "leverage=5" in urls
+    assert b.set_isolated_leverage("BTCUSDT", 20)       # backwards-compatible wrapper
+
+
 def test_open_positions_reconciliation_and_klines():
     b = make()
     pos = b.open_positions()

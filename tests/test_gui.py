@@ -4,7 +4,7 @@ def test_gui_web_offline_all_endpoints():
     from fta.gui import create_gui_app
     c = TestClient(create_gui_app(skills_root="skills", memory_db=":memory:"))
     r = c.get("/"); assert r.status_code == 200 and "Futures Trading Agent" in r.text
-    s = c.get("/api/status"); assert s.status_code == 200 and s.json()["fixed_safety"]["leverage"] == 20
+    s = c.get("/api/status"); assert s.status_code == 200 and s.json()["account"]["leverage"] == 20
     assert c.get("/api/config").json()["leverage"] == 20
     assert c.get("/api/stoploss").json()["leverage"] == 20
     assert c.get("/api/validate").json()["ok"] in (True, False)

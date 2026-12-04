@@ -91,11 +91,11 @@ class Application:
         self._started = False
 
     def startup_checks(self, daily_agent_cost_usd: float = 0.0) -> dict:
-        """Reconcile BEFORE any action; verify isolated+20x+one-way; validate symbols; kill-switch ready."""
+        """Reconcile BEFORE any action; verify configured margin mode + leverage + one-way; validate symbols."""
         # item 1: refuse to start on a config where a candidate is mathematically impossible
         self.cfg.validate_consistency()
         problems = validate_inputs(self.cfg, symbols_validator=lambda s: self._symbol_ok(s))
-        # one-way mode + per-symbol isolated 20x, verify exchange confirms (doc 8)
+        # one-way mode + per-symbol configured margin mode/leverage, verify exchange confirms (doc 8)
         one_way_ok = self.execution.ensure_one_way()
         broker = getattr(self.execution, "b", None)
         setup_detail = getattr(broker, "last_setup_error", "") if broker is not None else ""
@@ -105,7 +105,7 @@ class Application:
                 problems.append(setup_detail)
         for sym in self.cfg.symbols:
             if not self.execution.setup_symbol(sym):
-                problems.append(f"could not confirm isolated 20x for {sym}")
+                problems.append(f"could not confirm {self.cfg.margin_mode} {self.cfg.leverage}x for {sym}")
                 broker = getattr(self.execution, "b", None)
                 setup_detail = getattr(broker, "last_setup_error", "") if broker is not None else ""
                 if setup_detail:

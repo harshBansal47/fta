@@ -1,4 +1,4 @@
-"""fta – Futures Trading Agent core (Binance USDⓈ-M, 20x isolated, one-way).
+"""fta – Futures Trading Agent core (Binance USDⓈ-M, configurable leverage/margin, one-way).
 
 Safety-critical core per Design Doc v2. Data flows one way; risk has final veto;
 agent cannot bypass risk; order placement/sizing/risk are fixed human-written code.

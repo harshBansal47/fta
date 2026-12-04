@@ -387,10 +387,19 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
         Returns (ok, problems, applied_cfg). NOTHING is applied unless every check passes.
         """
         nonlocal cfg
-        from fta.inputs_spec import apply_overrides, sync_app
+        from fta.inputs_spec import apply_overrides, sync_app, extract_credentials
+        creds = extract_credentials(cfg, values)
         new_cfg, problems = apply_overrides(cfg, values)
         if new_cfg is None:
-            return False, problems, None
+            return False, problems, None                 # nothing applied/persisted on invalid input
+        # credentials are write-only: local secrets JSON, never fta_config.json / responses
+        if creds:
+            try:
+                from fta.secrets import save_secrets, secrets_path
+                save_secrets(creds, secrets_path())
+            except OSError as e:
+                problems.append(f"could not persist credentials: {e}")
+                return False, problems, None
         # persist (human-set, re-validated; agent has no write path here)
         try:
             new_cfg.save(config_path)
@@ -398,7 +407,7 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
             problems.append(f"could not persist config to {config_path}: {e}")
             return False, problems, None
         cfg = new_cfg
-        sync_app(app, new_cfg)
+        sync_app(app, new_cfg)                          # also refreshes broker keys for the new mode
         return not problems, problems, new_cfg
 
     @api.get("/api/inputs")
@@ -559,7 +568,8 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
     def status():
         probs = validate_inputs(cfg)
         s = app.risk.state if app is not None else None
-        return {"fixed_safety": {"leverage": cfg.leverage, "margin_mode": "isolated", "position_mode": "one_way",
+        return {"account": {"leverage": cfg.leverage, "margin_mode": cfg.margin_mode},
+                "fixed_safety": {"position_mode": "one_way",
                                  "testnet_default": True, "reject_not_clamp": True, "fta_prefix_own_orders_only": True,
                                  "every_entry_has_exchange_side_mark_price_reduce_only_stop": True,
                                  "daily_loss_limit_pct": cfg.daily_loss_limit_pct, "kill_switch": "available"},
@@ -695,7 +705,8 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                 "stats": {"trades": mem.trade_count() if mem is not None else 0, "win": 0.0},
                 "capital": cfg.total_capital, "daily_loss_limit": cfg.daily_loss_limit_pct * cfg.total_capital,
                 "max_positions": cfg.max_positions, "open_positions": npos,
-                "fixed_safety": {"leverage": cfg.leverage, "margin_mode": "isolated", "position_mode": "one_way",
+                "account": {"leverage": cfg.leverage, "margin_mode": cfg.margin_mode},
+                "fixed_safety": {"position_mode": "one_way",
                                  "testnet_default": True, "fta_prefix_own_orders_only": True}}
 
     @api.get("/api/alerts")

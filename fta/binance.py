@@ -1,6 +1,6 @@
 """Binance USDⓈ-M futures broker adapter (design doc 8, 7, 4).
 
-Market: Binance USDⓈ-M PERPETUAL FUTURES ONLY. Isolated margin only. 20x.
+Market: Binance USDⓈ-M PERPETUAL FUTURES ONLY. Margin mode and leverage (5x-100x) are human-configurable and applied here.
 One-way position mode. Stops trigger on MARK_PRICE, reduce-only / close-position.
 Trade permission only; NO withdrawals; IP whitelist recommended (doc 7).
 
@@ -333,20 +333,28 @@ class BinanceBroker:
             pass
         return f"{area} confirmation failed: {detail}"
 
-    def set_isolated_leverage(self, symbol: str, leverage: int) -> bool:
+    def set_margin_mode_and_leverage(self, symbol: str, leverage: int,
+                                     margin_mode: str = "isolated") -> bool:
+        """Set margin mode (ISOLATED/CROSSED) and leverage on Binance; both are human-configurable."""
+        mode = "CROSSED" if str(margin_mode).lower() in ("cross", "crossed") else "ISOLATED"
         try:
-            self._signed("POST", "/fapi/v1/marginType", {"symbol": symbol, "marginType": "ISOLATED"})
+            self._signed("POST", "/fapi/v1/marginType", {"symbol": symbol, "marginType": mode})
         except Exception as e:
-            if not self._err_code(e, "-4046"):  # -4046: no need to change margin type (already isolated)
+            # -4046: no need to change margin type (already in the requested mode / cannot change with open position)
+            if not self._err_code(e, "-4046"):
                 self.last_setup_error = self._setup_error_detail("margin type", e)
                 return False
         try:
-            self._signed("POST", "/fapi/v1/leverage", {"symbol": symbol, "leverage": leverage})
+            self._signed("POST", "/fapi/v1/leverage", {"symbol": symbol, "leverage": int(leverage)})
         except Exception as e:
             self.last_setup_error = self._setup_error_detail("leverage", e)
             return False
         self.last_setup_error = ""
         return True                          # exchange confirms by not erroring
+
+    def set_isolated_leverage(self, symbol: str, leverage: int) -> bool:
+        """Backwards-compatible wrapper (isolated only)."""
+        return self.set_margin_mode_and_leverage(symbol, leverage, "isolated")
 
     def set_position_mode_one_way(self) -> bool:
         try:
