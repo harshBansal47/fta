@@ -370,6 +370,13 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                 "mode": "LIVE" if not cfg.testnet else "TESTNET",
                 "note": "Endpoint and credentials switched; market data store is shared."}
 
+    @api.get("/api/environment")
+    def get_environment(testnet: Optional[bool] = None):
+        """Same switch via GET for quick verification: /api/environment?testnet=false."""
+        if testnet is None:
+            return {"ok": True, "testnet": cfg.testnet, "mode": "LIVE" if not cfg.testnet else "TESTNET"}
+        return set_environment({"testnet": testnet})
+
     @api.post("/api/runner/start")
     def runner_start():
         if app is None:

@@ -120,7 +120,7 @@ function n(v,d){v=Number(v);return isFinite(v)?v.toLocaleString(undefined,{minim
 function sg(v,d){return(v>=0?"+":"−")+"$"+n(Math.abs(v),d)}
 var API=(new URLSearchParams(location.search).get("api"))||"";   // "" = same origin (served by ui_server.py)
 var S={mode:"TESTNET",live:false,connected:false,killed:false,capital:1000,maxPos:2,dailyLimit:25,marginFraction:.3,eq:[],pos:[],feed:[],skills:[],alerts:[],runner:{running:false,ws_connected:null,data_healthy:null,last_action:null,last_reason:null},
-  risk:{margin:0,marginMax:300,streak:0,audit:"all protected",auditAge:2},stats:{trades:0,win:0},cost:{spent:0,pnl:0},
+  account:{leverage:20,margin_mode:"isolated"},risk:{margin:0,marginMax:300,streak:0,audit:"all protected",auditAge:2},stats:{trades:0,win:0},cost:{spent:0,pnl:0},
   pipe:{data:"on",situation:"on",skill:"on",rules:"on",agent:"idle",risk:"on",exec:"on",monitor:"on"},pipeNote:"waiting for next 1m close"};
 
 /* ---------- demo data (used when no backend answers) ---------- */
@@ -233,11 +233,14 @@ $("runStart").addEventListener("click",function(){if(!connected){feed("info","de
 $("envToggle").addEventListener("click",function(){
   var goLive=!S.live;
   if(!confirm(goLive?"Switch to LIVE trading? Real money, live endpoint and saved LIVE keys will be used.":"Switch to TESTNET? Fake money and saved TESTNET keys will be used."))return;
-  if(!connected){alert("Switch failed: the backend is not connected. Start the GUI with --online.");feed("warn","switch requires the running backend","");render();return}
+  feed("info","environment switch requested: "+(goLive?"LIVE":"TESTNET"),"");render();
+  // no `connected` guard: this endpoint only needs the GUI backend, not a broker
   post("/api/environment",{testnet:!goLive}).then(function(r){
-    if(r.ok===false){var why=r.reason||(r.problems||[]).join(", ")||"unknown error";alert("Environment switch failed: "+why);feed("warn","environment switch failed: "+why,"");render();return}
-    S.live=goLive;feed("warn","environment switched to "+(goLive?"LIVE":"TESTNET"),"");poll();
-  }).catch(function(){alert("Environment switch request failed (endpoint missing or offline). Restart the GUI and hard-refresh the page.");feed("warn","environment switch request failed","");render()});
+    if(!r||r.ok===false){var why=(r&&(r.reason||(r.problems||[]).join(", ")))||"unknown error";alert("Environment switch failed: "+why);feed("warn","environment switch failed: "+why,"");render();return}
+    S.live=!r.testnet;
+    if($("envToggle"))$("envToggle").textContent=S.live?"Switch to TESTNET":"Switch to LIVE";
+    feed("warn","environment switched to "+(S.live?"LIVE":"TESTNET"),"");render();poll();
+  }).catch(function(){alert("Environment switch request failed. Check that the GUI backend is running at "+location.origin+".");feed("warn","environment switch request failed","");render()});
 });
 $("runStop").addEventListener("click",function(){if(!connected){feed("info","demo: runner stop (connect backend)","");render();return} post("/api/runner/stop").then(function(){feed("info","runner stop requested","");poll()}).catch(function(){feed("warn","runner stop failed","");render()})});
 var armed=0,kt;$("kill").addEventListener("click",function(){var b=$("kill");

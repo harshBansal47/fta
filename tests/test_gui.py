@@ -91,3 +91,16 @@ def test_dashboard_post_helper_supports_json_body():
     from fta import gui
     html = Path(gui.__file__).with_name("dashboard.html").read_text()
     assert "function post(p,body)" in html          # env toggle must send {testnet: bool}
+    assert 'account:{leverage:20,margin_mode:"isolated"}' in html  # initial render must not abort before status polling
+    inputs = Path(gui.__file__).with_name("inputs.html").read_text()
+    assert 'typeof r.config.testnet==="boolean"' in inputs  # missing mode must not be presented as LIVE
+
+
+def test_environment_get_switch(tmp_path):
+    from fta.gui import create_gui_app
+    c = TestClient(create_gui_app(skills_root="skills", memory_db=":memory:",
+                                  config_path=str(tmp_path / "cfg.json")))
+    assert c.get("/api/environment").json()["mode"] == "TESTNET"
+    r = c.get("/api/environment?testnet=false")
+    assert r.json()["ok"] and r.json()["mode"] == "LIVE"
+    assert c.get("/api/environment").json()["mode"] == "LIVE"

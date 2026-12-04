@@ -181,8 +181,11 @@ function load(){
     SCHEMA=r.sections||[];
     MARGIN_FRACTION=r.config&&typeof r.config.max_margin_fraction==="number"?r.config.max_margin_fraction:MARGIN_FRACTION;
     render(SCHEMA);
-    $("mode").textContent=(r.config&&r.config.testnet)?"TESTNET":"LIVE";
-    if($("sidebarMode"))$("sidebarMode").textContent=(r.config&&r.config.testnet)?"TESTNET":"LIVE";
+    var mode=(r.config&&typeof r.config.testnet==="boolean")
+      ?(r.config.testnet?"TESTNET":"LIVE")
+      :"MODE UNKNOWN";
+    $("mode").textContent=mode;
+    if($("sidebarMode"))$("sidebarMode").textContent=mode;
     show("loaded");
   }).catch(function(e){show("failed to load: "+e,"bad")});
 }
