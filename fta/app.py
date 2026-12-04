@@ -95,10 +95,20 @@ class Application:
         self.cfg.validate_consistency()
         problems = validate_inputs(self.cfg, symbols_validator=lambda s: self._symbol_ok(s))
         # one-way mode + per-symbol isolated 20x, verify exchange confirms (doc 8)
-        self.execution.ensure_one_way()
+        one_way_ok = self.execution.ensure_one_way()
+        broker = getattr(self.execution, "b", None)
+        setup_detail = getattr(broker, "last_setup_error", "") if broker is not None else ""
+        if not one_way_ok:
+            problems.append("could not confirm one-way position mode")
+            if setup_detail:
+                problems.append(setup_detail)
         for sym in self.cfg.symbols:
             if not self.execution.setup_symbol(sym):
                 problems.append(f"could not confirm isolated 20x for {sym}")
+                broker = getattr(self.execution, "b", None)
+                setup_detail = getattr(broker, "last_setup_error", "") if broker is not None else ""
+                if setup_detail:
+                    problems.append(setup_detail)
         # startup reconciliation (doc 8): rebuild state, orphan stops, mismatch -> halt + alert
         issues = self.execution.reconcile(known_symbols=list(self.cfg.symbols),
                                           stop_price_for=lambda p: self._protective_stop(p),
@@ -107,8 +117,9 @@ class Application:
         cap = minimum_capital_required(self.cfg, self._first_symbol_info(), daily_agent_cost_usd)
         if not cap["sufficient_capital"]:
             problems.append("insufficient minimum capital (doc 10)")
-        self._started = True
-        return {"ok": not problems and not issues and not self.risk.state.halted,
+        ok = not problems and not issues and not self.risk.state.halted
+        self._started = ok
+        return {"ok": ok,
                 "problems": problems, "reconciliation_issues": issues,
                 "minimum_capital": cap, "key_safety": api_key_safety(self.cfg),
                 "stoploss_preview": stoploss_preview(self.cfg).__dict__,

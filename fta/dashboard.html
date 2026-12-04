@@ -6,14 +6,18 @@
 <title>FTA · Futures Trading Agent</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ctext y='26' font-size='26'%3E%F0%9F%A4%96%3C/text%3E%3C/svg%3E">
 <style>
-:root{--bg:#f4f6f9;--card:#fff;--ink:#0f172a;--mut:#64748b;--line:#e2e8f0;--up:#0e9f6e;--down:#dc2626;--warn:#d97706;--acc:#4f46e5;--soft:#eef2f7;color-scheme:light}
-@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0a0e16;--card:#121826;--ink:#e6eaf2;--mut:#8b96a9;--line:#232c3d;--up:#34d399;--down:#f87171;--warn:#fbbf24;--acc:#818cf8;--soft:#1a2234;color-scheme:dark}}
-:root[data-theme="dark"]{--bg:#0a0e16;--card:#121826;--ink:#e6eaf2;--mut:#8b96a9;--line:#232c3d;--up:#34d399;--down:#f87171;--warn:#fbbf24;--acc:#818cf8;--soft:#1a2234;color-scheme:dark}
+:root{--bg:#080c12;--panel:#101722;--panel2:#151e2b;--card:#101722;--ink:#edf3f8;--mut:#8d9aaa;--line:#202a38;--up:#36d399;--down:#ff6868;--warn:#f6b84a;--acc:#4d8eff;--soft:#182231;--sidebar:#0b1119;color-scheme:dark}
+:root[data-theme="light"]{--bg:#f3f6fa;--panel:#fff;--panel2:#f7f9fc;--card:#fff;--ink:#17202b;--mut:#66758a;--line:#dde4ec;--up:#0e9f6e;--down:#dc2626;--warn:#d97706;--acc:#315efb;--soft:#edf2f7;--sidebar:#eef3f8;color-scheme:light}
 *{box-sizing:border-box}html{height:100%;scroll-padding-top:env(safe-area-inset-top,0px)}
-body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding:env(safe-area-inset-top,0px) 0 env(safe-area-inset-bottom,0px)}
-.wrap{max-width:1200px;margin:0 auto;padding:12px}
-header{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:12px}
-h1{font-size:17px;margin:0;display:flex;gap:8px;align-items:center}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 Inter,ui-sans-serif,-apple-system,"Segoe UI",Roboto,sans-serif;padding:env(safe-area-inset-top,0px) 0 env(safe-area-inset-bottom,0px)}
+.app-shell{min-height:100vh;display:grid;grid-template-columns:224px minmax(0,1fr)}
+.sidebar{position:sticky;top:0;height:100vh;padding:18px 12px;background:var(--sidebar);border-right:1px solid var(--line);display:flex;flex-direction:column}
+.brand{height:44px;display:flex;align-items:center;gap:10px;padding:0 10px;font-weight:800;letter-spacing:.02em}.brand-mark{width:32px;height:32px;border-radius:8px;display:grid;place-items:center;background:var(--acc);color:#fff;font-size:14px}
+.nav{display:flex;flex-direction:column;gap:4px;margin-top:18px}.nav a{height:38px;border-radius:7px;padding:0 10px;display:flex;align-items:center;gap:10px;text-decoration:none;color:var(--mut);font-weight:650}.nav a.active{background:var(--panel2);color:var(--ink);box-shadow:inset 2px 0 var(--acc)}.nav a:hover{background:var(--panel2);color:var(--ink)}.nav-icon{width:18px;text-align:center;color:var(--mut)}
+.sidebar-foot{margin-top:auto;padding:10px;color:var(--mut);font-size:11px}.sidebar-foot strong{display:block;color:var(--ink);font-size:12px;margin-bottom:3px}
+.main{min-width:0}.wrap{max-width:none;margin:0;padding:16px 18px 24px}
+header{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-bottom:14px}
+h1{font-size:18px;margin:0;display:flex;gap:10px;align-items:center}
 .pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:99px;font-size:12px;font-weight:600;background:var(--soft);color:var(--mut)}
 .pill.t{background:#fef3c7;color:#92400e}.pill.l{background:#fee2e2;color:#991b1b}.pill.ok{color:var(--up)}.pill.bad{color:var(--down)}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--mut)}.ok .dot,.dot.ok{background:var(--up)}.bad .dot,.dot.bad{background:var(--down)}.dot.warn{background:var(--warn)}
@@ -40,9 +44,23 @@ button:hover{border-color:var(--acc)}button.kill{background:var(--down);color:#f
 label{display:block;font-size:12px;color:var(--mut);margin:8px 0 3px}input{font:inherit;width:100%;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink)}
 .banner{display:none;background:var(--down);color:#fff;padding:10px 14px;border-radius:10px;margin-bottom:12px;font-weight:600}
 svg text{fill:var(--mut);font-size:10px}.foot{color:var(--mut);font-size:11px;text-align:center;padding:14px 0}
+@media (max-width:980px){.app-shell{grid-template-columns:72px minmax(0,1fr)}.sidebar{padding:12px 8px}.brand{justify-content:center;padding:0}.brand>span:last-child,.nav a span:last-child,.sidebar-foot{display:none}.nav a{justify-content:center;padding:0}.nav a.active{box-shadow:inset 0 -2px var(--acc)}}
+@media (max-width:760px){.app-shell{display:block}.sidebar{position:sticky;z-index:20;height:56px;width:100%;padding:7px 10px;border-right:0;border-bottom:1px solid var(--line);flex-direction:row;align-items:center}.brand{height:42px}.nav{margin:0 0 0 8px;flex-direction:row}.nav a{height:42px;width:42px}.nav a.active{box-shadow:inset 0 -2px var(--acc)}.wrap{padding:12px}.main{min-height:calc(100vh - 56px)}header{align-items:flex-start}}
 </style>
 </head>
 <body>
+<div class="app-shell">
+<aside class="sidebar">
+  <div class="brand"><span class="brand-mark">FTA</span><span>Trading Agent</span></div>
+  <nav class="nav" aria-label="Main navigation">
+    <a class="active" href="/"><span class="nav-icon">▦</span><span>Dashboard</span></a>
+    <a href="/inputs"><span class="nav-icon">⚙</span><span>Trade setup</span></a>
+    <a href="#positions"><span class="nav-icon">◫</span><span>Positions</span></a>
+    <a href="#activity"><span class="nav-icon">≡</span><span>Activity</span></a>
+  </nav>
+  <div class="sidebar-foot"><strong id="sidebarMode">TESTNET</strong><span>Exchange: Binance USD-M</span></div>
+</aside>
+<main class="main">
 <div class="wrap">
 <div class="banner" id="banner">KILL SWITCH ACTIVE: new entries blocked, positions being flattened.</div>
 <header>
@@ -55,6 +73,7 @@ svg text{fill:var(--mut);font-size:10px}.foot{color:var(--mut);font-size:11px;te
     <button id="theme" class="sm" title="Toggle theme">◐</button>
     <button id="runStart" class="sm">Start runner</button>
     <button id="runStop" class="sm">Stop runner</button>
+    <button id="resetKill" class="sm">Reset kill/halt</button>
     <button id="kill" class="kill">Kill switch</button>
   </div>
 </header>
@@ -65,14 +84,14 @@ svg text{fill:var(--mut);font-size:10px}.foot{color:var(--mut);font-size:11px;te
   <div class="card k s3"><h2>Performance</h2><div class="big" id="wr">–</div><div class="sub" id="perf"></div></div>
   <div class="card k s3"><h2>Agent cost vs P&amp;L</h2><div class="big" id="cost">–</div><div class="sub" id="costs"></div></div>
 
-  <div class="card s12"><h2>Running process</h2><div class="pipe" id="pipe"></div><div class="sub" style="margin-top:8px" id="pipes"></div></div>
+  <div class="card s12"><h2>Running process</h2><div class="pipe" id="pipe"></div><div class="sub" style="margin-top:8px" id="pipes"></div><div class="sub" style="margin-top:6px" id="datastatus">Data readiness appears when the runner starts.</div></div>
 
   <div class="card s8"><h2>Equity curve (realised, after costs)</h2><div id="chart"></div></div>
   <div class="card s4"><h2>Risk &amp; protection</h2><div id="risk"></div></div>
 
-  <div class="card s12"><h2>Open positions</h2><div class="tw"><table><thead><tr><th>Symbol</th><th>Side</th><th>Entry</th><th>Mark</th><th>Stop</th><th>Target</th><th>Stop → Target</th><th>uPnL</th><th>R</th><th>Skill</th></tr></thead><tbody id="pos"></tbody></table></div></div>
+  <div class="card s12" id="positions"><h2>Open positions</h2><div class="tw"><table><thead><tr><th>Symbol</th><th>Side</th><th>Entry</th><th>Mark</th><th>Stop</th><th>Target</th><th>Stop → Target</th><th>uPnL</th><th>R</th><th>Skill</th></tr></thead><tbody id="pos"></tbody></table></div></div>
 
-  <div class="card s7"><h2>Agent activity</h2><div class="feed" id="feed"></div></div>
+  <div class="card s7" id="activity"><h2>Agent activity</h2><div class="feed" id="feed"></div></div>
   <div class="card s5"><h2>Skills</h2><div id="skills"></div></div>
 
   <div class="card s6"><h2>Setup preview (20× isolated)</h2>
@@ -89,6 +108,8 @@ svg text{fill:var(--mut);font-size:10px}.foot{color:var(--mut);font-size:11px;te
 </div>
 <div class="foot">Testnet first · Exchange-side stops are the safety net · Not financial advice</div>
 </div>
+</main>
+</div>
 <script>
 (function(){
 "use strict";
@@ -97,7 +118,7 @@ function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,function(c){retur
 function n(v,d){v=Number(v);return isFinite(v)?v.toLocaleString(undefined,{minimumFractionDigits:d==null?2:d,maximumFractionDigits:d==null?2:d}):"–"}
 function sg(v,d){return(v>=0?"+":"−")+"$"+n(Math.abs(v),d)}
 var API=(new URLSearchParams(location.search).get("api"))||"";   // "" = same origin (served by ui_server.py)
-var S={mode:"TESTNET",live:false,killed:false,capital:1000,maxPos:2,dailyLimit:25,eq:[],pos:[],feed:[],skills:[],alerts:[],runner:{running:false,ws_connected:null,data_healthy:null,last_action:null,last_reason:null},
+var S={mode:"TESTNET",live:false,connected:false,killed:false,capital:1000,maxPos:2,dailyLimit:25,marginFraction:.3,eq:[],pos:[],feed:[],skills:[],alerts:[],runner:{running:false,ws_connected:null,data_healthy:null,last_action:null,last_reason:null},
   risk:{margin:0,marginMax:300,streak:0,audit:"all protected",auditAge:2},stats:{trades:0,win:0},cost:{spent:0,pnl:0},
   pipe:{data:"on",situation:"on",skill:"on",rules:"on",agent:"idle",risk:"on",exec:"on",monitor:"on"},pipeNote:"waiting for next 1m close"};
 
@@ -126,9 +147,24 @@ function tickDemo(){
 function render(){
   var cum=S.eq.length?S.eq[S.eq.length-1][1]:0,start=S.eq.length?S.eq[0][1]:0;
   var today=S.todayPnl!=null?S.todayPnl:cum-(S.eq.length>24?S.eq[S.eq.length-24][1]:start);
-  $("mode").textContent=S.live?"LIVE":"TESTNET";$("mode").className="pill "+(S.live?"l":"t");
-  var r=S.runner||{}; var rtxt=r.running?(r.ws_connected?"Runner live (WS)":"Runner live (REST)"): "Runner stopped";
-  $("runt").textContent=rtxt; $("runpill").className="pill "+(r.running?(r.ws_connected?"ok":"t"):""); $("rund").className="dot "+(r.running?"ok":"");
+  var modeText=S.live?(S.connected?"LIVE":"LIVE · DISCONNECTED"):"TESTNET";
+  $("mode").textContent=modeText;$("mode").className="pill "+((S.live&&S.connected)?"l":(S.live?"bad":"t"));
+  if($("sidebarMode"))$("sidebarMode").textContent=modeText;
+  var r=S.runner||{}, dataStatuses=Object.values(r.data_status||{}), dataReady=!!r.running&&dataStatuses.length>0&&dataStatuses.every(function(d){return d.ready});
+  var rtxt=!r.running?"Runner stopped":(dataReady?"Runner running · data ready":"Runner active · preparing data");
+  $("runt").textContent=rtxt; $("runpill").className="pill "+(dataReady?"ok":(r.running?"t":"")); $("rund").className="dot "+(dataReady?"ok":(r.running?"warn":""));
+  var historyLabel=function(d){
+    var hp=d.history_progress||{};
+    if(!d.history_target_days)return"history starting";
+    if(d.history_ready)return d.history_target_days+"d history ready";
+    if(hp.phase==="rest"){
+      var pct=hp.end_ms>hp.start_ms?Math.max(0,Math.min(100,Math.floor(100*(hp.cursor_ms-hp.start_ms)/(hp.end_ms-hp.start_ms)))):null;
+      return d.history_target_days+"d history REST "+(pct===null?"":pct+"% · ")+"+"+(hp.fetched||0);
+    }
+    return d.history_target_days+"d history "+(hp.phase?hp.phase+(hp.file?" "+hp.file:""):((d.history_candles||0)+"/"+(d.history_target_candles||0)));
+  };
+  var dataLines=dataStatuses.map(function(d){return(d.symbol||"Symbol")+" · "+(d.ready?"ready":"waiting: "+(d.reason||"preparing"))+" · "+historyLabel(d)+" · 1m "+(d.candles_loaded||0)+"/"+(d.candles_required||0)+" · frames "+((d.frames_ready||[]).join(",")||"none")+" · REST +"+(d.historical_rest_fetched||0)+" · WS "+(d.ws_healthy?"fresh":"waiting")});
+  $("datastatus").textContent=dataLines.join(" | ")||(r.running?"Preparing historical candles and waiting for WebSocket…":"Start the runner to build historical 1m candles, closed timeframe frames and indicator snapshots.");
   $("eq").textContent="$"+n(S.capital+cum);$("eqs").textContent="Start $"+n(S.capital,0)+" · realised "+sg(cum);
   $("pnl").textContent=sg(today);$("pnl").className="big "+(today>=0?"up":"down");
   var used=Math.max(0,-today)/S.dailyLimit*100;$("dl").style.width=Math.min(100,used)+"%";$("dls").textContent="Daily loss limit $"+n(S.dailyLimit,0)+" · used "+n(used,0)+"%";
@@ -161,17 +197,18 @@ function render(){
   preview();
 }
 function preview(){var c=+$("i_cap").value||0,m=+$("i_mar").value||0,s=+$("i_sl").value||0,r=+$("i_rk").value||0;
-  $("prev").innerHTML="Notional per trade at 20× = <b>$"+n(m*20,0)+"</b> · loss at the stop = "+n(s*20,1)+"% of margin (≈ $"+n(m*s/100*20)+" if sized to the cap) · risk budget $"+n(c*r/100)+" per trade"+(m>c*0.3?" · <b class='down'>margin exceeds 30% of capital</b>":"")}
+  var cap=c*S.marginFraction;
+  $("prev").innerHTML="Notional per trade at 20× = <b>$"+n(m*20,0)+"</b> · loss at the stop = "+n(s*20,1)+"% of margin (≈ $"+n(m*s/100*20)+" if sized to the cap) · risk budget $"+n(c*r/100)+" per trade"+(m>cap?" · <b class='down'>margin exceeds "+n(S.marginFraction*100,0)+"% of capital</b>":"")}
 ["i_cap","i_mar","i_sl","i_rk"].forEach(function(i){$(i).addEventListener("input",preview)});
 
 /* ---------- backend (ui_server.py) with demo fallback ---------- */
 function get(p){return fetch(API+p,{headers:{accept:"application/json"}}).then(function(r){if(!r.ok)throw 0;return r.json()})}
 function post(p){return fetch(API+p,{method:"POST"}).then(function(r){if(!r.ok)throw 0;return r.json()})}
-function setConn(ok){S.live=S.live;$("conn").className="pill "+(ok?"ok":"");$("connt").textContent=ok?"Connected":"Demo data"}
+function setConn(ok,label){S.connected=!!ok;$("conn").className="pill "+(ok?"ok":"");$("connt").textContent=label||(ok?"Broker connected":"Offline mode")}
 var connected=false;
 function poll(){
   Promise.all([get("/api/pnl"),get("/api/positions"),get("/api/cost"),get("/api/skills"),get("/api/alerts")]).then(function(r){
-    connected=true;setConn(true);var pnl=r[0];S.todayPnl=pnl.realized_pnl_today;S.killed=!!pnl.kill_switch;
+    connected=true;var pnl=r[0];S.todayPnl=pnl.realized_pnl_today;S.killed=!!pnl.kill_switch;
     S.pos=(r[1]||[]).map(function(p){return{symbol:p.symbol||"?",side:p.side||"long",entry:p.entry||0,mark:p.mark||p.entry||0,stop:p.stop||0,target:p.target||0,qty:p.qty||0,skill:p.skill||""}});
     S.cost={spent:r[2].spent_usd!=null?r[2].spent_usd:(r[2].spent||0),pnl:r[2].realized_net_pnl_usd!=null?r[2].realized_net_pnl_usd:(r[2].pnl||0)};
     S.skills=(r[3]||[]).map(function(s){var m=s.metrics||{};return{id:s.id,version:s.version,status:s.status,n:m.n_trades,exp:m.expectancy_after_costs}});
@@ -179,9 +216,11 @@ function poll(){
     // optional endpoints (add to ui_server.py; see brief): status, equity, decisions
     get("/api/equity").then(function(e){S.eq=e}).catch(function(){});
     get("/api/decisions").then(function(d){S.feed=d}).catch(function(){});
-    get("/api/status").then(function(s){S.live=(s.mode?s.mode!=="TESTNET":!!s.live);S.pipe=s.pipeline||S.pipe;S.pipeNote=s.note||"";S.risk=Object.assign(S.risk,s.risk||{});S.stats=s.stats||S.stats;S.capital=s.capital||S.capital;S.dailyLimit=s.daily_loss_limit||S.dailyLimit;S.maxPos=s.max_positions||S.maxPos}).catch(function(){});
+    get("/api/status").then(function(s){S.live=(s.mode?s.mode!=="TESTNET":!!s.live);setConn(!!s.connected,s.connected?"Application wired":"Offline mode");S.pipe=s.pipeline||S.pipe;S.pipeNote=s.note||"";S.risk=Object.assign(S.risk,s.risk||{});S.stats=s.stats||S.stats;S.capital=s.capital||S.capital;S.dailyLimit=s.daily_loss_limit||S.dailyLimit;S.maxPos=s.max_positions||S.maxPos;S.marginFraction=(typeof s.margin_fraction==="number"?s.margin_fraction:S.marginFraction);
+      if(!S.previewLoaded&&s.config){S.previewLoaded=true;$("i_cap").value=s.config.total_capital;$("i_mar").value=s.config.margin_per_trade;$("i_sl").value=n(s.config.ui_stop_pct*100,2).replace(/,/g,"");$("i_rk").value=n(s.config.risk_per_trade_pct*100,2).replace(/,/g,"")}
+      render()}).catch(function(){});
     get("/api/runner/status").then(function(r){S.runner=r||S.runner}).catch(function(){});
-  }).catch(function(){connected=false;setConn(false);tickDemo()}).then(render);
+  }).catch(function(){connected=false;setConn(false)}).then(render);
 }
 document.addEventListener("click",function(e){var b=e.target.closest("button[data-a]");if(!b)return;var id=b.dataset.id,a=b.dataset.a;
   var path=a==="promote"?"/api/skills/"+encodeURIComponent(id)+"/promote?version="+b.dataset.v+"&human_confirmed=true":"/api/skills/"+encodeURIComponent(id)+"/rollback";
@@ -192,12 +231,17 @@ $("runStop").addEventListener("click",function(){if(!connected){feed("info","dem
 var armed=0,kt;$("kill").addEventListener("click",function(){var b=$("kill");
   if(!armed){armed=1;b.textContent="Press again to CONFIRM";kt=setTimeout(function(){armed=0;b.textContent="Kill switch"},5000);return}
   clearTimeout(kt);armed=0;b.textContent="Kill switch";S.killed=true;alert("kill_switch","kill switch activated by operator");
-  if(connected)post("/api/kill_switch").catch(function(){});S.pos=connected?S.pos:[];render()});
+  if(connected)post("/api/kill_switch").then(function(){poll()}).catch(function(){alert("warn","Kill switch request failed")});S.pos=connected?S.pos:[];render()});
+$("resetKill").addEventListener("click",function(){
+  if(!confirm("Reset runtime kill/halt state? This does NOT reset daily loss or cooldown counters.")) return;
+  if(!connected){alert("warn","Reset requires a connected backend");render();return}
+  post("/api/kill_switch/reset").then(function(){feed("ok","Kill/halt state reset","");S.killed=false;render();poll()}).catch(function(){alert("warn","Kill/halt reset failed")});
+});
 $("val").addEventListener("click",function(){if(!connected){$("valr").textContent="Demo mode: connect the backend to validate.";return}
   post("/api/validate").then(function(r){$("valr").textContent=(r.problems&&r.problems.length)?r.problems.join("; "):"No problems found."}).catch(function(){$("valr").textContent="Validation request failed."})});
 $("theme").addEventListener("click",function(){var r=document.documentElement,d=r.dataset.theme==="dark"||(!r.dataset.theme&&matchMedia("(prefers-color-scheme:dark)").matches);r.dataset.theme=d?"light":"dark"});
 setInterval(function(){$("clock").textContent=new Date().toISOString().slice(11,19)+" UTC"},1000);
-seedDemo();render();poll();setInterval(poll,3000);
+render();poll();setInterval(poll,3000);
 })();
 </script>
 </body>

@@ -13,3 +13,56 @@ def test_gui_web_offline_all_endpoints():
     assert isinstance(c.get("/api/alerts").json(), list)
     assert c.get("/api/pnl").json()["note"].startswith("offline")
     k = c.post("/api/kill_switch"); assert k.status_code == 200 and k.json()["ok"]
+
+
+def test_runner_start_requires_startup_check_success():
+    class StartupStub:
+        def startup_checks(self):
+            return {"ok": False, "problems": ["missing exchange confirmation"],
+                    "reconciliation_issues": ["stale position"]}
+
+    from fta.config import Config
+    from fta.gui import create_gui_app
+    c = TestClient(create_gui_app(app=StartupStub(), cfg=Config(), skills_root="skills",
+                                  memory_db=":memory:", config_path=":memory:"))
+    r = c.post("/api/runner/start")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is False and body["reason"] == "startup_failed"
+    assert "missing exchange confirmation" in body["problems"]
+
+
+def test_runner_data_readiness_requires_recent_healthy_candles_and_ws():
+    from types import SimpleNamespace
+    from fta.config import Config
+    from fta.gui import _runner_data_readiness
+
+    class Book:
+        need = 200
+        healthy = True
+        def snapshot_1m(self):
+            return [SimpleNamespace(t=934) for _ in range(self.need)]
+        def data_healthy(self):
+            return self.healthy
+
+    frames = {tf: object() for tf in ("1m", "5m", "15m", "1h", "4h", "1w")}
+    ws = SimpleNamespace(connected=True, last_msg_ts=999)
+    book = Book()
+    result = _runner_data_readiness(book, ws, frames, blocking_gaps=False,
+                                    cfg=Config(), history_ready=True, now=1000)
+    assert result["ready"] and result["latest_candle_age_s"] == 6
+    assert result["candles_loaded"] == result["candles_required"] == 200
+    result = _runner_data_readiness(book, ws, frames, blocking_gaps=False,
+                                    cfg=Config(), history_ready=False, now=1000)
+    assert not result["ready"] and result["reason"] == "historical_data_incomplete"
+
+    ws.connected = False
+    result = _runner_data_readiness(book, ws, frames, blocking_gaps=False,
+                                    cfg=Config(), history_ready=True, now=1000)
+    assert not result["ready"] and result["reason"] == "waiting_for_ws"
+
+    ws.connected = True
+    book.healthy = False
+    result = _runner_data_readiness(book, ws, frames, blocking_gaps=False,
+                                    cfg=Config(), history_ready=True, now=1000)
+    assert not result["ready"] and result["reason"] == "unhealthy_candles"

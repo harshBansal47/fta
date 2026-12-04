@@ -2,7 +2,8 @@ import os, time
 from fta.indicators import Candle
 from fta.data import CandleStore, CandleBook
 from fta.data.store import sync_closed_1m
-from fta.data.rest import rest_fetch_range_resumable, _parse_binance_kline_csv
+from fta.data.rest import (rest_fetch_range_resumable, build_history_from_bulk_then_rest,
+                           _parse_binance_kline_csv)
 
 BASE_MS = 60_000
 NOW = 1_800_000_000_000
@@ -41,6 +42,50 @@ def test_chunking_and_resumability(tmp_path):
         assert len(rows2) == 2500
         assert r2["fetched"] == 0
         assert store.duplicates(SYM) == 0
+    finally:
+        store.close()
+
+
+def test_rest_stops_after_empty_page_instead_of_scanning_minute_by_minute(tmp_path):
+    class EmptyBroker:
+        calls = 0
+        def rest_klines(self, symbol, **kwargs):
+            self.calls += 1
+            return []
+
+    broker = EmptyBroker()
+    store = CandleStore(path=str(tmp_path/"c.db"))
+    try:
+        result = rest_fetch_range_resumable(
+            broker, store, SYM, NOW-1000*BASE_MS, NOW, pause_s=0, resume_existing=False)
+        assert result["requests"] == broker.calls == 1
+        assert result["fetched"] == 0
+    finally:
+        store.close()
+
+
+def test_history_builder_repairs_long_rest_gap_and_reports_complete_history(tmp_path):
+    store = CandleStore(path=str(tmp_path/"c.db"))
+    try:
+        source = {
+            t: mk(t*1000)
+            for t in range((NOW-2*24*60*BASE_MS)//1000, NOW//1000, 60)
+        }
+        gap_start = NOW - 100*BASE_MS
+        gap_end = gap_start + 30*BASE_MS
+        store.write_many(
+            [c for t, c in source.items() if not gap_start <= t*1000 < gap_end],
+            SYM, interval="1m", source="rest")
+        broker = FakeBroker(source)
+
+        result = build_history_from_bulk_then_rest(
+            broker, store, SYM, days=2, now_ms=NOW, pause_s=0)
+
+        assert result["history_ready"]
+        assert result["history_candles"] == result["history_target_candles"] == 2*24*60
+        assert result["missing_after"] == result["filled_after"] == 0
+        assert result["gap_rest"] and result["gap_rest"][0]["fetched"] == 30
+        assert len(store.fetch_range(SYM, gap_start, gap_end)) == 30
     finally:
         store.close()
 
@@ -107,6 +152,24 @@ def test_resampling_complete_buckets_only(tmp_path):
         assert all(int(c.t)*1000 != bad_bucket for c in m5)
         # other complete buckets exist
         assert len(m5) >= 10
+    finally:
+        store.close()
+
+
+def test_rest_replaces_filled_candle_and_derived_frame_excludes_fill(tmp_path):
+    store = CandleStore(path=str(tmp_path/"c.db"))
+    try:
+        rows = [mk(i*BASE_MS) for i in range(5)]
+        rows[2].is_filled = True
+        store.write_many(rows, SYM, source="rest")
+        assert store.has_open_time(SYM, 2*BASE_MS, include_filled=True)
+        assert not store.has_open_time(SYM, 2*BASE_MS, include_filled=False)
+        assert store.derive_tf(SYM, "5m", 0, 5*BASE_MS) == []
+
+        store.write_many([mk(2*BASE_MS)], SYM, source="rest")
+        store.flush()
+        assert store.filled_count(SYM, 0, 5*BASE_MS) == 0
+        assert len(store.derive_tf(SYM, "5m", 0, 5*BASE_MS)) == 1
     finally:
         store.close()
 

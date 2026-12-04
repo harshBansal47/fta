@@ -21,8 +21,11 @@ from fta.indicators import Candle, compute_frame, WARMUP
 
 BASE_MS = 60_000
 BASE_S = 60
-TF_SECONDS = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600, "4h": 14400, "1d": 86400}
-DERIVED_TFS = ("5m", "15m", "1h", "4h", "1d")
+TF_SECONDS = {"1m": 60, "5m": 300, "15m": 900, "30m": 1800,
+              "1h": 3600, "4h": 14400, "1d": 86400, "1w": 604800}
+DERIVED_TFS = ("5m", "15m", "30m", "1h", "4h", "1d", "1w")
+WEEKLY_FRAME_WARMUP = 45
+HISTORY_DAYS = 365
 
 CANDLE_SCHEMA = pa.schema([
     ("symbol", pa.string()), ("interval", pa.string()), ("open_time", pa.int64()),
@@ -60,6 +63,14 @@ def _now_ms() -> int:
 def _canon_ot(t) -> int:
     ot = int(t) * 1000 if int(t) < 10**12 else int(t)
     return (ot // BASE_MS) * BASE_MS
+
+
+def _bucket_start_ms(open_ms: int, tf: str) -> int:
+    bucket_ms = TF_SECONDS[tf] * 1000
+    if tf == "1w":
+        monday_offset_ms = 3 * 24 * 60 * 60 * 1000
+        return ((open_ms + monday_offset_ms) // bucket_ms) * bucket_ms - monday_offset_ms
+    return (open_ms // bucket_ms) * bucket_ms
 
 
 def _canon_row(symbol: str, interval: str, c: Candle, source: str, ingested_at: Optional[int] = None) -> dict:
@@ -208,6 +219,8 @@ class CandleStore:
                 existing[ot] = row
                 continue
             if _same_values(old, row):
+                if old.get("is_filled") and not row.get("is_filled"):
+                    existing[ot] = row
                 continue
             # conflict: REST authoritative
             rest_vals = str([row[k] for k in ["o","h","l","c","v","quote_volume","trades","taker_buy_base"]]) if row.get("source") == "rest" else str([old[k] for k in ["o","h","l","c","v","quote_volume","trades","taker_buy_base"]])
@@ -252,14 +265,19 @@ class CandleStore:
         except Exception:
             return None
 
-    def has_open_time(self, symbol: str, open_time: int, interval: str = "1m") -> bool:
+    def has_open_time(self, symbol: str, open_time: int, interval: str = "1m", *,
+                      include_filled: bool = True) -> bool:
         ot = int(open_time)
         p = self._partition_path(symbol, interval, ot)
         if not os.path.exists(p):
             return False
         try:
-            table = pq.read_table(p, columns=["open_time"])
-            return ot in set(table.column("open_time").to_pylist())
+            columns = ["open_time", "is_filled"] if not include_filled else ["open_time"]
+            table = pq.read_table(p, columns=columns)
+            for row in table.to_pylist():
+                if int(row["open_time"]) == ot:
+                    return include_filled or not bool(row.get("is_filled", False))
+            return False
         except Exception:
             return False
 
@@ -445,10 +463,11 @@ class CandleStore:
             return self.fetch_range(symbol, start_ms, end_ms, "1m")
         sec = TF_SECONDS[tf]
         bucket_ms = sec * 1000
-        base = self.fetch_range(symbol, start_ms, end_ms, "1m")
+        base = [c for c in self.fetch_range(symbol, start_ms, end_ms, "1m")
+                if not bool(getattr(c, "is_filled", False))]
         by_bucket: Dict[int, List[Candle]] = {}
         for c in base:
-            b = (int(c.t) * 1000 // bucket_ms) * bucket_ms
+            b = _bucket_start_ms(int(c.t) * 1000, tf)
             by_bucket.setdefault(b, []).append(c)
         out = []
         for b in sorted(by_bucket):
@@ -487,6 +506,7 @@ class CandleBook:
         self.healthy = False
         self.last_open_time_ms: Optional[int] = None
         self.confirmed_holes: set = set()
+        self._history_frame_cache = {}
 
     def hydrate(self, end_ms: Optional[int] = None) -> None:
         end_ms = int(end_ms or _now_ms())
@@ -578,7 +598,7 @@ class CandleBook:
         bucket_ms = sec * 1000
         by_bucket: Dict[int, List[Candle]] = {}
         for c in m1:
-            b = (int(c.t) * 1000 // bucket_ms) * bucket_ms
+            b = _bucket_start_ms(int(c.t) * 1000, tf)
             by_bucket.setdefault(b, []).append(c)
         out = []
         if not by_bucket:
@@ -597,19 +617,42 @@ class CandleBook:
             out.append(Candle(t=b // 1000, o=members[0].o, h=max(m.h for m in members), l=min(m.l for m in members), c=members[-1].c, v=sum(m.v for m in members)))
         return out
 
-    def frames(self, warmup: Optional[int] = None) -> Dict[str, object]:
+    def frames_with_status(self, warmup: Optional[int] = None, *,
+                           history_start_ms: Optional[int] = None,
+                           history_end_ms: Optional[int] = None) -> tuple[Dict[str, object], dict]:
         with self._lock:
             m1 = list(self._m1)
         warm = warmup or self.warmup
-        frames = {}
+        frames = {}; status = {}
         for tf in TF_SECONDS.keys():
-            if len(m1) < (warm + 5) * (TF_SECONDS[tf] // 60):
+            tf_warmup = WEEKLY_FRAME_WARMUP if tf == "1w" else warm
+            history_frame = tf in ("1d", "1w") and history_start_ms is not None
+            if history_frame:
+                end_ms = int(history_end_ms or
+                             ((int(m1[-1].t) + 1) * 1000 if m1 else _now_ms()))
+                cache_key = (tf, int(history_start_ms), end_ms // (TF_SECONDS[tf] * 1000))
+                cached = self._history_frame_cache.get(tf)
+                if cached and cached["key"] == cache_key:
+                    series = cached["series"]
+                else:
+                    series = self.store.derive_tf(self.symbol, tf, int(history_start_ms), end_ms)
+                    self._history_frame_cache[tf] = {"key": cache_key, "series": series}
+            else:
+                if len(m1) < (tf_warmup + 5) * (TF_SECONDS[tf] // 60):
+                    continue
+                series = self._derive_strict(m1, tf)
+            if len(series) < tf_warmup + 5:
                 continue            # cannot warm up from this much history; do not waste time deriving it
-            series = self._derive_strict(m1, tf)
-            fr = compute_frame(series, swing_lookback=10, warmup=warm)
+            fr = compute_frame(series, swing_lookback=10, warmup=tf_warmup)
             if fr is not None:
                 frames[tf] = fr
-        return frames
+                last_open_ms = int(series[-1].t) * 1000
+                status[tf] = {"candles": len(series), "last_open_time_ms": last_open_ms,
+                              "last_close_time_ms": last_open_ms + TF_SECONDS[tf] * 1000}
+        return frames, status
+
+    def frames(self, warmup: Optional[int] = None) -> Dict[str, object]:
+        return self.frames_with_status(warmup)[0]
 
     def data_healthy(self) -> bool:
         with self._lock:
@@ -775,5 +818,3 @@ def backfill_range(broker, store: CandleStore, book: CandleBook, symbol: str, st
             break
         cursor = nxt
     return got
-
-

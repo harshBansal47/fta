@@ -38,6 +38,58 @@ def _jsonable(o):
     return o
 
 
+def _runner_data_readiness(book, ws, frames, *, blocking_gaps: bool, cfg: Config,
+                           history_ready: bool = False,
+                           now: Optional[float] = None) -> dict:
+    """Fail closed unless one-year history, recent candles, required frames and a fresh WS are available."""
+    now = time.time() if now is None else float(now)
+    candles = book.snapshot_1m()
+    latest_open_ms = int(candles[-1].t) * 1000 if candles else None
+    latest_close_ts = latest_open_ms / 1000.0 + 60 if latest_open_ms is not None else None
+    age_s = now - latest_close_ts if latest_close_ts is not None else None
+    stale = age_s is None or age_s < -2 or age_s > cfg.max_data_age_s
+    ws_last_msg = float(getattr(ws, "last_msg_ts", 0.0) or 0.0)
+    ws_age_s = now - ws_last_msg if ws_last_msg else None
+    ws_healthy = bool(getattr(ws, "connected", False) and ws_age_s is not None and
+                      -2 <= ws_age_s <= cfg.ws_max_reconnect_gap_s)
+    enough_history = len(candles) >= int(getattr(book, "need", 0) or 0)
+    contiguous = bool(book.data_healthy())
+    required_frames = {"1m", "5m", "15m", "1h", "4h", "1w"}
+    missing_frames = sorted(required_frames - set(frames))
+
+    reason = None
+    if not enough_history:
+        reason = "insufficient_history"
+    elif not history_ready:
+        reason = "historical_data_incomplete"
+    elif blocking_gaps or not contiguous:
+        reason = "blocking_gaps" if blocking_gaps else "unhealthy_candles"
+    elif missing_frames:
+        reason = "insufficient_frames"
+    elif stale:
+        reason = "stale_data"
+    elif not ws_healthy:
+        reason = "waiting_for_ws"
+
+    return {
+        "ready": reason is None,
+        "reason": reason,
+        "candles_loaded": len(candles),
+        "candles_required": int(getattr(book, "need", 0) or 0),
+        "data_healthy": contiguous,
+        "history_ready": bool(history_ready),
+        "blocking_gaps": bool(blocking_gaps),
+        "latest_candle_open_time_ms": latest_open_ms,
+        "latest_candle_close_time_ms": int(latest_close_ts * 1000) if latest_close_ts is not None else None,
+        "latest_candle_age_s": round(age_s, 3) if age_s is not None else None,
+        "frames_ready": sorted(set(frames)),
+        "missing_frames": missing_frames,
+        "ws_connected": bool(getattr(ws, "connected", False)),
+        "ws_last_message_age_s": round(ws_age_s, 3) if ws_age_s is not None else None,
+        "ws_healthy": ws_healthy,
+    }
+
+
 def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                    skills_root: str = "skills", memory_db: str = ":memory:",
                    config_path: Optional[str] = None,
@@ -65,7 +117,8 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
 
     # ---------- optional background runner (online GUI) ----------
     runner_state = {"running": False, "started_ts": None, "last_tick_ts": None, "last_action": None,
-                    "last_reason": None, "ticks": 0, "errors": [], "symbols": [], "data_healthy": None, "ws_connected": None}
+                    "last_reason": None, "ticks": 0, "errors": [], "symbols": [], "data_healthy": None, "ws_connected": None,
+                    "data_status": {}}
     _runner_stop = threading.Event()
     _runner_thread = {"t": None}
     _runner_lock = threading.Lock()
@@ -74,48 +127,57 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
         with _runner_lock:
             return dict(runner_state)
 
-    def _build_ctx(broker, symbol, cfg):
+    def _build_ctx(broker, symbol, cfg, *, ws_healthy: bool, no_gaps: bool, last_candle_close_ts: float):
         from fta.rules import MarketCtx
-        spread_pct = 0.0
         try:
             bt = broker.book_ticker(symbol)
-            spread_pct = float(bt.get("spread_pct") or 0.0)
-        except Exception:  # noqa: BLE001
-            pass
-        funding = 0.0; secs_to_funding = 99999
+            spread_pct = float(bt["spread_pct"])
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(f"book ticker unavailable for {symbol}: {e}") from e
         try:
             fr = broker.funding(symbol)
-            funding = float(fr.get("funding_rate") or 0.0)
-            nft = float(fr.get("next_funding_time_ms") or 0.0)
+            funding = float(fr["funding_rate"])
+            nft = float(fr["next_funding_time_ms"])
             if nft > 1e12: nft = nft/1000.0
-            secs_to_funding = max(0.0, nft - time.time()) if nft else 99999
-        except Exception:  # noqa: BLE001
-            pass
-        book_depth = 1e9
+            mark_price = float(fr["mark_price"])
+            secs_to_funding = max(0.0, nft - time.time())
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(f"funding data unavailable for {symbol}: {e}") from e
+        if not math.isfinite(funding) or not math.isfinite(nft) or nft <= 0 or not math.isfinite(mark_price) or mark_price <= 0:
+            raise RuntimeError(f"funding snapshot invalid for {symbol}")
         try:
-            book_depth = float(broker.order_book_depth_usd(symbol, levels=5) or 0.0)
-            if book_depth <= 0:
-                book_depth = 1e9
-        except Exception:  # noqa: BLE001
-            pass
-        return MarketCtx(now=time.time(), last_candle_close_ts=time.time()-1, spread_pct=spread_pct,
+            book_depth = float(broker.order_book_depth_usd(symbol, levels=5))
+            if not math.isfinite(book_depth) or book_depth <= 0:
+                raise ValueError(f"invalid order-book depth: {book_depth}")
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(f"order-book depth unavailable for {symbol}: {e}") from e
+        if not math.isfinite(spread_pct) or spread_pct < 0:
+            raise RuntimeError(f"invalid book spread for {symbol}: {spread_pct}")
+        return MarketCtx(now=time.time(), last_candle_close_ts=last_candle_close_ts, spread_pct=spread_pct,
                          funding_rate=funding, secs_to_funding=secs_to_funding, book_depth_usd=book_depth,
-                         ws_healthy=True, no_gaps=True)
+                         ws_healthy=ws_healthy, no_gaps=no_gaps)
 
     def _sync_candles(broker, store, book, symbol, cfg):
         """REST backfill into the canonical store; update the in-memory book. Closed 1m only."""
         from fta.data.rest import sync_closed_1m
-        sync_closed_1m(broker, store, book, symbol)
-        return book
+        return sync_closed_1m(broker, store, book, symbol)
 
     def _runner_loop():
         from fta.runner import Runner
         from fta.alerts import Alerts
         from fta.data import CandleStore, CandleBook
+        from fta.data.store import HISTORY_DAYS
         runner = None
         try:
             mode = "live_tiny" if not cfg.testnet else "testnet_rules_only"
-            runner = Runner(cfg, app.execution, agent=None, registry=_skills_app_registry(), mode=mode, alerts=Alerts(sink=lambda k,m: alerts.append({"t": int(time.time()*1000), "kind": k, "message": m})))
+            runner = Runner(cfg, app.execution,
+                            risk=getattr(app, "risk", None),
+                            agent=None,
+                            registry=_skills_app_registry(),
+                            budget=getattr(app, "budget", None),
+                            memory=mem,
+                            mode=mode,
+                            alerts=Alerts(sink=lambda k,m: alerts.append({"t": int(time.time()*1000), "kind": k, "message": m})))
         except Exception as e:  # noqa: BLE001
             with _runner_lock:
                 runner_state["errors"] = (runner_state["errors"] + [str(e)])[-10:]
@@ -124,6 +186,8 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
         store = CandleStore(path=os.path.join(os.getcwd(), "data", "testnet" if cfg.testnet else "live", "candles.db"))   # never mix environments
         books = {}
         streams = {}
+        initial_backfills = {}
+        history_retry_after = {}
         try:
             while not _runner_stop.is_set():
                 try:
@@ -138,7 +202,49 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                         if book is None:
                             book = CandleBook(store, sym, warmup=getattr(cfg, "warmup_candles", 100))
                             books[sym] = book
-                            _sync_candles(broker, store, book, sym, cfg)  # REST historical backfill
+                        if time.time() >= history_retry_after.get(sym, 0):
+                            history_stats = initial_backfills.get(sym)
+                            if history_stats is None or not history_stats.get("history_ready", False):
+                                history_retry_after[sym] = time.time() + 300
+
+                                def history_progress(detail, symbol=sym):
+                                    with _runner_lock:
+                                        runner_state["data_status"][symbol] = {
+                                            "symbol": symbol,
+                                            "ready": False,
+                                            "reason": "loading_historical_data",
+                                            "phase": "preparing_history",
+                                            "history_ready": False,
+                                            "history_target_days": HISTORY_DAYS,
+                                            "history_target_candles": HISTORY_DAYS * 24 * 60,
+                                            "history_progress": detail,
+                                        }
+
+                                with _runner_lock:
+                                    runner_state["data_status"][sym] = {
+                                        "symbol": sym, "ready": False,
+                                        "reason": "loading_historical_data",
+                                        "phase": "preparing_history",
+                                        "history_ready": False,
+                                        "history_target_days": HISTORY_DAYS,
+                                        "history_target_candles": HISTORY_DAYS * 24 * 60,
+                                        "history_progress": {"phase": "starting"},
+                                    }
+                                try:
+                                    from fta.data.rest import build_history_from_bulk_then_rest
+                                    initial_backfills[sym] = build_history_from_bulk_then_rest(
+                                        broker, store, sym, days=HISTORY_DAYS, progress=history_progress)
+                                except Exception as e:
+                                    with _runner_lock:
+                                        runner_state["data_status"][sym] = {
+                                            "symbol": sym, "ready": False,
+                                            "reason": "historical_load_failed",
+                                            "phase": "history_error",
+                                            "history_ready": False,
+                                            "history_target_days": HISTORY_DAYS,
+                                            "history_error": str(e),
+                                        }
+                                    raise
                         # ensure WS current-data stream
                         ws = streams.get(sym)
                         if ws is None or not getattr(ws, "_thread", None) or not ws._thread.is_alive():
@@ -147,19 +253,52 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                             ws.start()
                             streams[sym] = ws
                         # periodic REST reconciliation/backfill (authoritative)
-                        _sync_candles(broker, store, book, sym, cfg)
-                        frames = book.frames(warmup=getattr(cfg, "warmup_candles", 100))
+                        sync_result = _sync_candles(broker, store, book, sym, cfg)
                         now_ms = int(time.time()*1000)
+                        history_stats = initial_backfills.get(sym, {})
+                        frames, frame_status = book.frames_with_status(
+                            warmup=getattr(cfg, "warmup_candles", 100),
+                            history_start_ms=history_stats.get("start_ms"),
+                            history_end_ms=now_ms)
                         start_ms = now_ms - book.need*60_000
                         blocking = store.has_blocking_gaps(sym, start_ms, now_ms, "1m")
-                        if blocking or not {"1m","5m","15m","1h","4h"}.issubset(frames):
+                        readiness = _runner_data_readiness(
+                            book, ws, frames, blocking_gaps=blocking, cfg=cfg,
+                            history_ready=bool(history_stats.get("history_ready", False)))
+                        rest_stats = [item for item in
+                                      [history_stats.get("rest"), *history_stats.get("gap_rest", [])] if item]
+                        historical_rest_fetched = sum(int(item.get("fetched", 0)) for item in rest_stats)
+                        readiness.update({
+                            "symbol": sym,
+                            "phase": "ready" if readiness["ready"] else "waiting_for_data",
+                            "history_phase": "complete" if history_stats.get("history_ready") else "incomplete",
+                            "history_target_days": history_stats.get("history_days", HISTORY_DAYS),
+                            "history_candles": history_stats.get("history_candles", 0),
+                            "history_target_candles": history_stats.get(
+                                "history_target_candles", HISTORY_DAYS * 24 * 60),
+                            "history_missing": history_stats.get("missing_after"),
+                            "history_filled": history_stats.get("filled_after"),
+                            "history_errors": history_stats.get("errors", []),
+                            "historical_rest_fetched": historical_rest_fetched,
+                            "last_rest_sync_fetched": sync_result.get("fetched", 0),
+                            "last_rest_mismatches": sync_result.get("mismatches", 0),
+                            "timeframes": frame_status,
+                        })
+                        with _runner_lock:
+                            runner_state["data_status"][sym] = readiness
+                        if not readiness["ready"]:
                             with _runner_lock:
-                                runner_state["last_action"] = "skip"; runner_state["last_reason"] = "blocking_gaps" if blocking else "insufficient_frames"; runner_state["last_tick_ts"] = time.time(); runner_state["data_healthy"] = book.data_healthy() and not blocking; runner_state["ws_connected"] = bool(getattr(ws,'connected',False))
+                                runner_state["last_action"] = "skip"
+                                runner_state["last_reason"] = readiness["reason"]
+                                runner_state["last_tick_ts"] = time.time()
+                                runner_state["data_healthy"] = readiness["data_healthy"] and not blocking
+                                runner_state["ws_connected"] = readiness["ws_connected"]
                             continue
-                        ctx = _build_ctx(broker, sym, cfg)
-                        ctx_last = book.last_open_time_ms
-                        if ctx_last:
-                            ctx.last_candle_close_ts = ctx_last/1000.0 + 60
+                        ctx_last_close = readiness["latest_candle_close_time_ms"] / 1000.0
+                        ctx = _build_ctx(broker, sym, cfg,
+                                         ws_healthy=readiness["ws_healthy"],
+                                         no_gaps=not blocking and readiness["data_healthy"],
+                                         last_candle_close_ts=ctx_last_close)
                         if runner is not None:
                             res = runner.tick(sym, frames, ctx)
                             last_action, last_reason = res.get("action"), res.get("reason")
@@ -203,12 +342,23 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
     def runner_start():
         if app is None:
             return {"ok": False, "reason": "no_app", "note": "Start GUI with --online and a wired broker/app."}
+        try:
+            startup = app.startup_checks()
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "reason": "startup_check_error", "note": str(e), "started": False}
+        if not startup.get("ok"):
+            return {"ok": False, "reason": "startup_failed", "started": False,
+                    "startup": startup,
+                    "problems": list(startup.get("problems", [])) +
+                                list(startup.get("reconciliation_issues", [])),
+                    "note": "Runner not started; startup checks failed."}
         with _runner_lock:
             t = _runner_thread.get("t")
             if t is not None and t.is_alive():
                 return {"ok": True, "already_running": True, "status": dict(runner_state)}
             _runner_stop.clear()
-            runner_state.update({"running": True, "started_ts": time.time(), "errors": [], "symbols": list(getattr(cfg,'symbols',[]))})
+            runner_state.update({"running": True, "started_ts": time.time(), "errors": [], "symbols": list(getattr(cfg,'symbols',[])),
+                                 "data_status": {}})
             t = threading.Thread(target=_runner_loop, daemon=True, name="fta-runner")
             _runner_thread["t"] = t
             t.start()
@@ -242,6 +392,7 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
             new_cfg.save(config_path)
         except OSError as e:
             problems.append(f"could not persist config to {config_path}: {e}")
+            return False, problems, None
         cfg = new_cfg
         sync_app(app, new_cfg)
         return not problems, problems, new_cfg
@@ -335,7 +486,8 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
             if canon and isinstance(v, str) and v.strip():
                 values[canon] = v
         if not values:
-            return {"ok": False, "problems": ["no recognized secret keys provided"], "status": status()}
+            return {"ok": False, "problems": ["no recognized secret keys provided"],
+                    "status": status(key_env=cfg.api_key_env, sec_env=cfg.api_secret_env)}
         key_env, sec_env = cfg.api_key_env, cfg.api_secret_env
         stored = save_secrets(values, secrets_path())
         load_secrets(key_env=key_env, sec_env=sec_env)
@@ -349,13 +501,13 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
         return {"ok": True, "stored": stored, "path": secrets_path(),
                 "note": "saved locally, gitignored, chmod 600; never returned/logged/sent to agent; "
                         "not in fta_config.json; env vars take precedence.",
-                "status": status()}
+                "status": status(key_env=key_env, sec_env=sec_env)}
 
     @api.get("/api/secrets/status")
     def secrets_status():
         """Presence ONLY — never reveal key material."""
         from fta.secrets import status
-        return status()
+        return status(key_env=cfg.api_key_env, sec_env=cfg.api_secret_env)
 
     @api.post("/api/secrets/clear")
     def clear_secrets(payload: Optional[dict] = None):
@@ -365,6 +517,20 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                  "binance_api_secret": "BINANCE_API_SECRET", "api_key": "BINANCE_API_KEY",
                  "api_secret": "BINANCE_API_SECRET"}.get(key, key)
         remaining = clear_secret(canon)
+        if canon in ("BINANCE_API_KEY", "BINANCE_API_SECRET"):
+            env_names = (cfg.api_key_env,) if canon == "BINANCE_API_KEY" else (cfg.api_secret_env,)
+            for env_name in env_names:
+                os.environ.pop(env_name, None)
+        elif canon is None:
+            os.environ.pop(cfg.api_key_env, None)
+            os.environ.pop(cfg.api_secret_env, None)
+        if app is not None:
+            broker = getattr(getattr(app, "execution", None), "b", None)
+            if broker is not None:
+                if canon in ("BINANCE_API_KEY", None) and hasattr(broker, "api_key"):
+                  broker.api_key = ""
+                if canon in ("BINANCE_API_SECRET", None) and hasattr(broker, "api_secret"):
+                  broker.api_secret = ""
         return {"ok": True, "remaining": remaining}
 
     # ---------- display ----------
@@ -394,7 +560,8 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                          "audit": "all protected" if app is not None else "n/a", "auditAge": 0},
                 "stats": {"trades": mem.trade_count(), "win": 0.0},
                 "capital": cfg.total_capital, "daily_loss_limit": cfg.daily_loss_limit_pct * cfg.total_capital,
-                "max_positions": cfg.max_positions}
+                "max_positions": cfg.max_positions,
+                "margin_fraction": cfg.max_margin_fraction}
 
     @api.get("/api/config")
     def config():
@@ -527,6 +694,14 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
             kill_cb()
         alerts.append({"kind": "kill_switch", "message": "kill switch activated"})
         return {"ok": True, "kill_switch": True, "note": "CANCEL ALL OWN + FLATTEN + halt; loud"}
+
+    @api.post("/api/kill_switch/reset")
+    def kill_reset():
+        if app is not None:
+            app.risk.state.kill_switch = False
+            app.risk.state.halted = False
+        alerts.append({"kind": "kill_switch_reset", "message": "kill switch reset by human"})
+        return {"ok": True, "kill_switch": False, "halted": False, "note": "Runtime kill/halt cleared. Daily loss/cooldown counters were not reset."}
 
     @api.post("/api/reconcile")
     def reconcile():

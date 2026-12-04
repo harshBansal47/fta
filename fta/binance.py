@@ -159,6 +159,7 @@ class BinanceBroker:
     def __init__(self, cfg: Optional[Config] = None, api_key: Optional[str] = None, api_secret: Optional[str] = None,
                  request: Optional[Callable] = None, timeout: float = 10.0):
         self.cfg = cfg or Config()
+        self.last_setup_error = ""
         key_env = self.cfg.api_key_env; sec_env = self.cfg.api_secret_env
         # optional LOCAL gitignored secrets file populates env ONLY (existing env wins);
         # keys are read from env here; never in Config; agent has no access. See fta.secrets.
@@ -300,16 +301,34 @@ class BinanceBroker:
                 return False
         return False
 
+    def _setup_error_detail(self, area: str, error: Exception) -> str:
+        detail = str(error)
+        try:
+            body = error.read().decode() if hasattr(error, "read") else ""
+            if body:
+                import json as _json
+                parsed = _json.loads(body)
+                code = parsed.get("code")
+                msg = parsed.get("msg")
+                if code is not None or msg:
+                    detail = f"Binance {code}: {msg}" if code is not None else f"Binance: {msg}"
+        except Exception:
+            pass
+        return f"{area} confirmation failed: {detail}"
+
     def set_isolated_leverage(self, symbol: str, leverage: int) -> bool:
         try:
             self._signed("POST", "/fapi/v1/marginType", {"symbol": symbol, "marginType": "ISOLATED"})
         except Exception as e:
             if not self._err_code(e, "-4046"):  # -4046: no need to change margin type (already isolated)
+                self.last_setup_error = self._setup_error_detail("margin type", e)
                 return False
         try:
             self._signed("POST", "/fapi/v1/leverage", {"symbol": symbol, "leverage": leverage})
-        except Exception:
+        except Exception as e:
+            self.last_setup_error = self._setup_error_detail("leverage", e)
             return False
+        self.last_setup_error = ""
         return True                          # exchange confirms by not erroring
 
     def set_position_mode_one_way(self) -> bool:
@@ -317,7 +336,9 @@ class BinanceBroker:
             self._signed("POST", "/fapi/v1/positionSide/dual", {"dualSidePosition": "false"})
         except Exception as e:
             if not self._err_code(e, "-4059"):  # -4059: no need to change (already one-way)
+                self.last_setup_error = self._setup_error_detail("one-way position mode", e)
                 return False
+        self.last_setup_error = ""
         return True
 
     # ---------------- order placement ----------------

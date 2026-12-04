@@ -1,5 +1,6 @@
 """LLM adapter + live data transport (appended req 7.1/7.2), offline."""
 import pytest
+from urllib.error import HTTPError
 
 from fta.llm import LLMClient, FakeLLM, parse_json_only
 from fta.data_live import BulkDownloader, LiveFeed, verify_checksum, LiveFeed as LF
@@ -51,6 +52,16 @@ def test_bulk_checksum_and_extract():
     dl = BulkDownloader(fetch_bytes=lambda url: b"")
     assert verify_checksum(b"hello", __import__("hashlib").sha256(b"hello").hexdigest())
     assert not verify_checksum(b"hello", "0" * 64)
+
+
+def test_bulk_download_allows_missing_checksum_file():
+    def fetch(url):
+        if url.endswith(".CHECKSUM"):
+            raise HTTPError(url, 404, "not found", None, None)
+        return b"zip bytes"
+
+    assert BulkDownloader(fetch_bytes=fetch).download_verified(
+        "BTCUSDT", "1m", "2026-01", period="monthly") == b"zip bytes"
 
 
 def test_livefeed_reconnect_gap_backfill_and_block():

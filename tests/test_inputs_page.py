@@ -242,6 +242,21 @@ def test_fixed_safety_unchanged_after_apply(tmp_path):
     assert cfg["position_mode"] == "one_way" and cfg["kill_switch"] is False
 
 
+def test_persistence_failure_does_not_apply_or_sync(tmp_path):
+    missing_parent = tmp_path / "missing" / "cfg.json"
+    from fastapi.testclient import TestClient
+    from fta.gui import create_gui_app
+    c = TestClient(create_gui_app(skills_root="skills", memory_db=":memory:",
+                                  config_path=str(missing_parent)))
+    before = c.get("/api/config").json()
+    r = c.post("/api/inputs", json={"values": {"total_capital": 8000}})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is False
+    assert any("could not persist config" in problem for problem in body["problems"])
+    assert c.get("/api/config").json() == before
+
+
 
 
 def test_schema_levels_basic_first_advanced_rest():

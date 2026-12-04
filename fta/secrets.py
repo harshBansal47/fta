@@ -100,14 +100,16 @@ def clear_secret(key: str | None = None, path: str | None = None) -> list[str]:
     return sorted(k for k in raw if k in SECRET_KEYS and raw.get(k))
 
 
-def status(path: str | None = None, env: dict | None = None) -> dict:
+def status(path: str | None = None, env: dict | None = None,
+           key_env: str = "BINANCE_API_KEY",
+           sec_env: str = "BINANCE_API_SECRET") -> dict:
     """Presence ONLY — never reveal key material."""
     target = os.environ if env is None else env
     p = secrets_path(path)
     raw = _read_raw(p)
     out = {"path": p, "secret_keys": list(SECRET_KEYS)}
-    for key in SECRET_KEYS:
-        in_env = bool(target.get(key))
+    for key, env_name in (("BINANCE_API_KEY", key_env), ("BINANCE_API_SECRET", sec_env)):
+        in_env = bool(target.get(env_name))
         in_file = bool(isinstance(raw.get(key), str) and raw.get(key).strip())
         out[key.lower() + "_present"] = in_env or in_file
         out[key.lower() + "_source"] = "env" if in_env else ("file" if in_file else "none")

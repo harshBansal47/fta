@@ -6,10 +6,15 @@
 <title>FTA · Inputs — configure before starting the agent</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ctext y='26' font-size='26'%3E%F0%9F%A4%96%3C/text%3E%3C/svg%3E">
 <style>
-:root{--bg:#f4f6f9;--card:#fff;--ink:#0f172a;--mut:#64748b;--line:#e2e8f0;--up:#0e9f6e;--down:#dc2626;--warn:#d97706;--acc:#4f46e5;--soft:#eef2f7;color-scheme:light}
-@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0a0e16;--card:#121826;--ink:#e6eaf2;--mut:#8b96a9;--line:#232c3d;--up:#34d399;--down:#f87171;--warn:#fbbf24;--acc:#818cf8;--soft:#1a2234;color-scheme:dark}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-.wrap{max-width:1100px;margin:0 auto;padding:16px}
+:root{--bg:#080c12;--card:#101722;--panel2:#151e2b;--ink:#edf3f8;--mut:#8d9aaa;--line:#202a38;--up:#36d399;--down:#ff6868;--warn:#f6b84a;--acc:#4d8eff;--soft:#182231;--sidebar:#0b1119;color-scheme:dark}
+:root[data-theme="light"]{--bg:#f3f6fa;--card:#fff;--panel2:#f7f9fc;--ink:#17202b;--mut:#66758a;--line:#dde4ec;--up:#0e9f6e;--down:#dc2626;--warn:#d97706;--acc:#315efb;--soft:#edf2f7;--sidebar:#eef3f8;color-scheme:light}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 Inter,ui-sans-serif,-apple-system,"Segoe UI",Roboto,sans-serif}
+.app-shell{min-height:100vh;display:grid;grid-template-columns:224px minmax(0,1fr)}
+.sidebar{position:sticky;top:0;height:100vh;padding:18px 12px;background:var(--sidebar);border-right:1px solid var(--line);display:flex;flex-direction:column}
+.brand{height:44px;display:flex;align-items:center;gap:10px;padding:0 10px;font-weight:800;letter-spacing:.02em}.brand-mark{width:32px;height:32px;border-radius:8px;display:grid;place-items:center;background:var(--acc);color:#fff;font-size:14px}
+.nav{display:flex;flex-direction:column;gap:4px;margin-top:18px}.nav a{height:38px;border-radius:7px;padding:0 10px;display:flex;align-items:center;gap:10px;text-decoration:none;color:var(--mut);font-weight:650}.nav a.active{background:var(--panel2);color:var(--ink);box-shadow:inset 2px 0 var(--acc)}.nav a:hover{background:var(--panel2);color:var(--ink)}.nav-icon{width:18px;text-align:center}
+.sidebar-foot{margin-top:auto;padding:10px;color:var(--mut);font-size:11px}.sidebar-foot strong{display:block;color:var(--ink);font-size:12px;margin-bottom:3px}
+.main{min-width:0}.wrap{max-width:1200px;margin:0;padding:16px 18px 24px}
 header{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:12px}
 h1{font-size:18px;margin:0}h2{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--mut);margin:0 0 6px;font-weight:600}
 a{color:var(--acc)}.sub{color:var(--mut);font-size:12px}
@@ -36,14 +41,29 @@ button.ghost{padding:4px 10px;font-size:12px}
 .banner{background:var(--soft);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:14px;font-size:13px}
 .ro-tag{font-size:10px;font-weight:700;padding:1px 6px;border-radius:5px;background:var(--soft);color:var(--mut);margin-left:4px}
 .pv{background:var(--soft);border-radius:8px;padding:8px 12px;font-size:12px;margin:8px 0 14px}details.adv{margin-top:14px}details.adv>summary{cursor:pointer;color:var(--mut);font-weight:600;padding:8px 0}select{font:inherit;width:100%;padding:6px 8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink)}
+.secrets-card{display:grid;grid-template-columns:minmax(180px,1fr) 2fr;gap:12px 16px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:14px}.secrets-card h2{margin:0 0 4px}.secrets-grid{align-items:end}.actions.inline{position:static;border:0;margin:0;padding:0;grid-column:2}
+@media (max-width:980px){.app-shell{grid-template-columns:72px minmax(0,1fr)}.sidebar{padding:12px 8px}.brand{justify-content:center;padding:0}.brand>span:last-child,.nav a span:last-child,.sidebar-foot{display:none}.nav a{justify-content:center;padding:0}.nav a.active{box-shadow:inset 0 -2px var(--acc)}}
+@media (max-width:760px){.app-shell{display:block}.sidebar{position:sticky;z-index:20;height:56px;width:100%;padding:7px 10px;border-right:0;border-bottom:1px solid var(--line);flex-direction:row;align-items:center}.brand{height:42px}.nav{margin:0 0 0 8px;flex-direction:row}.nav a{height:42px;width:42px}.nav a.active{box-shadow:inset 0 -2px var(--acc)}.wrap{padding:12px}}
+@media (max-width:760px){.secrets-card{grid-template-columns:1fr}.actions.inline{grid-column:1}}
 </style>
 </head>
 <body>
+<div class="app-shell">
+<aside class="sidebar">
+  <div class="brand"><span class="brand-mark">FTA</span><span>Trading Agent</span></div>
+  <nav class="nav" aria-label="Main navigation">
+    <a href="/"><span class="nav-icon">▦</span><span>Dashboard</span></a>
+    <a class="active" href="/inputs"><span class="nav-icon">⚙</span><span>Trade setup</span></a>
+  </nav>
+  <div class="sidebar-foot"><strong id="sidebarMode">TESTNET</strong><span>Exchange: Binance USD-M</span></div>
+</aside>
+<main class="main">
 <div class="wrap">
 <header>
   <h1>⚙️ Inputs <span class="pill" id="mode">…</span></h1>
   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
     <a href="/">← Dashboard</a>
+    <button id="secretsOpen" class="ghost" type="button">API connection</button>
     <button id="theme" class="ghost" title="Toggle theme">◐</button>
   </div>
 </header>
@@ -55,6 +75,22 @@ button.ghost{padding:4px 10px;font-size:12px}
   Saving rebuilds and validates a new config; nothing is applied unless every check passes.
   API keys are <b>not</b> stored here — only env var <i>names</i>; keys are read from the environment at runtime.
 </div>
+
+<section class="secrets-card" id="secretsCard" aria-label="API connection">
+  <div>
+    <h2>API connection</h2>
+    <div class="sub">Keys stay in a local chmod-600 secrets file and are never shown by the API or sent to the agent.</div>
+  </div>
+  <div class="grid secrets-grid">
+    <div class="field"><label for="binanceKey">Binance API key</label><input id="binanceKey" type="password" autocomplete="off"></div>
+    <div class="field"><label for="binanceSecret">Binance API secret</label><input id="binanceSecret" type="password" autocomplete="off"></div>
+  </div>
+  <div class="actions inline">
+    <button id="secretsSave" class="primary" type="button">Save connection</button>
+    <button id="secretsClear" class="ghost" type="button">Clear keys</button>
+    <span class="sub" id="secretsStatus">checking connection…</span>
+  </div>
+</section>
 
 <form id="f" onsubmit="return false">
   <div id="sections"><p class="sub">Loading…</p></div>
@@ -69,6 +105,8 @@ button.ghost{padding:4px 10px;font-size:12px}
 <pre id="out"></pre>
 <div class="sub" style="margin:14px 0">Saved config is persisted and applied before agent startup; agent startup checks still run on a connected broker. Kill switch: <a href="/">dashboard</a>.</div>
 </div>
+</main>
+</div>
 <script>
 (function(){
 "use strict";
@@ -76,6 +114,7 @@ var $=function(i){return document.getElementById(i)};
 function E(s){return String(s==null?"":s).replace(/[&<>"']/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]})}
 var API=(new URLSearchParams(location.search).get("api"))||"";
 var SCHEMA=[];
+var MARGIN_FRACTION=1;
 
 function get(p){return fetch(API+p,{headers:{accept:"application/json"}}).then(function(r){if(!r.ok)throw new Error(r.status);return r.json()})}
 function post(p,body){return fetch(API+p,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body||{})}).then(function(r){return r.json().then(function(j){return{ok:r.ok,status:r.status,json:j}})})}
@@ -120,7 +159,8 @@ function render(schema){
 
 function num(name){var e=document.getElementById("in_"+name);return e?parseFloat(e.value)||0:0}
 function preview(){var el=$("pv");if(!el)return;var m=num("margin_per_trade"),s=num("ui_stop_pct"),c=num("total_capital"),k=num("max_positions");
-  el.innerHTML="Position size <b>$"+(m*20).toLocaleString()+"</b> (20&times;) &middot; loss if the stop hits <b>"+(s*20).toFixed(1)+"%</b> of margin (about $"+(m*s/100*20).toFixed(2)+") &middot; margin in use at most <b>$"+(k*m).toLocaleString()+"</b> of $"+c.toLocaleString()+((k*m>c*0.3)?" &middot; <b class='bad'>above the 30% margin cap</b>":"")}
+  var cap=c*MARGIN_FRACTION;
+  el.innerHTML="Position size <b>$"+(m*20).toLocaleString()+"</b> (20&times;) &middot; loss if the stop hits <b>"+(s*20).toFixed(1)+"%</b> of margin (about $"+(m*s/100*20).toFixed(2)+") &middot; margin in use at most <b>$"+(k*m).toLocaleString()+"</b> of $"+cap.toLocaleString()+((k*m>cap)?" &middot; <b class='bad'>above the configured margin cap</b>":"")}
 document.addEventListener("input",function(e){if(e.target.closest&&e.target.closest("#sections"))preview()});
 
 function collect(){
@@ -146,10 +186,20 @@ function showOut(obj){$("out").style.display="block";$("out").textContent=JSON.s
 function load(){
   return get("/api/inputs").then(function(r){
     SCHEMA=r.sections||[];
+    MARGIN_FRACTION=r.config&&typeof r.config.max_margin_fraction==="number"?r.config.max_margin_fraction:MARGIN_FRACTION;
     render(SCHEMA);
     $("mode").textContent=(r.config&&r.config.testnet)?"TESTNET":"LIVE";
+    if($("sidebarMode"))$("sidebarMode").textContent=(r.config&&r.config.testnet)?"TESTNET":"LIVE";
     show("loaded");
   }).catch(function(e){show("failed to load: "+e,"bad")});
+}
+
+function refreshSecrets(){
+  return get("/api/secrets/status").then(function(s){
+    var key=s.binance_api_key_present?"Key saved":"Key missing";
+    var sec=s.binance_api_secret_present?"secret saved":"secret missing";
+    $("secretsStatus").textContent=key+" · "+sec;
+  }).catch(function(){ $("secretsStatus").textContent="connection status unavailable"});
 }
 
 function submit(path,btn){
@@ -165,8 +215,24 @@ function submit(path,btn){
 $("save").addEventListener("click",function(){submit("/api/inputs",this)});
 $("start").addEventListener("click",function(){submit("/api/inputs/start",this)});
 $("reset").addEventListener("click",load);
+$("secretsOpen").addEventListener("click",function(){ $("secretsCard").scrollIntoView({behavior:"smooth",block:"start"})});
+$("secretsSave").addEventListener("click",function(){
+  var key=$("binanceKey").value.trim(),sec=$("binanceSecret").value.trim();
+  if(!key||!sec){show("Enter both API key and secret","bad");return}
+  var btn=$("secretsSave");btn.disabled=true;
+  post("/api/secrets",{binance_api_key:key,binance_api_secret:sec}).then(function(res){
+    var j=res.json||{}; if(j.ok){$("binanceKey").value="";$("binanceSecret").value="";show("API connection saved","ok")}
+    else show("Could not save API connection","bad");
+    refreshSecrets();
+  }).catch(function(){show("API connection request failed","bad")}).then(function(){btn.disabled=false});
+});
+$("secretsClear").addEventListener("click",function(){
+  if(!confirm("Clear both locally saved Binance API credentials?"))return;
+  post("/api/secrets/clear",{}).then(function(){refreshSecrets();show("API credentials cleared","ok")}).catch(function(){show("Could not clear credentials","bad")});
+});
 $("theme").addEventListener("click",function(){var r=document.documentElement,d=r.dataset.theme==="dark"||(!r.dataset.theme&&matchMedia("(prefers-color-scheme:dark)").matches);r.dataset.theme=d?"light":"dark"});
 load();
+refreshSecrets();
 })();
 </script>
 </body>

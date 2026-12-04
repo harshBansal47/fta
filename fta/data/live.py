@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import urllib.error
 import zipfile
 from typing import Callable, List, Optional
 
@@ -47,6 +48,9 @@ class BulkDownloader:
                 raise ValueError(f"checksum mismatch {zip_url}")
         except (IndexError, AttributeError):
             pass                                          # no checksum file; proceed (caller decides)
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
         return data
 
     def extract_csv(self, zip_bytes: bytes, dest_dir: str) -> List[str]:

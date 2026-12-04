@@ -155,6 +155,25 @@ math contradiction, not real-world profitability — validate by `fta.backtest.w
 3. **agent advisory**: improves after-cost expectancy over rules-only baseline after counting own API cost, else agent OFF.
 4. **tiny live** + tightest limits; increase only after sustained results. `fta.runner.GoLiveGates`.
 
+## GUI runner data readiness
+The online GUI runner first builds a rolling 365-day closed 1m history. It downloads completed monthly (and recent
+daily) bulk files from Binance Vision, checks available checksums, and fills residual or missing ranges with chunked
+REST requests of at most 1,000 candles. It reconciles the latest candles against REST before relying on the 1m
+kline WebSocket; the WebSocket ignores the still-forming candle and backfills gaps before merging later closed
+candles. The runner does not call `Runner.tick` until the full-year history has no missing or forward-filled
+candles, the current contiguous window is healthy and fresh, 1m/5m/15m/1h/4h/1w frames are available, and the
+WebSocket is connected with a recent message. A failed bulk file triggers REST repair for the entire missing run,
+not just small gaps. If REST cannot supply a missing candle, status remains blocked and the gap is reported.
+
+The 100-candle 4h warmup still needs 25,440 recent 1m candles (about 17.7 days). The runner keeps that bounded
+window in memory and derives 5m/15m/30m/1h/4h frames from it; 1d/1w bars are built from the persisted year of 1m
+history, so a year of minute candles is not retained in memory. Weekly frames require 50 complete weekly bars
+(45-bar frame warmup plus the 5-bar indicator margin, enough to define EMA50); one year of complete data supplies
+at least that many. Higher-timeframe OHLCV and indicator `Frame` values are computed on demand and are not
+persisted. `/api/runner/status` and the Dashboard show history target/coverage, current 1m count, available frames,
+REST repair counts, the latest candle age, and WS readiness. Live Binance verification still requires valid account
+permissions and IP configuration; do not treat mocked tests or a green history status as exchange verification.
+
 ## Commands
 ```
 pytest -q                                  # 82 tests

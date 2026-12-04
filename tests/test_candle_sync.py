@@ -47,13 +47,57 @@ def test_default_window_builds_all_required_frames_and_old_window_did_not(store)
     assert not ({"1h", "4h"} <= set(small.frames()))
 
 
+def test_30m_and_1w_strict_resampling_and_weekly_warmup_cache():
+    class FrameStore:
+        def __init__(self, daily, weekly):
+            self.daily, self.weekly, self.calls = daily, weekly, []
+        def derive_tf(self, symbol, tf, start_ms, end_ms):
+            self.calls.append(tf)
+            return self.daily if tf == "1d" else self.weekly
+
+    def candles(count, step):
+        out = []
+        for i in range(count):
+            px = 100 + i * 0.1
+            out.append(Candle(i*step, px, px+1, px-1, px+0.2, 10+i%3))
+        return out
+
+    # One full UTC week exercises strict minute-to-30m/1w bucket boundaries.
+    raw_week = candles(7*24*60, 60)
+    for candle in raw_week:
+        candle.t += 4*24*60*60  # 1970-01-05, Monday 00:00 UTC
+    book = CandleBook(FrameStore([], []), SYM, need_1m=1)
+    assert len(book._derive_strict(raw_week, "30m")) == 7*48
+    assert len(book._derive_strict(raw_week, "1w")) == 1
+
+    store = FrameStore(candles(105, 86400), candles(50, 7*86400))
+    historical_book = CandleBook(store, SYM, need_1m=1)
+    frames, status = historical_book.frames_with_status(
+        history_start_ms=0, history_end_ms=365*24*60*60*1000)
+    assert {"1d", "1w"} <= set(frames)
+    assert status["1w"]["candles"] == 50
+    historical_book.frames_with_status(
+        history_start_ms=0, history_end_ms=365*24*60*60*1000)
+    assert store.calls == ["1d", "1w"]
+
+    short_store = FrameStore(candles(105, 86400), candles(49, 7*86400))
+    short_book = CandleBook(short_store, SYM, need_1m=1)
+    short_frames, _ = short_book.frames_with_status(
+        history_start_ms=0, history_end_ms=365*24*60*60*1000)
+    assert "1w" not in short_frames
+
+
 def test_first_sync_pages_full_history_then_only_new_minute(store):
     src = make_source(required_1m() + 50)
     b = FakeBroker(src); book = CandleBook(store, SYM)
     r = sync_closed_1m(b, store, book, SYM, now_ms=NOW)
     assert r["healthy"] and r["candles"] >= book.need
     assert b.calls <= 45                                                  # ~26 pages + recent check, not thousands
-    assert {"1m", "5m", "15m", "1h", "4h"} <= set(book.frames())
+    frames, status = book.frames_with_status()
+    assert {"1m", "5m", "15m", "1h", "4h"} <= set(frames)
+    assert {"1m", "5m", "15m", "1h", "4h"} <= set(status)
+    assert all(status[tf]["candles"] >= 105 for tf in ("1m", "5m", "15m", "1h", "4h"))
+    assert status["1m"]["last_close_time_ms"] == NOW
     assert max(c.t for c in book.snapshot_1m()) * 1000 == NOW - BASE_MS   # in-progress candle never stored
     store.flush(); assert store.duplicates(SYM) == 0
     # next minute: the previous minute is now closed; only ~2 calls
