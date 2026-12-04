@@ -83,7 +83,7 @@ def _fetch_page(broker, symbol: str, a_ms: int, b_ms: int, page: int, *, timeout
             return batch
         except Exception as e:  # noqa: BLE001
             if _is_transient(e) and attempt < max_retries - 1:
-                delay = min(60.0, float(2 ** attempt) + 1.0)
+                delay = min(120.0, max(float(2 ** attempt) + 1.0, float(getattr(broker, "ban_remaining", lambda: 0.0)())))
                 warn(f"REST klines {symbol} failed ({type(e).__name__}: {e}); "
                      f"retry {attempt + 1}/{max_retries - 1} in {delay:.0f}s")
                 time.sleep(delay)

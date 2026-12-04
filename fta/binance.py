@@ -22,6 +22,8 @@ import json
 import os
 import time
 import uuid
+import io
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Callable, Dict, List, Optional
@@ -146,11 +148,59 @@ def parse_algo_update(event: dict) -> dict:
     return n
 
 
+class BinanceHTTPError(urllib.error.HTTPError):
+    """HTTPError that keeps Binance's own error body, so logs say WHY (e.g. -1003 too many requests, 451 region
+    block) instead of just 'HTTP Error 400'. Still an HTTPError (.code is the HTTP status). Never includes the
+    query string (it carries the signature)."""
+
+    def __init__(self, url: str, code: int, reason, headers, body: bytes):
+        super().__init__(url, code, reason, headers, io.BytesIO(body or b""))
+        self.path = urllib.parse.urlparse(url).path
+        self.body_text = (body or b"").decode("utf-8", "replace")[:300]
+        self.binance_code, self.binance_msg = None, ""
+        try:
+            j = json.loads(self.body_text)
+            self.binance_code, self.binance_msg = j.get("code"), str(j.get("msg", ""))
+        except Exception:                                   # noqa: BLE001  (HTML/WAF page etc.)
+            pass
+        try:
+            self.retry_after = float(headers.get("Retry-After")) if headers and headers.get("Retry-After") else None
+        except (TypeError, ValueError):
+            self.retry_after = None
+
+    def __str__(self) -> str:
+        detail = (f"binance code {self.binance_code}: {self.binance_msg}" if self.binance_code is not None
+                  else (self.body_text[:120] or str(self.reason)))
+        ra = f" (retry after {self.retry_after:.0f}s)" if self.retry_after else ""
+        return f"HTTP {self.code} on {self.path}: {detail}{ra}"
+
+
+class BinanceBanned(Exception):
+    """Raised instead of sending a request while a 418/429 ban window is active (sending more makes bans longer)."""
+    code = 429
+
+    def __init__(self, remaining_s: float):
+        super().__init__(f"HTTP 429/418 rate-limit ban active; not sending requests for another {remaining_s:.0f}s")
+        self.remaining_s = remaining_s
+
+
+USER_AGENT = "fta-bot/1.0 (+python-urllib)"
+
+
 def _default_request(method: str, url: str, headers: Optional[dict], body: Optional[bytes], timeout: float):
-    req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:    # noqa: S310
-        raw = resp.read().decode()
-        return json.loads(raw) if raw else {}
+    h = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    h.update(headers or {})
+    req = urllib.request.Request(url, data=body, method=method, headers=h)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:    # noqa: S310
+            raw = resp.read().decode()
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as e:
+        try:
+            payload = e.read()
+        except Exception:                                   # noqa: BLE001
+            payload = b""
+        raise BinanceHTTPError(url, e.code, e.reason, e.headers, payload) from None
 
 
 class BinanceBroker:
@@ -176,9 +226,28 @@ class BinanceBroker:
         self.api_secret = api_secret or file_secret
         self.base = TESTNET_BASE if self.cfg.testnet else LIVE_BASE
         self.ws_base = WS_TESTNET if self.cfg.testnet else WS_LIVE
-        self.request = request or _default_request
+        self._ban_until = 0.0
+        self.request = self._guarded(request or _default_request)
         self.timeout = timeout
         self._exchange_info_cache: Optional[dict] = None
+
+    def ban_remaining(self) -> float:
+        return max(0.0, self._ban_until - time.time())
+
+    def _guarded(self, fn: Callable) -> Callable:
+        """After a 418/429 stop sending (Binance escalates bans if you keep hitting it) and honour Retry-After."""
+        def call(method, url, headers, body, timeout):
+            rem = self.ban_remaining()
+            if rem > 0:
+                raise BinanceBanned(rem)
+            try:
+                return fn(method, url, headers, body, timeout)
+            except urllib.error.HTTPError as e:
+                if e.code in (418, 429):
+                    wait = getattr(e, "retry_after", None) or (300.0 if e.code == 418 else 60.0)
+                    self._ban_until = max(self._ban_until, time.time() + float(wait))
+                raise
+        return call
 
     def refresh_credentials(self) -> None:
         """Re-read keys for the CURRENT cfg.testnet (called when GUI toggles testnet)."""

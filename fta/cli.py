@@ -308,6 +308,12 @@ def cmd_pnl(args) -> int:
 
 def cmd_data(args) -> int:
     action = getattr(args, "data_action", "audit")
+    if action == "ping":
+        from fta.diag import ping, LIVE, TESTNET
+        sym = (getattr(args, "symbols", None) or ["BTCUSDT"])[0].split(",")[0].upper()
+        rep = ping(TESTNET if getattr(args, "testnet", False) else LIVE, sym)
+        _print(rep)
+        return 0 if rep["ok"] else 1
     from fta.data import CandleStore, audit_store
     raw_syms = getattr(args, "symbols", ["BTCUSDT", "ETHUSDT"])
     if isinstance(raw_syms, str):
@@ -424,11 +430,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(fn=cmd_serve)
 
     sp = sub.add_parser("data", help="candle store tools")
-    sp.add_argument("data_action", choices=["audit","build"], help="data action")
+    sp.add_argument("data_action", choices=["audit","build","ping"], help="data action (ping = REST connectivity diagnostic)")
     sp.add_argument("--symbols", nargs="+", default=["BTCUSDT", "ETHUSDT"])
     sp.add_argument("--db", default="candles.db")
     sp.add_argument("--lookback-minutes", type=int, default=1440)
     sp.add_argument("--days", type=int, default=365, help="history days for build")
+    sp.add_argument("--testnet", action="store_true", help="ping: use the testnet endpoint")
     sp.set_defaults(fn=cmd_data)
     return p
 
