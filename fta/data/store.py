@@ -28,7 +28,7 @@ CANDLE_SCHEMA = pa.schema([
     ("symbol", pa.string()), ("interval", pa.string()), ("open_time", pa.int64()),
     ("o", pa.float64()), ("h", pa.float64()), ("l", pa.float64()), ("c", pa.float64()), ("v", pa.float64()),
     ("quote_volume", pa.float64()), ("trades", pa.int64()), ("taker_buy_base", pa.float64()),
-    ("source", pa.string()), ("ingested_at", pa.int64()),
+    ("source", pa.string()), ("ingested_at", pa.int64()), ("is_filled", pa.bool_()),
 ])
 
 META_SCHEMA = """
@@ -71,6 +71,7 @@ def _canon_row(symbol: str, interval: str, c: Candle, source: str, ingested_at: 
         "trades": int(getattr(c, "trades", 0) or 0),
         "taker_buy_base": float(getattr(c, "taker_buy_base", 0.0) or 0.0),
         "source": source, "ingested_at": int(ingested_at or _now_ms()),
+        "is_filled": bool(getattr(c, "is_filled", False)),
     }
 
 
@@ -86,11 +87,18 @@ def _same_values(a: dict, b: dict) -> bool:
     return True
 
 
+def _normalize_row(r: dict) -> dict:
+    if "is_filled" not in r:
+        r["is_filled"] = False
+    return r
+
+
 def _row_to_candle(r: dict) -> Candle:
     c = Candle(t=int(r["open_time"]) // 1000, o=float(r["o"]), h=float(r["h"]), l=float(r["l"]), c=float(r["c"]), v=float(r["v"]))
     c.quote_volume = float(r.get("quote_volume", 0.0) or 0.0)
     c.trades = int(r.get("trades", 0) or 0)
     c.taker_buy_base = float(r.get("taker_buy_base", 0.0) or 0.0)
+    c.is_filled = bool(r.get("is_filled", False))
     return c
 
 
@@ -176,6 +184,7 @@ class CandleStore:
             try:
                 table = pq.read_table(path)
                 for rec in table.to_pylist():
+                    rec = _normalize_row(rec)
                     existing[int(rec["open_time"])] = rec
             except Exception:
                 # unreadable file: NEVER overwrite it with a partial day. Quarantine it; the missing minutes
@@ -262,6 +271,7 @@ class CandleStore:
             except Exception:
                 continue
             for r in table.to_pylist():
+                r = _normalize_row(r)
                 ot = int(r["open_time"])
                 if ot < start_ms or ot >= end_ms:
                     continue
@@ -276,7 +286,7 @@ class CandleStore:
         for p in reversed(paths):
             try:
                 table = pq.read_table(p)
-                rows.extend(table.to_pylist())
+                rows.extend([_normalize_row(r) for r in table.to_pylist()])
             except Exception:
                 continue
             if len(rows) >= n * 2:
@@ -309,6 +319,19 @@ class CandleStore:
         finally:
             conn.close()
 
+    def has_blocking_gaps(self, symbol: str, start_ms: int, end_ms: int, interval: str = "1m") -> bool:
+        # any open gap of >=10 minutes overlapping window
+        conn = self._connect_meta()
+        try:
+            rows = conn.execute("SELECT start,end FROM gaps WHERE symbol=? AND interval=? AND status='open'", (symbol, interval)).fetchall()
+        finally:
+            conn.close()
+        for a,b in rows:
+            n=(int(b)-int(a))//BASE_MS
+            if n >= 10 and not (int(b) <= start_ms or int(a) >= end_ms):
+                return True
+        return False
+
     def conflict_count(self, symbol: Optional[str] = None) -> int:
         conn = self._connect_meta()
         try:
@@ -318,9 +341,10 @@ class CandleStore:
             conn.close()
 
     # ---------------- continuity / quality ----------------
-    def missing_minutes(self, symbol: str, start_ms: int, end_ms: int) -> List[int]:
+    def missing_minutes(self, symbol: str, start_ms: int, end_ms: int, include_filled: bool = True) -> List[int]:
         rows = self.fetch_range(symbol, start_ms, end_ms, "1m")
-        have = {int(c.t) * 1000 for c in rows}
+        # include_filled=True means filled rows count as present (not missing); False means treat filled as missing.
+        have = {int(c.t) * 1000 for c in rows if include_filled or not bool(getattr(c, "is_filled", False))}
         missing = []
         t = (int(start_ms) // BASE_MS) * BASE_MS
         end_ms = (int(end_ms) // BASE_MS) * BASE_MS
@@ -330,8 +354,59 @@ class CandleStore:
             t += BASE_MS
         return missing
 
+    def filled_count(self, symbol: str, start_ms: int, end_ms: int) -> int:
+        rows = self.fetch_range(symbol, start_ms, end_ms, "1m")
+        return sum(1 for c in rows if bool(getattr(c, "is_filled", False)))
+
+    def _contiguous_runs(self, missing: List[int]) -> List[tuple]:
+        if not missing:
+            return []
+        runs=[]; a=missing[0]; b=a+BASE_MS
+        for t in missing[1:]:
+            if t == b:
+                b += BASE_MS
+            else:
+                runs.append((a,b)); a=t; b=t+BASE_MS
+        runs.append((a,b))
+        return runs
+
     def continuity_ok(self, symbol: str, start_ms: int, end_ms: int) -> bool:
         return len(self.missing_minutes(symbol, start_ms, end_ms)) == 0
+
+    def fill_small_gaps(self, symbol: str, start_ms: int, end_ms: int, *, max_fill: int = 9) -> dict:
+        """Fill gaps of <10 consecutive missing 1m candles by forward-fill (flat) ONLY when REST has no data.
+        Never back-fill. Gaps >=10 are recorded and left open (entries blocked)."""
+        missing = self.missing_minutes(symbol, start_ms, end_ms)
+        runs = self._contiguous_runs(missing)
+        filled = 0
+        blocked_runs = []
+        for a,b in runs:
+            n = (b-a)//BASE_MS
+            if n >= 10:
+                self.record_gap(symbol, a, b, "1m", status="open")
+                blocked_runs.append({"start":a,"end":b,"n":n})
+                continue
+            # try REST is done by caller before calling this; only fill if still missing
+            prev_rows = self.fetch_range(symbol, a-BASE_MS*5, a, "1m")
+            prev = prev_rows[-1] if prev_rows else None
+            if prev is None:
+                # cannot forward-fill without previous close; record as open
+                self.record_gap(symbol, a, b, "1m", status="open")
+                blocked_runs.append({"start":a,"end":b,"n":n,"reason":"no_prev_close"})
+                continue
+            rows=[]
+            px = float(prev.c)
+            t=a
+            while t < b:
+                c = Candle(t=t//1000, o=px, h=px, l=px, c=px, v=0.0)
+                c.is_filled = True
+                rows.append(c)
+                t += BASE_MS
+            self.write_many(rows, symbol, interval="1m", source="filled")
+            self.record_gap(symbol, a, b, "1m", status="filled")
+            self.mark_gap(symbol, a, b, status="filled", interval="1m", filled_at=_now_ms())
+            filled += n
+        return {"filled": filled, "blocked_runs": blocked_runs}
 
     def ohlc_sanity_violations(self, symbol: str, start_ms: int, end_ms: int) -> List[dict]:
         rows = self.fetch_range(symbol, start_ms, end_ms, "1m")
@@ -424,10 +499,13 @@ class CandleBook:
 
     def _is_contiguous_locked(self, end_ms: int) -> bool:
         """Healthy only if the WHOLE window needed for the slowest frame is gap-free. A hole anywhere in it would
-        silently shift higher-timeframe bars and distort EMA/ATR/ADX."""
+        silently shift higher-timeframe bars and distort EMA/ATR/ADX. Filled candles are kept for continuity but
+        block entries (treated as unhealthy for trading)."""
         if len(self._m1) < self.need:
             return False
         tail = self._m1[-self.need:]
+        if any(bool(getattr(c, "is_filled", False)) for c in tail):
+            return False
         for a, b in zip(tail, tail[1:]):
             if int(b.t) - int(a.t) != 60:
                 return False
@@ -492,6 +570,8 @@ class CandleBook:
             return list(self._m1)
 
     def _derive_strict(self, m1: List[Candle], tf: str) -> List[Candle]:
+        # exclude filled candles from signal/indicator data (they create gaps -> no entry)
+        m1 = [c for c in m1 if not bool(getattr(c, "is_filled", False))]
         if tf == "1m":
             return list(m1)
         sec = TF_SECONDS[tf]
@@ -545,10 +625,16 @@ def audit_store(store: CandleStore, symbols: List[str], interval: str = "1m", lo
         ohlc_bad = store.ohlc_sanity_violations(sym, start_ms, now_ms)
         dups = store.duplicates(sym)
         conflicts = store.conflict_count(sym)
+        filled = store.filled_count(sym, start_ms, now_ms)
+        blocking = store.has_blocking_gaps(sym, start_ms, now_ms, interval)
+        rows = store.fetch_range(sym, start_ms, now_ms, interval)
         sym_report = {
+            "rows": len(rows),
             "duplicates": dups,
             "missing_minutes": len(missing),
             "missing_sample": missing[:10],
+            "filled_candles": filled,
+            "blocking_gaps": blocking,
             "ohlc_sanity_violations": len(ohlc_bad),
             "ohlc_sample": ohlc_bad[:5],
             "conflicts": conflicts,
@@ -556,7 +642,7 @@ def audit_store(store: CandleStore, symbols: List[str], interval: str = "1m", lo
             "derived_vs_native_mismatches": None,
             "notes": ["rest_vs_store and derived_vs_native require live Binance checks; run with online broker for full audit"],
         }
-        sym_report["ok"] = (dups == 0 and len(ohlc_bad) == 0 and len(missing) == 0)
+        sym_report["ok"] = (dups == 0 and len(ohlc_bad) == 0 and len(missing) == 0 and not blocking)
         if not sym_report["ok"]:
             report["ok"] = False
         report["symbols"][sym] = sym_report

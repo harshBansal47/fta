@@ -302,10 +302,7 @@ def cmd_pnl(args) -> int:
 
 def cmd_data(args) -> int:
     action = getattr(args, "data_action", "audit")
-    if action != "audit":
-        print(f"unknown data action: {action}", file=sys.stderr)
-        return 2
-    from fta.candles import CandleStore, audit_store
+    from fta.data import CandleStore, audit_store
     raw_syms = getattr(args, "symbols", ["BTCUSDT", "ETHUSDT"])
     if isinstance(raw_syms, str):
         raw_syms = raw_syms.split(",")
@@ -314,11 +311,34 @@ def cmd_data(args) -> int:
         symbols.extend([x.strip().upper() for x in str(s).split(",") if x.strip()])
     store = CandleStore(path=getattr(args, "db", "candles.db"))
     try:
-        report = audit_store(store, symbols, lookback_minutes=int(getattr(args, "lookback_minutes", 1440)))
+        if action == "audit":
+            report = audit_store(store, symbols, lookback_minutes=int(getattr(args, "lookback_minutes", 1440)))
+            _print(report)
+            return 0 if report.get("ok") else 1
+        if action == "build":
+            # historical build: bulk (data.binance.vision) + REST; resumable; rate-limited.
+            from fta.binance import BinanceBroker
+            from fta.data.rest import build_history_from_bulk_then_rest
+            cfg = _cfg(args)
+            broker = BinanceBroker(cfg)
+            out = {"action": "build", "days": int(getattr(args, "days", 365)), "symbols": {}}
+            for sym in symbols:
+                out["symbols"][sym] = build_history_from_bulk_then_rest(broker, store, sym, days=int(getattr(args, "days", 365)))
+                # post-build audit summary for symbol
+                now_ms = int(time.time()*1000)
+                start_ms = now_ms - int(getattr(args, "days", 365))*24*60*60*1000
+                rows = store.fetch_range(sym, start_ms, now_ms, "1m")
+                out["symbols"][sym]["rows_total"] = len(rows)
+                out["symbols"][sym]["date_range"] = ([time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(rows[0].t)) , time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(rows[-1].t))] if rows else None)
+                out["symbols"][sym]["duplicates"] = store.duplicates(sym)
+                out["symbols"][sym]["missing_minutes"] = len(store.missing_minutes(sym, start_ms, now_ms))
+                out["symbols"][sym]["filled_candles"] = store.filled_count(sym, start_ms, now_ms)
+            _print(out)
+            return 0
+        print(f"unknown data action: {action}", file=sys.stderr)
+        return 2
     finally:
         store.close()
-    _print(report)
-    return 0 if report.get("ok") else 1
 
 
 def app_available(args) -> bool:
@@ -391,10 +411,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(fn=cmd_serve)
 
     sp = sub.add_parser("data", help="candle store tools")
-    sp.add_argument("data_action", choices=["audit"], help="data action")
+    sp.add_argument("data_action", choices=["audit","build"], help="data action")
     sp.add_argument("--symbols", nargs="+", default=["BTCUSDT", "ETHUSDT"])
     sp.add_argument("--db", default="candles.db")
     sp.add_argument("--lookback-minutes", type=int, default=1440)
+    sp.add_argument("--days", type=int, default=365, help="history days for build")
     sp.set_defaults(fn=cmd_data)
     return p
 

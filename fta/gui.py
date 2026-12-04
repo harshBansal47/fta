@@ -149,9 +149,12 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                         # periodic REST reconciliation/backfill (authoritative)
                         _sync_candles(broker, store, book, sym, cfg)
                         frames = book.frames(warmup=getattr(cfg, "warmup_candles", 100))
-                        if not {"1m","5m","15m","1h","4h"}.issubset(frames):
+                        now_ms = int(time.time()*1000)
+                        start_ms = now_ms - book.need*60_000
+                        blocking = store.has_blocking_gaps(sym, start_ms, now_ms, "1m")
+                        if blocking or not {"1m","5m","15m","1h","4h"}.issubset(frames):
                             with _runner_lock:
-                                runner_state["last_action"] = "skip"; runner_state["last_reason"] = "insufficient_frames"; runner_state["last_tick_ts"] = time.time(); runner_state["data_healthy"] = book.data_healthy(); runner_state["ws_connected"] = bool(getattr(ws,'connected',False))
+                                runner_state["last_action"] = "skip"; runner_state["last_reason"] = "blocking_gaps" if blocking else "insufficient_frames"; runner_state["last_tick_ts"] = time.time(); runner_state["data_healthy"] = book.data_healthy() and not blocking; runner_state["ws_connected"] = bool(getattr(ws,'connected',False))
                             continue
                         ctx = _build_ctx(broker, sym, cfg)
                         ctx_last = book.last_open_time_ms
