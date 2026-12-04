@@ -170,7 +170,8 @@ class BinanceBroker:
             file_key, file_secret = resolve_secrets(
                 testnet=self.cfg.testnet, key_env=key_env, sec_env=sec_env)
         except Exception:                                # noqa: BLE001
-            pass
+            from fta.log import exception
+            exception("could not read local secrets file")
         self.api_key = api_key or file_key
         self.api_secret = api_secret or file_secret
         self.base = TESTNET_BASE if self.cfg.testnet else LIVE_BASE
@@ -188,7 +189,8 @@ class BinanceBroker:
                                           key_env=self.cfg.api_key_env,
                                           sec_env=self.cfg.api_secret_env)
         except Exception:                                # noqa: BLE001
-            pass
+            from fta.log import exception
+            exception("could not refresh credentials from local secrets file")
         self.api_key = key
         self.api_secret = secret
         self._exchange_info_cache = None
@@ -330,7 +332,8 @@ class BinanceBroker:
                 if code is not None or msg:
                     detail = f"Binance {code}: {msg}" if code is not None else f"Binance: {msg}"
         except Exception:
-            pass
+            from fta.log import debug
+            debug(f"could not parse exchange error body for {area}")
         return f"{area} confirmation failed: {detail}"
 
     def set_margin_mode_and_leverage(self, symbol: str, leverage: int,
@@ -486,7 +489,8 @@ class BinanceBroker:
                 if _field(o, "symbol") == symbol and str(cid).startswith(prefix or BOT_ORDER_PREFIX):
                     self.cancel_order(symbol, cid)
         except Exception:
-            pass
+            from fta.log import exception
+            exception(f"cancel own regular orders failed for {symbol}")
 
     def cancel_own_algo_orders(self, symbol, prefix=None) -> None:
         """Cancel ONLY bot-owned algo orders (clientAlgoId prefixed); never manual orders. Individual DELETEs."""
@@ -497,7 +501,8 @@ class BinanceBroker:
                 if str(cid).startswith(prefix):       # cancel ALL bot-owned algo (stop + TP + trailing), not just stops
                     self.cancel_algo_order(symbol, algo_id=_field(o, "algoId", "orderId"), client_algo_id=cid)
         except Exception:
-            pass
+            from fta.log import exception
+            exception(f"cancel own algo orders failed for {symbol}")
 
     def cancel_all_algo_orders(self, symbol) -> None:
         """DELETE /fapi/v1/algoOpenOrders (cancel ALL open algo orders for symbol; symbol REQUIRED).
@@ -505,7 +510,8 @@ class BinanceBroker:
         try:
             self._signed("DELETE", CANCEL_ALL_ALGO_ORDERS, {"symbol": symbol})
         except Exception:
-            pass
+            from fta.log import exception
+            exception(f"cancel all algo orders failed for {symbol}")
 
     def replace_stop(self, symbol, side, stop_price, client_id) -> bool:
         """update_stop (TIGHTEN only): cancel/replace via ALGO endpoints; NEVER leave a gap with no stop.
@@ -523,7 +529,8 @@ class BinanceBroker:
                     continue                                                # keep just-placed
                 self.cancel_algo_order(symbol, algo_id=oid, client_algo_id=cid)
         except Exception:
-            pass
+            from fta.log import exception
+            exception(f"replace_stop: could not cancel old stop for {symbol}")
         return True
 
     def cancel_order(self, symbol, client_id) -> bool:
@@ -538,7 +545,8 @@ class BinanceBroker:
         try:
             self._signed("DELETE", "/fapi/v1/allOpenOrders", {"symbol": symbol})
         except Exception:
-            pass
+            from fta.log import exception
+            exception(f"cancel all regular orders failed for {symbol}")
         self.cancel_all_algo_orders(symbol)
 
     def flatten(self, symbol) -> None:
@@ -556,9 +564,11 @@ class BinanceBroker:
                                   "quantity": abs(p["qty"]), "reduceOnly": "true",
                                   "newClientOrderId": "fta_flatten-" + hashlib.md5(str(time.time()).encode()).hexdigest()[:10]})
                 except Exception:
-                    pass                                  # keep trying to cancel; close attempted regardless
+                    from fta.log import exception
+                    exception(f"flatten: market close failed for {symbol}; will still cancel orders")
         except Exception:
-            pass
+            from fta.log import exception
+            exception(f"flatten: could not read positions for {symbol}")
         # 2) cancel leftover BOT-OWNED orders AFTER closing (req3 own-only); cancel_all_* NOT used (req2);
         #    no stale fta_ order survives (req4). manual orders untouched.
         self.cancel_own_orders(symbol)
@@ -595,13 +605,15 @@ class BinanceBroker:
                 if _field(o, "symbol") == symbol and _is_protected(o):
                     return True
         except Exception:
-            pass
+            from fta.log import warn
+            warn(f"_has_stop: could not read open orders for {symbol}")
         try:
             for o in self.open_algo_orders(symbol):
                 if _is_protected(o):
                     return True
         except Exception:
-            pass
+            from fta.log import warn
+            warn(f"_has_stop: could not read algo orders for {symbol}")
         return False
 
     def open_orders(self) -> list:

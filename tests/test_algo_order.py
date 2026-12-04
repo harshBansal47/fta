@@ -389,7 +389,7 @@ def test_full_reconcile_after_stream_reconnect():
     from fta.config import Config as C
     b = AuditFake([], [], [], stop_ok=True)
     ex = ExecutionService(b, C(), log=lambda *_: None, sleep=lambda s: None)
-    r = Runner(C(), ex, mode="testnet_rules_only", alerts=None)
+    r = Runner(C(), ex, mode="rules_only", alerts=None)
     issues = r.on_user_stream_reconnect(known_symbols=["BTCUSDT"], stop_price_for=lambda p: 99.0)
     assert isinstance(issues, list)                                  # full reconcile + protection audit
 

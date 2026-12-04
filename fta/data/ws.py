@@ -35,9 +35,11 @@ class KlineWS:
 
     def _run(self):
         import json
+        from fta.log import exception, warn
         try:
             import websocket
         except Exception as e:
+            exception(f"kline WS {self.symbol}: websocket-client unavailable")
             if self.on_error: self.on_error(e)
             return
         base = getattr(self.broker, "ws_base", "wss://fstream.binance.com")
@@ -52,9 +54,11 @@ class KlineWS:
                     self.last_msg_ts = time.time()
                     self._handle_kline(json.loads(raw))
                 try: ws.close()
-                except Exception: pass
-            except Exception as e:
+                except Exception:                 # noqa: BLE001
+                    pass
+            except Exception as e:                # noqa: BLE001
                 self.connected = False
+                warn(f"kline WS {self.symbol}: {e}; reconnecting")
                 if self.on_error: self.on_error(e)
                 self._stop.wait(2)
                 try:
@@ -62,8 +66,8 @@ class KlineWS:
                     now_ms = (int(time.time()*1000)//BASE_MS)*BASE_MS
                     if last is not None and now_ms > last + BASE_MS:
                         self._backfill(last + BASE_MS, now_ms)
-                except Exception:
-                    pass
+                except Exception:                 # noqa: BLE001
+                    exception(f"kline WS {self.symbol}: gap backfill failed")
         self.connected = False
 
     def _handle_kline(self, msg: dict) -> bool:

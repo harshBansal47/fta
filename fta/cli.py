@@ -228,7 +228,8 @@ def cmd_serve(args) -> int:
     try:
         import uvicorn
     except Exception:                                       # noqa: BLE001
-        print("uvicorn not installed; pip install fastapi uvicorn", file=sys.stderr)
+        from fta.log import error as _err
+        _err("uvicorn not installed; pip install fastapi uvicorn")
         return 1
     from fta.ui_server import create_app
     config_path = (getattr(args, "config_path", None) or os.environ.get("FTA_CONFIG_PATH")
@@ -259,7 +260,8 @@ def cmd_gui(args) -> int:
     try:
         import uvicorn
     except Exception:                                       # noqa: BLE001
-        print("uvicorn not installed; pip install fastapi uvicorn", file=sys.stderr)
+        from fta.log import error as _err
+        _err("uvicorn not installed; pip install fastapi uvicorn")
         return 1
     from fta.gui import create_gui_app
     config_path = getattr(args, "config_path", None)
@@ -339,7 +341,8 @@ def cmd_data(args) -> int:
                 out["symbols"][sym]["filled_candles"] = store.filled_count(sym, start_ms, now_ms)
             _print(out)
             return 0
-        print(f"unknown data action: {action}", file=sys.stderr)
+        from fta.log import error as _err
+        _err(f"unknown data action: {action}")
         return 2
     finally:
         store.close()
@@ -425,8 +428,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    args = build_parser().parse_args(argv)
-    return int(args.fn(args) or 0)
+    try:
+        args = build_parser().parse_args(argv)
+        return int(args.fn(args) or 0)
+    except KeyboardInterrupt:
+        from fta.log import warn
+        warn("interrupted by user")
+        return 130
+    except SystemExit:
+        raise
+    except Exception:                                   # noqa: BLE001
+        from fta.log import exception
+        exception("fta command failed")
+        return 1
 
 
 if __name__ == "__main__":

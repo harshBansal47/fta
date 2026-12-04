@@ -7,6 +7,7 @@ The UI CANNOT modify risk/execution/config; kill switch + skill promote/rollback
 from __future__ import annotations
 
 from typing import Optional
+import asyncio
 
 from fta.app import Application
 from fta.ui import stoploss_preview, validate_inputs, cost_vs_pnl_panel
@@ -80,7 +81,7 @@ def create_app(app: Application, kill_cb=None, promote_cb=None, rollback_cb=None
         return not problems, problems, new_cfg
 
     @api.post("/api/environment")
-    def set_environment(payload: Optional[dict] = None):
+    async def set_environment(payload: Optional[dict] = None):
         """Dashboard environment switch (testnet ON/OFF)."""
         body = payload or {}
         val = body.get("testnet", body.get("mode"))
@@ -100,30 +101,30 @@ def create_app(app: Application, kill_cb=None, promote_cb=None, rollback_cb=None
         except OSError as e:                            # noqa: BLE001
             return {"ok": False, "problems": [f"could not persist config: {e}"]}
         app.cfg = new_cfg
-        sync_app(app, new_cfg)
+        await asyncio.to_thread(sync_app, app, new_cfg)
         return {"ok": True, "testnet": new_cfg.testnet,
                 "mode": "LIVE" if not new_cfg.testnet else "TESTNET"}
 
     @api.post("/api/inputs")
-    def apply_inputs(payload: Optional[dict] = None):
+    async def apply_inputs(payload: Optional[dict] = None):
         payload = payload or {}
         values = payload.get("values", payload) if isinstance(payload, dict) else payload
-        ok, problems, applied = _apply_inputs(values)
+        ok, problems, applied = await asyncio.to_thread(_apply_inputs, values)
         return {"ok": ok, "problems": problems, "config": public_view(app.cfg),
                 "applied": public_view(applied) if applied else None}
 
     @api.post("/api/inputs/start")
-    def apply_inputs_and_start(payload: Optional[dict] = None):
+    async def apply_inputs_and_start(payload: Optional[dict] = None):
         payload = payload or {}
         values = payload.get("values", payload) if isinstance(payload, dict) else payload
-        ok, problems, applied = _apply_inputs(values)
+        ok, problems, applied = await asyncio.to_thread(_apply_inputs, values)
         result = {"ok": ok, "applied": bool(applied), "problems": list(problems), "started": False,
                   "config_path": config_path}
         if not ok:
             result["note"] = "agent NOT started. See problems. Configuration is applied only when every check passes."
             return result
         try:
-            checks = app.startup_checks()
+            checks = await asyncio.to_thread(app.startup_checks)
         except Exception as e:                                # noqa: BLE001
             result["ok"] = False; result["note"] = f"startup checks raised: {e}"; return result
         result["startup"] = checks
@@ -170,8 +171,8 @@ def create_app(app: Application, kill_cb=None, promote_cb=None, rollback_cb=None
         return alerts
 
     @api.post("/api/kill_switch")
-    def kill():
-        app.kill_switch()
+    async def kill():
+        await asyncio.to_thread(app.kill_switch)
         if kill_cb:
             kill_cb()
         alerts.append({"kind": "kill_switch", "message": "kill switch activated"})

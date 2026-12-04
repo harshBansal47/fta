@@ -2,11 +2,11 @@
 
 One event loop: data -> situation -> skill selection -> rule engine -> agent (when allowed
 by event rules + budget) -> RISK MANAGER (final veto) -> execution -> monitor.
-Modes: backtest, testnet_rules_only, testnet_advisory, testnet_agent, live_tiny.
+Modes (agent participation only; environment is separate): backtest, rules_only, advisory, agent.
 A mode can NEVER skip the risk manager or exchange-side stop. 
 POSITION MANAGEMENT stays rule-driven; agent only called for ambiguous cases; allowed agent
 actions stay hold/tighten_stop/exit; stops only tighten.
-BUDGET GUARD; rules-only fallback. GO-LIVE GATES; human enables each stage; code never advances itself.
+BUDGET GUARD; rules-only fallback.
 """
 from __future__ import annotations
 
@@ -25,13 +25,13 @@ from fta.skills.selector import select_skill, apply_skill_params, skill_size_fac
 from fta.skills import review as skill_review
 from fta.alerts import Alerts
 
-MODES = {"backtest", "testnet_rules_only", "testnet_advisory", "testnet_agent", "live_tiny"}
+MODES = {"backtest", "rules_only", "advisory", "agent"}
 
 
 class Runner:
     def __init__(self, cfg: Config, execution: ExecutionService, risk: Optional[RiskManager] = None,
                  agent=None, registry: Optional[SkillRegistry] = None, budget: Optional[BudgetGuard] = None,
-                 alerts: Optional[Alerts] = None, mode: str = "testnet_rules_only", memory=None):
+                 alerts: Optional[Alerts] = None, mode: str = "rules_only", memory=None):
         if mode not in MODES:
             raise ValueError(f"unknown mode {mode}")
         self.cfg = cfg; self.mode = mode
@@ -48,9 +48,9 @@ class Runner:
     def _apply_mode(self):
         # mode sets safe defaults; NEVER weakens fixed safety; NEVER skips risk/execution.
         # Advisory is decided ONLY by config so behaviour is identical in testnet and live.
-        self.agent_enabled = self.cfg.agent_enabled and self.mode in ("testnet_advisory", "testnet_agent", "live_tiny")
-        self.advisory = self.mode in ("testnet_advisory",) or self.cfg.agent_advisory_mode
-        if self.mode == "testnet_rules_only" or self.mode == "backtest":
+        self.agent_enabled = self.cfg.agent_enabled and self.mode in ("advisory", "agent")
+        self.advisory = self.mode == "advisory" or self.cfg.agent_advisory_mode
+        if self.mode in ("rules_only", "backtest"):
             self.agent_enabled = False
 
     def set_mode(self, mode: str, human_enabled: bool = False):

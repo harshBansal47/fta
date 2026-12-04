@@ -13,7 +13,10 @@ KINDS = {"reconciliation_mismatch", "stop_placement_failure", "daily_loss_limit"
 
 class Alerts:
     def __init__(self, sink: Callable[[str, str], None] = None):
-        self.sink = sink or (lambda kind, msg: print(f"[ALERT {kind}] {msg}"))
+        if sink is None:
+            from fta.log import error
+            sink = lambda kind, msg: error(f"ALERT {kind}: {msg}")
+        self.sink = sink
         self.history: List[tuple] = []
 
     def emit(self, kind: str, message: str):

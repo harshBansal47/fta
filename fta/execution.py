@@ -60,7 +60,8 @@ def _cancel_one(broker, kind, symbol, o):
         elif kind == "regular" and hasattr(broker, "cancel_order"):
             broker.cancel_order(symbol, cid or oid)
     except Exception:
-        pass
+        from fta.log import warn
+        warn(f"cancel {kind} order failed for {symbol} ({cid or oid})")
 
 
 def _is_own_order(o: dict) -> bool:
@@ -88,7 +89,11 @@ def _osym(o: dict):
 
 
 class ExecutionService:
-    def __init__(self, broker: Broker, cfg, log=print, sleep: Callable[[float], None] = lambda s: None, memory=None):
+    def __init__(self, broker: Broker, cfg, log=None, sleep: Callable[[float], None] = lambda s: None, memory=None):
+        if log is None:
+            from fta.log import log as _clog
+            log = lambda msg: _clog(msg, "warn" if any(w in str(msg).lower() for w in
+                                                         ("fail", "abort", "!!!", "error", "refus", "exhaust")) else "info")
         self.b, self.cfg, self.log, self.sleep = broker, cfg, log, sleep
         self.memory = memory                       # persistent SQLite trade log -> known own across restart (req1)
         self._last_stop_placed: dict = {}          # symbol -> ts, for sweep grace period
@@ -232,7 +237,8 @@ class ExecutionService:
             if "price" in inspect.signature(self.b.place_entry).parameters:
                 extra["price"] = c.entry
         except (ValueError, TypeError):
-            pass
+            from fta.log import debug
+            debug("place_entry signature introspection failed; sending without price")
         fill = self._retry(self.b.place_entry, sym, side, qty, tid + "-e", **extra)
         if not fill or fill.get("qty", 0) <= 0:
             return False
@@ -354,16 +360,18 @@ class ExecutionService:
                             own.update(res)
                         elif res:
                             own.update(r.get("symbol") for r in res if r.get("symbol"))
-                    except Exception:
-                        pass
+                    except Exception:                 # noqa: BLE001
+                        from fta.log import exception
+                        exception("known-own scan failed (continuing with other sources)")
         # fta_-prefixed orders on the exchange => own
         try:
             orders = (self.b.open_orders() if hasattr(self.b, "open_orders") else []) +                      [o for sym in own for o in (self.b.open_algo_orders(sym) if hasattr(self.b, "open_algo_orders") else [])]
             for o in orders:
                 if _is_own_order(o) and _osym(o):
                     own.add(_osym(o))
-        except Exception:
-            pass
+        except Exception:                             # noqa: BLE001
+            from fta.log import exception
+            exception("could not scan exchange orders for own symbols")
         return own
 
     def _has_stop(self, symbol: str, side: str = "long") -> bool:
@@ -514,8 +522,9 @@ class ExecutionService:
                 if fn is not None:
                     try:
                         fn(sym)
-                    except Exception:
-                        pass
+                    except Exception:                 # noqa: BLE001
+                        from fta.log import exception
+                        exception(f"emergency: {name} failed for {sym}")
 
     def kill_switch(self):
         """Explicit kill-switch: cancel_all_* + flatten everything, LOUD. (req2 cancel_all only here / emergency.)"""

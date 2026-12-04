@@ -121,6 +121,9 @@ def build_history_from_bulk_then_rest(broker, store: CandleStore, symbol: str, *
     def report(phase: str, **details):
         if progress:
             progress({"phase": phase, **details})
+        else:
+            from fta.log import log as _log
+            _log(f"{symbol} history {phase} {details}", "warn" if "error" in phase else "info")
 
     # bulk monthly for completed months before current month
     if fetch_bytes is None:

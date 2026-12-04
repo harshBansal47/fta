@@ -29,7 +29,7 @@ class FakeBroker:
     def open_positions(self): return self._pos
 
 
-def _runner(mode="testnet_rules_only", stop_ok=True, agent=None, registry=None):
+def _runner(mode="rules_only", stop_ok=True, agent=None, registry=None):
     b = FakeBroker(stop_ok)
     ex = ExecutionService(b, cfg, log=lambda *_: None, sleep=lambda s: None)
     reg = registry or SkillRegistry("/tmp/opencode/skills_runner", skill_bounds=cfg.skill_bounds).seed_starters()
@@ -48,16 +48,16 @@ def _ctx2():
 
 
 def test_modes():
-    assert {"backtest", "testnet_rules_only", "testnet_advisory", "testnet_agent", "live_tiny"} <= MODES
+    assert {"backtest", "rules_only", "advisory", "agent"} <= MODES
     r, _ = _runner()
-    r.set_mode("live_tiny")
-    assert r.mode == "live_tiny"
+    r.set_mode("agent")
+    assert r.mode == "agent"
 
 
 def test_advisory_identical_in_testnet_and_live():
     # Only endpoint/credentials/money differ between environments; decision behaviour must match.
-    t, _ = _runner(mode="testnet_agent")
-    l, _ = _runner(mode="live_tiny")
+    t, _ = _runner(mode="agent")
+    l, _ = _runner(mode="advisory")
     assert t.advisory == l.advisory == cfg.agent_advisory_mode
     assert t.agent_enabled == l.agent_enabled
 
@@ -88,7 +88,7 @@ def test_cannot_skip_exchange_side_stop():
 
 
 def test_advisory_mode_no_order():
-    r, b = _runner(mode="testnet_advisory")
+    r, b = _runner(mode="advisory")
     r.agent_enabled = True
     out = r.tick("BTCUSDT", _frames(), _ctx2())
     assert out["action"] in ("advisory_enter", "skip", "veto", "no_skill_matches", "agent_not_called", "no_skill_matches")
@@ -96,7 +96,7 @@ def test_advisory_mode_no_order():
 
 
 def test_rules_only_when_no_agent():
-    r, b = _runner(mode="testnet_rules_only")
+    r, b = _runner(mode="rules_only")
     assert not r.agent_enabled
     out = r.tick("BTCUSDT", _frames(), _ctx2())
     assert out["action"] in ("entered", "skip", "veto", "execution_failed")
@@ -128,11 +128,9 @@ def test_forced_restart_reconcile_no_unprotected_position():
 
 def test_end_to_end_paper_run_each_mode():
     """Appended req 8: end-to-end paper run on synthetic data through runner in EACH mode."""
-    for mode in ("backtest", "testnet_rules_only", "testtest_advisory", "testnet_advisory", "testnet_agent"):
-        if mode == "testtest_advisory":
-            continue
+    for mode in ("backtest", "rules_only", "advisory", "agent"):
         r, b = _runner(mode=mode)
-        if mode == "testnet_agent":
+        if mode == "agent":
             r.agent_enabled = True; r.advisory = True
         out = r.tick("BTCUSDT", _frames(), _ctx2())
         assert "action" in out and "situation" in out

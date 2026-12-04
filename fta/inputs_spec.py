@@ -478,7 +478,8 @@ def sync_app(app, new_cfg: Config) -> None:
                 if callable(refresher):
                     refresher()
             except Exception:                     # noqa: BLE001
-                pass
+                from fta.log import exception
+                exception("could not switch broker endpoint/credentials")
             # Apply the human-set leverage/margin mode on the exchange right away. Best-effort:
             # `execution.setup_symbol` is also called before every entry and at startup, so a
             # rejected change (e.g. position open) is enforced again there.
@@ -488,7 +489,8 @@ def sync_app(app, new_cfg: Config) -> None:
                     for sym in (getattr(new_cfg, "symbols", ()) or ()):
                         setup(sym)
             except Exception:                     # noqa: BLE001
-                pass
+                from fta.log import exception
+                exception("could not apply leverage/margin mode on exchange (will retry at startup/entry)")
     budget = getattr(app, "budget", None)
     if budget is not None:
         for attr, field_name in (

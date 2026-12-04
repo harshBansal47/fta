@@ -141,10 +141,10 @@ math contradiction, not real-world profitability — validate by `fta.backtest.w
   token+cost→SQLite, model from config cheap-routine + strong-daily, **API key env only**, injectable, **not verified live**).
 - `fta.data_live` WS klines+mark-price **auto-reconnect**, gap detect, **REST backfill**, entries-blocked-until-consistent;
   **data.binance.vision bulk downloader + CHECKSUM**; REST gap; rate-limit note.
-- `fta.runner.Runner` event loop; modes **backtest/testnet_rules_only/testnet_advisory/testnet_agent/live_tiny**;
+- `fta.runner.Runner` event loop; modes **backtest/rules_only/advisory/agent** (agent participation only; environment is separate);
   **risk + exchange-side stop never skipped**; **rule-driven monitoring**; agent only ambiguous; **hold/tighten_stop/exit**;
   stops only tighten; budget + rules-only; `GoLiveGates`; **human enables each stage; code never advances**;
-  `live_tiny` requires human + gates. skill id+version recorded.
+  skill id+version recorded.
 - `fta.alerts` reconciliation mismatch, stop-placement failure, daily-loss, kill switch, data gap, skill auto-rollback.
 - `fta.ui_server` FastAPI scaffold (setup, positions/PnL, cost-vs-PnL, skill panel, decision log, kill switch; **not verified**).
 - `fta.sandbox` agent-written code (scrubbed env/no keys, no risk/execution/binance, no live wiring, human approval).
@@ -196,7 +196,7 @@ permissions and IP configuration; do not treat mocked tests or a green history s
 ```
 pytest -q                                  # 82 tests
 python -m fta.backtest ...                 # see tests; fta.backtest.run_backtest / walk_forward
-# modes via fta.runner.Runner(mode=...)    # backtest | testnet_rules_only | testnet_advisory | testnet_agent | live_tiny
+# modes via fta.runner.Runner(mode=...)    # backtest | rules_only | advisory | agent
 # skills: fta.skills.SkillRegistry(root).load()/seed_starters(); daily_review...
 ```
 
@@ -230,7 +230,7 @@ python -m fta.backtest ...                 # see tests; fta.backtest.run_backtes
 1. `pytest -q`. 
 2. set testnet keys env (trade-only no-withdrawal IP-whitelisted) → `python tests/capture_algo_fixtures.py`. Check output has no keys; share captured `tests/fixtures/algo_real/*.json`. 
 3. ~1yr 1m BTCUSDT+ETHUSDT (no sandbox network). `walk_forward`; **random-walk control: after-cost expectancy must NOT be positive**. 
-4. `testnet_rules_only` several weeks + forced restarts. 5. advisory only if it improves after-cost vs rules-only baseline net of API cost. (never skip gates.)
+4. `rules_only` several weeks + forced restarts. 5. advisory only if it improves after-cost vs rules-only baseline net of API cost. (never skip gates.)
 
 
 ## Three additions before multi-week testnet run

@@ -169,10 +169,19 @@ class CandleStore:
                 pass
             now = time.time()
             if buf and (len(buf) >= self.batch_size or now - last >= self.flush_interval_s or self._stop.is_set()):
-                self._flush(buf)
-                buf.clear(); last = now
+                try:
+                    self._flush(buf)
+                    buf.clear(); last = now
+                except Exception:                      # noqa: BLE001
+                    from fta.log import exception
+                    exception("candle store: flush failed; keeping rows buffered for retry")
+                    last = now
         if buf:
-            self._flush(buf)
+            try:
+                self._flush(buf)
+            except Exception:                          # noqa: BLE001
+                from fta.log import exception
+                exception("candle store: final flush failed")
 
     def _flush(self, rows: List[dict]) -> None:
         if not rows:

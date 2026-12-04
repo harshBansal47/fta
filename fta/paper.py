@@ -55,8 +55,9 @@ class PaperBroker:
             bid, ask = float(bt.get("bid") or 0), float(bt.get("ask") or 0)
             if bid > 0 and ask > 0:
                 return (bid + ask) / 2
-        except Exception:                                   # noqa: BLE001
-            pass
+        except Exception as e:                              # noqa: BLE001
+            from fta.log import debug
+            debug(f"paper: book ticker unavailable: {e}")
         return 0.0
 
     def mark_price(self, symbol: str) -> float:
@@ -72,8 +73,9 @@ class PaperBroker:
             p = float(price)
             if p > 0:
                 self._prices[symbol] = p
-        except (TypeError, ValueError):
-            pass
+        except (TypeError, ValueError) as e:
+            from fta.log import debug
+            debug(f"paper: ignoring invalid price {price!r}: {e}")
 
     def tag_position(self, symbol: str, skill_id=None, skill_version=None) -> None:
         pos = self._positions.get(symbol)
