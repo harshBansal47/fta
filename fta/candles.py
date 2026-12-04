@@ -47,6 +47,12 @@ CREATE TABLE IF NOT EXISTS conflicts (
 """
 
 
+def required_1m(warmup: int = WARMUP) -> int:
+    """1m candles needed so the SLOWEST required frame (4h) can warm up: (warmup+5) 4h bars + one bucket of slack.
+    A smaller window silently yields no 1h/4h frames, which blocks every entry ("insufficient_frames")."""
+    return (int(warmup) + 5) * (TF_SECONDS["4h"] // 60) + TF_SECONDS["4h"] // 60
+
+
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -172,7 +178,20 @@ class CandleStore:
                 for rec in table.to_pylist():
                     existing[int(rec["open_time"])] = rec
             except Exception:
+                # unreadable file: NEVER overwrite it with a partial day. Quarantine it; the missing minutes
+                # show up as gaps and are re-fetched from REST.
+                bad = f"{path}.corrupt-{_now_ms()}"
+                try:
+                    os.replace(path, bad)
+                except OSError:
+                    pass
                 existing = {}
+                sym = rows[0]["symbol"] if rows else ""
+                try:
+                    meta.execute("INSERT OR REPLACE INTO gaps(symbol,interval,start,end,detected_at,filled_at,attempts,status) VALUES(?,?,?,?,?,?,?,?)",
+                                 (sym, rows[0]["interval"], 0, 0, _now_ms(), None, 0, "open"))
+                except Exception:
+                    pass
         for row in rows:
             ot = int(row["open_time"])
             old = existing.get(ot)
@@ -381,15 +400,18 @@ class CandleStore:
 class CandleBook:
     """Per-symbol in-memory ring buffer hydrated from Parquet; incremental on closed 1m."""
 
-    def __init__(self, store: CandleStore, symbol: str, warmup: int = WARMUP, maxlen: int = 2000):
+    def __init__(self, store: CandleStore, symbol: str, warmup: int = WARMUP, maxlen: Optional[int] = None,
+                 need_1m: Optional[int] = None):
         self.store = store
         self.symbol = symbol
         self.warmup = warmup
-        self.maxlen = maxlen
+        self.need = int(need_1m) if need_1m else required_1m(warmup)       # contiguous 1m candles required for health
+        self.maxlen = int(maxlen) if maxlen else self.need + 1560           # keep a little more than needed
         self._lock = threading.Lock()
         self._m1: List[Candle] = []
         self.healthy = False
         self.last_open_time_ms: Optional[int] = None
+        self.confirmed_holes: set = set()
 
     def hydrate(self, end_ms: Optional[int] = None) -> None:
         end_ms = int(end_ms or _now_ms())
@@ -401,13 +423,51 @@ class CandleBook:
             self.healthy = self._is_contiguous_locked(end_ms)
 
     def _is_contiguous_locked(self, end_ms: int) -> bool:
-        if len(self._m1) < self.warmup:
+        """Healthy only if the WHOLE window needed for the slowest frame is gap-free. A hole anywhere in it would
+        silently shift higher-timeframe bars and distort EMA/ATR/ADX."""
+        if len(self._m1) < self.need:
             return False
-        tail = self._m1[-self.warmup:]
+        tail = self._m1[-self.need:]
         for a, b in zip(tail, tail[1:]):
             if int(b.t) - int(a.t) != 60:
                 return False
         return True
+
+    def missing_runs(self, start_ms: int, end_ms: int) -> List[tuple]:
+        """[(a_ms, b_ms)) runs of missing 1m candles inside [start_ms, end_ms). Used to drive REST backfill."""
+        with self._lock:
+            ts = [int(c.t) * 1000 for c in self._m1 if start_ms <= int(c.t) * 1000 < end_ms]
+        if not ts:
+            return [(start_ms, end_ms)] if end_ms > start_ms else []
+        runs = []
+        if ts[0] > start_ms:
+            runs.append((start_ms, ts[0]))
+        for a, b in zip(ts, ts[1:]):
+            if b - a > BASE_MS:
+                runs.append((a + BASE_MS, b))
+        if ts[-1] + BASE_MS < end_ms:
+            runs.append((ts[-1] + BASE_MS, end_ms))
+        return runs
+
+    def merge_closed(self, candles: Iterable[Candle], replace: bool = False, end_ms: Optional[int] = None) -> int:
+        """Insert closed 1m candles (sorted, de-duplicated). replace=True lets REST values overwrite (REST is
+        authoritative). Returns how many existing candles had DIFFERENT values (REST/WS mismatches)."""
+        mismatches = 0
+        with self._lock:
+            by_t = {int(c.t): c for c in self._m1}
+            for c in candles:
+                old = by_t.get(int(c.t))
+                if old is not None:
+                    if (old.o, old.h, old.l, old.c, old.v) != (c.o, c.h, c.l, c.c, c.v):
+                        mismatches += 1
+                        if replace:
+                            by_t[int(c.t)] = c
+                    continue
+                by_t[int(c.t)] = c
+            self._m1 = [by_t[t] for t in sorted(by_t)][-self.maxlen:]
+            self.last_open_time_ms = int(self._m1[-1].t) * 1000 if self._m1 else None
+            self.healthy = self._is_contiguous_locked(int(end_ms or _now_ms()))
+        return mismatches
 
     def on_closed_1m(self, c: Candle, end_ms: Optional[int] = None) -> bool:
         ot = int(c.t) * 1000
@@ -463,6 +523,8 @@ class CandleBook:
         warm = warmup or self.warmup
         frames = {}
         for tf in TF_SECONDS.keys():
+            if len(m1) < (warm + 5) * (TF_SECONDS[tf] // 60):
+                continue            # cannot warm up from this much history; do not waste time deriving it
             series = self._derive_strict(m1, tf)
             fr = compute_frame(series, swing_lookback=10, warmup=warm)
             if fr is not None:
@@ -613,20 +675,7 @@ class KlineWS:
                 while not self._stop.is_set():
                     raw = ws.recv()
                     self.last_msg_ts = time.time()
-                    msg = json.loads(raw)
-                    k = msg.get("k") or {}
-                    if not k.get("x"):
-                        continue
-                    ot = int(k.get("t", 0))
-                    c = Candle(t=ot // 1000, o=float(k["o"]), h=float(k["h"]), l=float(k["l"]), c=float(k["c"]), v=float(k["v"]))
-                    c.quote_volume = float(k.get("q", 0) or 0)
-                    c.trades = int(k.get("n", 0) or 0)
-                    c.taker_buy_base = float(k.get("V", 0) or 0)
-                    last = self.store.last_open_time(self.book.symbol, "1m")
-                    if last is not None and ot > last + BASE_MS:
-                        self._backfill(last + BASE_MS, ot)
-                    self.store.write_many([c], self.book.symbol, interval="1m", source="ws")
-                    self.book.hydrate()
+                    self._handle_kline(json.loads(raw))
                 try: ws.close()
                 except Exception: pass
             except Exception as e:
@@ -642,16 +691,77 @@ class KlineWS:
                     pass
         self.connected = False
 
+    def _handle_kline(self, msg: dict) -> bool:
+        """Closed candles only (kline.x). Gap -> REST backfill first. Idempotent for duplicate messages."""
+        k = msg.get("k") or {}
+        if not k.get("x"):
+            return False
+        ot = int(k.get("t", 0))
+        c = Candle(t=ot // 1000, o=float(k["o"]), h=float(k["h"]), l=float(k["l"]), c=float(k["c"]), v=float(k["v"]))
+        c.quote_volume = float(k.get("q", 0) or 0)
+        c.trades = int(k.get("n", 0) or 0)
+        c.taker_buy_base = float(k.get("V", 0) or 0)
+        last = self.book.last_open_time_ms
+        if last is not None and ot > last + BASE_MS:
+            self._backfill(last + BASE_MS, ot)
+        self.store.write_many([c], self.book.symbol, interval="1m", source="ws")
+        return self.book.merge_closed([c]) == 0
+
     def _backfill(self, start_ms: int, end_ms: int):
-        start_s = int(start_ms // 1000)
-        end_s = int(end_ms // 1000)
-        cursor = start_s
-        while cursor < end_s and not self._stop.is_set():
-            batch = self.broker.rest_klines(self.book.symbol, interval="1m", start=cursor, end=end_s, limit=1000)
-            if not batch:
-                break
-            closed = [c for c in batch if int(c.t)*1000 < end_ms]
-            if closed:
-                self.store.write_many(closed, self.book.symbol, interval="1m", source="rest")
-            cursor = int(batch[-1].t) + 60
-        self.book.hydrate(end_ms=end_ms)
+        backfill_range(self.broker, self.store, self.book, self.book.symbol, start_ms, end_ms, stop=self._stop)
+
+
+def backfill_range(broker, store: CandleStore, book: CandleBook, symbol: str, start_ms: int, end_ms: int,
+                   page: int = 1000, max_pages: int = 80, stop=None) -> int:
+    """REST-fetch CLOSED 1m candles in [start_ms, end_ms), paged. Writes to the store (REST authoritative) and the
+    book. If the exchange itself has no candle for part of the range, that hole is recorded as confirmed_missing
+    (and remembered) instead of being re-requested forever. Returns the number of candles fetched."""
+    cursor, got = int(start_ms), 0
+    for _ in range(max_pages):
+        if cursor >= end_ms or (stop is not None and stop.is_set()):
+            break
+        batch = broker.rest_klines(symbol, interval="1m", start=cursor // 1000, end=end_ms // 1000 - 1, limit=page)
+        closed = [c for c in (batch or []) if start_ms <= int(c.t) * 1000 < end_ms]
+        if not closed:
+            store.record_gap(symbol, cursor, end_ms, "1m", status="confirmed_missing")
+            book.confirmed_holes.add((cursor, end_ms))
+            break
+        prev = cursor                                            # exchange has nothing wherever consecutive candles jump
+        for c in closed:
+            t_ms = int(c.t) * 1000
+            if t_ms > prev:
+                store.record_gap(symbol, prev, t_ms, "1m", status="confirmed_missing")
+                book.confirmed_holes.add((prev, t_ms))
+            prev = t_ms + BASE_MS
+        store.write_many(closed, symbol, interval="1m", source="rest")
+        book.merge_closed(closed, replace=True, end_ms=end_ms)
+        got += len(closed)
+        nxt = (int(closed[-1].t) + 60) * 1000
+        if nxt <= cursor:
+            break
+        cursor = nxt
+    return got
+
+
+def sync_closed_1m(broker, store: CandleStore, book: CandleBook, symbol: str, now_ms: Optional[int] = None) -> dict:
+    """One sync step (call every minute). 1) fill every hole in the window the slowest frame needs (first run pages
+    ~26 REST calls per symbol; later runs fetch only the new minute), 2) re-check the last 3 closed candles against
+    REST (REST wins). Never stores the in-progress candle."""
+    now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    end_ms = (now_ms // BASE_MS) * BASE_MS                      # exclusive: the current minute is still forming
+    if book.last_open_time_ms is None:
+        book.hydrate(end_ms=end_ms)                             # fast restart from stored history
+    start_ms = end_ms - book.need * BASE_MS
+    fetched, runs = 0, 0
+    for a, b in book.missing_runs(start_ms, end_ms):
+        if (a, b) in book.confirmed_holes:
+            continue
+        runs += 1
+        fetched += backfill_range(broker, store, book, symbol, a, b)
+    recent = broker.rest_klines(symbol, interval="1m", start=(end_ms - 3 * BASE_MS) // 1000, end=end_ms // 1000 - 1, limit=5) or []
+    recent = [c for c in recent if end_ms - 3 * BASE_MS <= int(c.t) * 1000 < end_ms]
+    mismatches = book.merge_closed(recent, replace=True, end_ms=end_ms)
+    if recent:
+        store.write_many(recent, symbol, interval="1m", source="rest")
+    return {"fetched": fetched, "runs": runs, "mismatches": mismatches, "healthy": book.data_healthy(),
+            "candles": len(book.snapshot_1m())}

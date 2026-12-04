@@ -10,3 +10,6 @@ candles.db-shm
 candles.db-wal
 candles_parquet/
 data/parquet/
+data/
+candles*.db
+*.corrupt-*

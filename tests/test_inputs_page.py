@@ -118,10 +118,10 @@ def test_skill_bounds_and_pairs_round_trip():
 
 def test_consistency_enforced_reward_to_risk():
     # stop/target/min_rr mutually satisfiable; impossible combo rejected, nothing applied
-    new, problems = apply_overrides(Config(), {"stop_atr_mult": 2.0, "target_atr_mult": 1.0})
+    new, problems = apply_overrides(Config(), {"stop_atr_mult": 1.5, "target_atr_mult": 2.0})
     assert new is None and problems
     with pytest.raises(ConfigError):
-        Config(stop_atr_mult=2.0, target_atr_mult=1.0)
+        Config(stop_atr_mult=1.5, target_atr_mult=2.0)
 
 
 def test_ui_validation_enforced_margin_within_capital():
@@ -179,7 +179,7 @@ def test_api_inputs_rejects_without_applying(tmp_path):
     c = _client(tmp_path)
     before = c.get("/api/config").json()
     for values in ({"leverage": 10}, {"bogus": 1}, {"total_capital": "nope"},
-                   {"stop_atr_mult": 2.0, "target_atr_mult": 1.0}, {"margin_per_trade": 1e9}):
+                   {"stop_atr_mult": 1.5, "target_atr_mult": 2.0}, {"margin_per_trade": 1e9}):
         r = c.post("/api/inputs", json={"values": values})
         assert r.json()["ok"] is False and r.json()["problems"], values
     assert c.get("/api/config").json() == before           # nothing applied on any problem

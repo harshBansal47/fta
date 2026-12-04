@@ -103,23 +103,9 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                          ws_healthy=True, no_gaps=True)
 
     def _sync_candles(broker, store, book, symbol, cfg):
-        """REST backfill into canonical store; update in-memory book. Closed 1m only."""
-        last = store.last_open_time(symbol, "1m")
-        now_ms = int(time.time() * 1000)
-        # drop in-progress candle: closed only
-        end_ms = (now_ms // 60000) * 60000
-        if last is None:
-            start_s = int((end_ms - max(cfg.warmup_candles, 200) * 60000) / 1000)
-        else:
-            start_s = int(last / 1000) + 60
-        end_s = int(end_ms / 1000)
-        if start_s < end_s:
-            candles = broker.rest_klines(symbol, interval="1m", start=start_s, end=end_s, limit=1000)
-            # rest_klines returns Candle with t in seconds; ensure closed only
-            closed = [c for c in candles if int(c.t) * 1000 < end_ms]
-            if closed:
-                store.write_many(closed, symbol, interval="1m", source="rest")
-        book.hydrate(end_ms=end_ms)
+        """REST backfill into the canonical store; update the in-memory book. Closed 1m only."""
+        from fta.candles import sync_closed_1m
+        sync_closed_1m(broker, store, book, symbol)
         return book
 
     def _runner_loop():
@@ -135,7 +121,7 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                 runner_state["errors"] = (runner_state["errors"] + [str(e)])[-10:]
                 runner_state["last_action"] = "data_only"
                 runner_state["last_reason"] = f"trading runner unavailable: {e}"
-        store = CandleStore(path=os.path.join(os.getcwd(), "candles.db"))
+        store = CandleStore(path=os.path.join(os.getcwd(), "data", "testnet" if cfg.testnet else "live", "candles.db"))   # never mix environments
         books = {}
         streams = {}
         try:
