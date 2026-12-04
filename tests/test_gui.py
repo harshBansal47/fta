@@ -84,3 +84,10 @@ def test_dashboard_environment_switch(tmp_path):
     assert r.json()["ok"] and r.json()["mode"] == "TESTNET"
     assert c.get("/api/config").json()["testnet"] is True
     assert c.post("/api/environment", json={"testnet": "maybe"}).json()["ok"] is False
+
+
+def test_dashboard_post_helper_supports_json_body():
+    from pathlib import Path
+    from fta import gui
+    html = Path(gui.__file__).with_name("dashboard.html").read_text()
+    assert "function post(p,body)" in html          # env toggle must send {testnet: bool}

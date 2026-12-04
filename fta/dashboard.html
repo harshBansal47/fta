@@ -205,7 +205,7 @@ function preview(){var c=+$("i_cap").value||0,m=+$("i_mar").value||0,s=+$("i_sl"
 
 /* ---------- backend (ui_server.py) with demo fallback ---------- */
 function get(p){return fetch(API+p,{headers:{accept:"application/json"}}).then(function(r){if(!r.ok)throw 0;return r.json()})}
-function post(p){return fetch(API+p,{method:"POST"}).then(function(r){if(!r.ok)throw 0;return r.json()})}
+function post(p,body){var o={method:"POST"};if(body!==undefined){o.headers={"content-type":"application/json"};o.body=JSON.stringify(body)}return fetch(API+p,o).then(function(r){if(!r.ok)throw 0;return r.json()})}
 function setConn(ok,label){S.connected=!!ok;$("conn").className="pill "+(ok?"ok":"");$("connt").textContent=label||(ok?"Broker connected":"Offline mode")}
 var connected=false;
 function poll(){
