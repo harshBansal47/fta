@@ -169,7 +169,9 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
         from fta.data.store import HISTORY_DAYS
         runner = None
         try:
-            mode = "live_tiny" if not cfg.testnet else "testnet_rules_only"
+            # Same trading behaviour in testnet and live: only endpoint + credentials differ.
+            # Agent participation is controlled by agent_enabled / agent_advisory_mode in Inputs.
+            mode = "testnet_agent" if cfg.agent_enabled else "testnet_rules_only"
             runner = Runner(cfg, app.execution,
                             risk=getattr(app, "risk", None),
                             agent=None,
@@ -183,7 +185,9 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                 runner_state["errors"] = (runner_state["errors"] + [str(e)])[-10:]
                 runner_state["last_action"] = "data_only"
                 runner_state["last_reason"] = f"trading runner unavailable: {e}"
-        store = CandleStore(path=os.path.join(os.getcwd(), "data", "testnet" if cfg.testnet else "live", "candles.db"))   # never mix environments
+        # Single shared market-data store for both environments (testnet/live prices are
+        # assumed equivalent); only the trading endpoint and credentials switch.
+        store = CandleStore(path=os.path.join(os.getcwd(), "candles.db"))
         books = {}
         streams = {}
         initial_backfills = {}
@@ -467,70 +471,83 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
         return INPUTS_HTML
 
     # ---------- Secrets: WRITE-ONLY, separate file, never in Config/fta_config.json, never returned ----------
+    def _secret_alias_map():
+        from fta.secrets import MODE_SECRETS, SECRET_KEYS
+        m = {"binance_api_key": "BINANCE_API_KEY", "BINANCE_API_KEY": "BINANCE_API_KEY",
+             "binance_api_secret": "BINANCE_API_SECRET", "BINANCE_API_SECRET": "BINANCE_API_SECRET",
+             "api_key": "BINANCE_API_KEY", "api_secret": "BINANCE_API_SECRET"}
+        for mode, (key_name, sec_name) in MODE_SECRETS.items():
+            pairs = ((key_name, (f"binance_{mode}_api_key", f"{mode}_api_key",
+                                 key_name.lower(), key_name)),
+                     (sec_name, (f"binance_{mode}_api_secret", f"{mode}_api_secret",
+                                 sec_name.lower(), sec_name)))
+            for canon, aliases in pairs:
+                for alias in aliases:
+                    m[alias] = canon
+        return m
+
+    def _refresh_broker_credentials():
+        if app is None:
+            return
+        broker = getattr(getattr(app, "execution", None), "b", None)
+        refresher = getattr(broker, "refresh_credentials", None)
+        if callable(refresher):
+            refresher()
+
     @api.post("/api/secrets")
     def set_secrets(payload: Optional[dict] = None):
-        """Save Binance key/secret ONCE to a LOCAL gitignored secrets file (chmod 600).
+        """Save Binance keys for testnet AND/OR live to a LOCAL gitignored file (chmod 600).
 
-        Separate from `fta_config.json` / `Config`. Only env-var population; never returned,
-        never logged, never sent to agent. Existing env vars take precedence. Body keys:
-        `binance_api_key`/`binance_api_secret` (or `BINANCE_API_KEY`/`BINANCE_API_SECRET`).
+        Separate from `fta_config.json` / `Config`. Never returned, logged, or sent to the
+        agent. Accepts `binance_testnet_api_key/_secret`, `binance_live_api_key/_secret`,
+        and the legacy `binance_api_key/_secret` fallback pair.
         """
-        from fta.secrets import save_secrets, load_secrets, status, secrets_path
+        from fta.secrets import save_secrets, status, secrets_path
         payload = payload or {}
-        mapping = {"binance_api_key": "BINANCE_API_KEY", "BINANCE_API_KEY": "BINANCE_API_KEY",
-                   "binance_api_secret": "BINANCE_API_SECRET", "BINANCE_API_SECRET": "BINANCE_API_SECRET",
-                   "api_key": "BINANCE_API_KEY", "api_secret": "BINANCE_API_SECRET"}
         values = {}
         for k, v in payload.items():
-            canon = mapping.get(k)
+            canon = _secret_alias_map().get(k)
             if canon and isinstance(v, str) and v.strip():
                 values[canon] = v
         if not values:
             return {"ok": False, "problems": ["no recognized secret keys provided"],
-                    "status": status(key_env=cfg.api_key_env, sec_env=cfg.api_secret_env)}
-        key_env, sec_env = cfg.api_key_env, cfg.api_secret_env
+                    "status": status(key_env=cfg.api_key_env, sec_env=cfg.api_secret_env,
+                                     testnet=cfg.testnet)}
         stored = save_secrets(values, secrets_path())
-        load_secrets(key_env=key_env, sec_env=sec_env)
-        # sync an already-constructed broker; never expose key material in response
-        if app is not None:
-            broker = getattr(getattr(app, "execution", None), "b", None)
-            if broker is not None and hasattr(broker, "api_key"):
-                import os as _os
-                broker.api_key = _os.environ.get(key_env, broker.api_key)
-                broker.api_secret = _os.environ.get(sec_env, broker.api_secret)
+        _refresh_broker_credentials()
         return {"ok": True, "stored": stored, "path": secrets_path(),
-                "note": "saved locally, gitignored, chmod 600; never returned/logged/sent to agent; "
-                        "not in fta_config.json; env vars take precedence.",
-                "status": status(key_env=key_env, sec_env=sec_env)}
+                "note": "saved locally, gitignored, chmod 600; testnet and live keys are stored "
+                        "separately; never returned/logged/sent to agent; not in fta_config.json.",
+                "status": status(key_env=cfg.api_key_env, sec_env=cfg.api_secret_env,
+                                 testnet=cfg.testnet)}
 
     @api.get("/api/secrets/status")
     def secrets_status():
         """Presence ONLY — never reveal key material."""
         from fta.secrets import status
-        return status(key_env=cfg.api_key_env, sec_env=cfg.api_secret_env)
+        return status(key_env=cfg.api_key_env, sec_env=cfg.api_secret_env, testnet=cfg.testnet)
 
     @api.post("/api/secrets/clear")
     def clear_secrets(payload: Optional[dict] = None):
-        from fta.secrets import clear_secret
+        from fta.secrets import clear_secret, SECRET_KEYS, MODE_SECRETS
         key = (payload or {}).get("key")
-        canon = {"binance_api_key": "BINANCE_API_KEY", "BINANCE_API_SECRET": "BINANCE_API_SECRET",
-                 "binance_api_secret": "BINANCE_API_SECRET", "api_key": "BINANCE_API_KEY",
-                 "api_secret": "BINANCE_API_SECRET"}.get(key, key)
+        canon = _secret_alias_map().get(key, key)
+        if canon is not None and canon not in SECRET_KEYS:
+            return {"ok": False, "reason": "unknown_key"}
         remaining = clear_secret(canon)
-        if canon in ("BINANCE_API_KEY", "BINANCE_API_SECRET"):
+        if canon is None:                                   # clear all
+            for mode_pair in MODE_SECRETS.values():
+                for env_name in mode_pair:
+                    os.environ.pop(env_name, None)
+            os.environ.pop(cfg.api_key_env, None)
+            os.environ.pop(cfg.api_secret_env, None)
+        elif canon in ("BINANCE_API_KEY", "BINANCE_API_SECRET"):
             env_names = (cfg.api_key_env,) if canon == "BINANCE_API_KEY" else (cfg.api_secret_env,)
             for env_name in env_names:
                 os.environ.pop(env_name, None)
-        elif canon is None:
-            os.environ.pop(cfg.api_key_env, None)
-            os.environ.pop(cfg.api_secret_env, None)
-        if app is not None:
-            broker = getattr(getattr(app, "execution", None), "b", None)
-            if broker is not None:
-                if canon in ("BINANCE_API_KEY", None) and hasattr(broker, "api_key"):
-                  broker.api_key = ""
-                if canon in ("BINANCE_API_SECRET", None) and hasattr(broker, "api_secret"):
-                  broker.api_secret = ""
+        else:
+            os.environ.pop(canon, None)
+        _refresh_broker_credentials()
         return {"ok": True, "remaining": remaining}
 
     # ---------- display ----------

@@ -161,20 +161,37 @@ class BinanceBroker:
         self.cfg = cfg or Config()
         self.last_setup_error = ""
         key_env = self.cfg.api_key_env; sec_env = self.cfg.api_secret_env
-        # optional LOCAL gitignored secrets file populates env ONLY (existing env wins);
-        # keys are read from env here; never in Config; agent has no access. See fta.secrets.
+        # Optional LOCAL gitignored secrets file, with SEPARATE keys for testnet and live.
+        # Never in Config; agent has no access. See fta.secrets. Explicit args win, then
+        # mode-specific env/file, then the legacy generic pair.
+        file_key, file_secret = "", ""
         try:
-            from fta.secrets import load_secrets
-            load_secrets(key_env=key_env, sec_env=sec_env)
+            from fta.secrets import resolve_secrets
+            file_key, file_secret = resolve_secrets(
+                testnet=self.cfg.testnet, key_env=key_env, sec_env=sec_env)
         except Exception:                                # noqa: BLE001
             pass
-        self.api_key = api_key or os.environ.get(key_env, "")
-        self.api_secret = api_secret or os.environ.get(sec_env, "")
+        self.api_key = api_key or file_key
+        self.api_secret = api_secret or file_secret
         self.base = TESTNET_BASE if self.cfg.testnet else LIVE_BASE
         self.ws_base = WS_TESTNET if self.cfg.testnet else WS_LIVE
         self.request = request or _default_request
         self.timeout = timeout
         self._exchange_info_cache: Optional[dict] = None
+
+    def refresh_credentials(self) -> None:
+        """Re-read keys for the CURRENT cfg.testnet (called when GUI toggles testnet)."""
+        key, secret = "", ""
+        try:
+            from fta.secrets import resolve_secrets
+            key, secret = resolve_secrets(testnet=self.cfg.testnet,
+                                          key_env=self.cfg.api_key_env,
+                                          sec_env=self.cfg.api_secret_env)
+        except Exception:                                # noqa: BLE001
+            pass
+        self.api_key = key
+        self.api_secret = secret
+        self._exchange_info_cache = None
 
     # ---------------- transport / signing ----------------
     def _signed(self, method: str, path: str, params: Optional[dict] = None) -> dict:

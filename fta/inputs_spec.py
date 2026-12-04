@@ -429,6 +429,10 @@ def sync_app(app, new_cfg: Config) -> None:
                     broker.base = TESTNET_BASE if new_cfg.testnet else LIVE_BASE
                 if hasattr(broker, "ws_base"):
                     broker.ws_base = WS_TESTNET if new_cfg.testnet else WS_LIVE
+                # switch credentials with the endpoint (testnet and live keys are separate)
+                refresher = getattr(broker, "refresh_credentials", None)
+                if callable(refresher):
+                    refresher()
             except Exception:                     # noqa: BLE001
                 pass
     budget = getattr(app, "budget", None)

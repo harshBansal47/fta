@@ -165,6 +165,15 @@ candles, the current contiguous window is healthy and fresh, 1m/5m/15m/1h/4h/1w 
 WebSocket is connected with a recent message. A failed bulk file triggers REST repair for the entire missing run,
 not just small gaps. If REST cannot supply a missing candle, status remains blocked and the gap is reported.
 
+### One trading path for testnet and live
+The testnet toggle in Inputs is the single environment switch. It changes the REST/WS endpoints and selects
+the matching saved credentials (`BINANCE_TESTNET_API_KEY`/`_SECRET` vs `BINANCE_LIVE_API_KEY`/`_SECRET`,
+stored in the local gitignored `fta_secrets.json`; the legacy `BINANCE_API_KEY`/`_SECRET` pair remains a
+fallback for either mode). Market data uses **one shared store** (`candles.db`) for both environments, since
+testnet and live prices are assumed equivalent. Runner mode and advisory/agent behaviour are identical in
+both environments (`agent_enabled` / `agent_advisory_mode` in Inputs decide how the agent participates), so
+only endpoint, credentials, and fake-vs-real money differ.
+
 The 100-candle 4h warmup still needs 25,440 recent 1m candles (about 17.7 days). The runner keeps that bounded
 window in memory and derives 5m/15m/30m/1h/4h frames from it; 1d/1w bars are built from the persisted year of 1m
 history, so a year of minute candles is not retained in memory. Weekly frames require 50 complete weekly bars

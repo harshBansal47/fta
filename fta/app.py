@@ -64,7 +64,8 @@ def api_key_safety(cfg: Config) -> list:
     notes.append("optional LOCAL gitignored fta_secrets.json (chmod 600, fta.secrets) only populates env; "
                  "never returned/logged/sent to agent; existing env vars take precedence; env-only still works")
     if not cfg.testnet:
-        notes.append("LIVE MODE: confirm you intend real money; passed all go-live gates (doc 12)")
+        notes.append("LIVE MODE: real money; confirm startup checks and that LIVE keys are saved "
+                     "(testnet toggle in GUI switches endpoint + credentials together)")
     return notes
 
 

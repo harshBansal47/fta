@@ -54,6 +54,14 @@ def test_modes():
     assert r.mode == "live_tiny"
 
 
+def test_advisory_identical_in_testnet_and_live():
+    # Only endpoint/credentials/money differ between environments; decision behaviour must match.
+    t, _ = _runner(mode="testnet_agent")
+    l, _ = _runner(mode="live_tiny")
+    assert t.advisory == l.advisory == cfg.agent_advisory_mode
+    assert t.agent_enabled == l.agent_enabled
+
+
 def test_cannot_skip_risk_manager():
     r, b = _runner()
     r.risk.kill()

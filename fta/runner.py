@@ -46,16 +46,15 @@ class Runner:
         self._apply_mode()
 
     def _apply_mode(self):
-        # mode sets safe defaults; NEVER weakens fixed safety; NEVER skips risk/execution
+        # mode sets safe defaults; NEVER weakens fixed safety; NEVER skips risk/execution.
+        # Advisory is decided ONLY by config so behaviour is identical in testnet and live.
         self.agent_enabled = self.cfg.agent_enabled and self.mode in ("testnet_advisory", "testnet_agent", "live_tiny")
         self.advisory = self.mode in ("testnet_advisory",) or self.cfg.agent_advisory_mode
         if self.mode == "testnet_rules_only" or self.mode == "backtest":
             self.agent_enabled = False
-        if self.mode == "live_tiny":
-            self.advisory = False
 
     def set_mode(self, mode: str, human_enabled: bool = False):
-        """Human enables mode; live_tiny still requires remaining go-live gates."""
+        """Human selects a mode; advisory/agent behaviour follows config in every mode."""
         if mode not in MODES:
             raise ValueError("unknown mode")
         self.mode = mode; self._apply_mode()
