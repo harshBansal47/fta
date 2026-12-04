@@ -15,6 +15,7 @@ import dataclasses
 import json
 import os
 import sys
+import time
 from typing import List, Optional
 
 from fta.config import Config
@@ -37,7 +38,10 @@ def _cfg(args) -> Config:
     if getattr(args, "stop_pct", None) is not None:
         overrides["ui_stop_pct"] = args.stop_pct
     if getattr(args, "symbols", None):
-        overrides["symbols"] = tuple(s.strip() for s in args.symbols.split(",") if s.strip())
+        syms = args.symbols
+        if isinstance(syms, str):
+            syms = syms.split(",")
+        overrides["symbols"] = tuple(str(s).strip() for s in syms if str(s).strip())
     return dataclasses.replace(Config(), **overrides)
 
 
