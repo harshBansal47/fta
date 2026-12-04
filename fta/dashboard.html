@@ -72,6 +72,7 @@ svg text{fill:var(--mut);font-size:10px}.foot{color:var(--mut);font-size:11px;te
     <a href="/inputs" class="pill" style="text-decoration:none" title="Configure everything before starting the agent">⚙ Inputs</a>
     <button id="theme" class="sm" title="Toggle theme">◐</button>
     <button id="envToggle" class="sm" title="Switch between testnet and live trading">Switch to LIVE</button>
+    <button id="paperToggle" class="sm" title="Paper: virtual fills on live data, no real orders">Paper: OFF</button>
     <button id="runStart" class="sm">Start runner</button>
     <button id="runStop" class="sm">Stop runner</button>
     <button id="resetKill" class="sm">Reset kill/halt</button>
@@ -148,7 +149,8 @@ function tickDemo(){
 function render(){
   var cum=S.eq.length?S.eq[S.eq.length-1][1]:0,start=S.eq.length?S.eq[0][1]:0;
   var today=S.todayPnl!=null?S.todayPnl:cum-(S.eq.length>24?S.eq[S.eq.length-24][1]:start);
-  var modeText=S.live?(S.connected?"LIVE":"LIVE · DISCONNECTED"):"TESTNET";
+  var modeText=(S.live?(S.connected?"LIVE":"LIVE · DISCONNECTED"):"TESTNET")+(S.paper?" · PAPER":"");
+  if($("paperToggle")){$("paperToggle").textContent="Paper: "+(S.paper?"ON":"OFF");$("paperToggle").style.display=S.live?"":"none";}
   $("mode").textContent=modeText;$("mode").className="pill "+((S.live&&S.connected)?"l":(S.live?"bad":"t"));
   if($("sidebarMode"))$("sidebarMode").textContent=modeText;
   var r=S.runner||{}, dataStatuses=Object.values(r.data_status||{}), dataReady=!!r.running&&dataStatuses.length>0&&dataStatuses.every(function(d){return d.ready});
@@ -218,7 +220,7 @@ function poll(){
     // optional endpoints (add to ui_server.py; see brief): status, equity, decisions
     get("/api/equity").then(function(e){S.eq=e}).catch(function(){});
     get("/api/decisions").then(function(d){S.feed=d}).catch(function(){});
-    get("/api/status").then(function(s){S.live=(s.mode?s.mode!=="TESTNET":!!s.live);setConn(!!s.connected,s.connected?"Application wired":"Offline mode");S.pipe=s.pipeline||S.pipe;S.pipeNote=s.note||"";S.risk=Object.assign(S.risk,s.risk||{});S.stats=s.stats||S.stats;S.capital=s.capital||S.capital;S.dailyLimit=s.daily_loss_limit||S.dailyLimit;S.maxPos=s.max_positions||S.maxPos;S.marginFraction=(typeof s.margin_fraction==="number"?s.margin_fraction:S.marginFraction);S.account=s.account||S.account;if($("envToggle"))$("envToggle").textContent=S.live?"Switch to TESTNET":"Switch to LIVE";
+    get("/api/status").then(function(s){S.live=(s.mode?s.mode!=="TESTNET":!!s.live);setConn(!!s.connected,s.connected?"Application wired":"Offline mode");S.pipe=s.pipeline||S.pipe;S.pipeNote=s.note||"";S.risk=Object.assign(S.risk,s.risk||{});S.stats=s.stats||S.stats;S.capital=s.capital||S.capital;S.dailyLimit=s.daily_loss_limit||S.dailyLimit;S.maxPos=s.max_positions||S.maxPos;S.marginFraction=(typeof s.margin_fraction==="number"?s.margin_fraction:S.marginFraction);S.account=s.account||S.account;if(typeof s.paper_trading==="boolean")S.paper=s.paper_trading;if($("envToggle"))$("envToggle").textContent=S.live?"Switch to TESTNET":"Switch to LIVE";
       if(!S.previewLoaded&&s.config){S.previewLoaded=true;$("i_cap").value=s.config.total_capital;$("i_mar").value=s.config.margin_per_trade;$("i_sl").value=n(s.config.ui_stop_pct*100,2).replace(/,/g,"");$("i_rk").value=n(s.config.risk_per_trade_pct*100,2).replace(/,/g,"")}
       render()}).catch(function(){});
     get("/api/runner/status").then(function(r){S.runner=r||S.runner}).catch(function(){});
@@ -241,6 +243,14 @@ $("envToggle").addEventListener("click",function(){
     if($("envToggle"))$("envToggle").textContent=S.live?"Switch to TESTNET":"Switch to LIVE";
     feed("warn","environment switched to "+(S.live?"LIVE":"TESTNET"),"");render();poll();
   }).catch(function(){alert("Environment switch request failed. Check that the GUI backend is running at "+location.origin+".");feed("warn","environment switch request failed","");render()});
+});
+$("paperToggle").addEventListener("click",function(){
+  var next=!S.paper;
+  if(!confirm(next?"Enable PAPER trading? Live market data, but NO real orders will be sent to Binance.":"Disable PAPER trading? Real orders will be placed again."))return;
+  post("/api/paper_trading",{paper_trading:next}).then(function(r){
+    if(!r||r.ok===false){alert("Paper toggle failed: "+((r&&(r.reason||(r.problems||[]).join(", ")))||"unknown"));return}
+    S.paper=!!r.paper_trading;feed("warn","paper trading "+(S.paper?"ON":"OFF"),"");render();poll();
+  }).catch(function(){alert("Paper toggle request failed. Check the GUI backend.");});
 });
 $("runStop").addEventListener("click",function(){if(!connected){feed("info","demo: runner stop (connect backend)","");render();return} post("/api/runner/stop").then(function(){feed("info","runner stop requested","");poll()}).catch(function(){feed("warn","runner stop failed","");render()})});
 var armed=0,kt;$("kill").addEventListener("click",function(){var b=$("kill");

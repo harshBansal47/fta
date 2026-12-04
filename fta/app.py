@@ -63,7 +63,10 @@ def api_key_safety(cfg: Config) -> list:
     notes.append("keys read from env; never in trading config (fta_config.json / Config) / notes / logs / agent sandbox")
     notes.append("optional LOCAL gitignored fta_secrets.json (chmod 600, fta.secrets) only populates env; "
                  "never returned/logged/sent to agent; existing env vars take precedence; env-only still works")
-    if not cfg.testnet:
+    if getattr(cfg, "paper_trading", False):
+        notes.append("PAPER MODE: no real orders are sent; trades are simulated on live market data "
+                     "and recorded internally (results are not exchange fills)")
+    elif not cfg.testnet:
         notes.append("LIVE MODE: real money; confirm startup checks and that LIVE keys are saved "
                      "(testnet toggle in GUI switches endpoint + credentials together)")
     return notes
@@ -96,7 +99,8 @@ class Application:
         self.cfg.validate_consistency()
         problems = validate_inputs(self.cfg, symbols_validator=lambda s: self._symbol_ok(s))
         # one-way mode + per-symbol configured margin mode/leverage, verify exchange confirms (doc 8)
-        one_way_ok = self.execution.ensure_one_way()
+        paper = bool(getattr(self.cfg, "paper_trading", False))
+        one_way_ok = True if paper else self.execution.ensure_one_way()
         broker = getattr(self.execution, "b", None)
         setup_detail = getattr(broker, "last_setup_error", "") if broker is not None else ""
         if not one_way_ok:
@@ -104,7 +108,7 @@ class Application:
             if setup_detail:
                 problems.append(setup_detail)
         for sym in self.cfg.symbols:
-            if not self.execution.setup_symbol(sym):
+            if not (paper or self.execution.setup_symbol(sym)):
                 problems.append(f"could not confirm {self.cfg.margin_mode} {self.cfg.leverage}x for {sym}")
                 broker = getattr(self.execution, "b", None)
                 setup_detail = getattr(broker, "last_setup_error", "") if broker is not None else ""

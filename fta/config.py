@@ -38,6 +38,7 @@ class Config:
     margin_mode: str = "isolated"               # "isolated" or "cross" (human-set; applied on Binance)
     position_mode: str = "one_way"              # one-way position mode
     testnet: bool = True                        # testnet/live toggle; default SAFE
+    paper_trading: bool = False                 # virtual fills on live data; NO real Binance orders
 
     # --- UI inputs (design doc 3) ---
     symbols: tuple = ("BTCUSDT",)               # coins; validated vs exchangeInfo + brackets

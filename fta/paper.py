@@ -1,0 +1,276 @@
+"""Paper (virtual) trading broker.
+
+- Real/public Binance market data is delegated to a `BinanceBroker` (no API keys needed).
+- Every trading/account operation is simulated IN MEMORY: no signed request is ever sent.
+- The simulated state uses the exact shapes the real broker returns, so `ExecutionService`,
+  `RiskManager`, `Runner`, skills, agent, frames and SQLite trade recording are unchanged.
+- Stop/target hits are detected from the latest mark price via `update_price()` + `check_exits()`;
+  the caller closes through `Runner._close()` so PnL/fees/streak/skill are recorded identically.
+"""
+from __future__ import annotations
+
+import time
+from typing import Optional
+
+from fta.monitor import Position
+
+
+def build_broker(cfg):
+    """Single broker factory: real Binance adapter, or virtual fills on the same live data."""
+    from fta.binance import BinanceBroker
+    real = BinanceBroker(cfg)
+    if bool(getattr(cfg, "paper_trading", False)):
+        return PaperBroker(cfg, delegate=real)
+    return real
+
+
+class PaperBroker:
+    """Drop-in Broker for virtual fills using live public market data."""
+
+    def __init__(self, cfg, delegate=None):
+        self.cfg = cfg
+        if delegate is None:
+            from fta.binance import BinanceBroker
+            delegate = BinanceBroker(cfg)          # public data only; keys are irrelevant here
+        self.delegate = delegate
+        self.base = getattr(delegate, "base", "")
+        self.ws_base = getattr(delegate, "ws_base", "")
+        self.last_setup_error = ""
+        self._seq = 0
+        self._positions: dict[str, Position] = {}
+        self._entry_meta: dict[str, dict] = {}
+        self._algo: dict[str, dict] = {}
+        self._orders: dict[str, dict] = {}
+        self._prices: dict[str, float] = {}
+        self.realized_pnl_usd = 0.0
+
+    # ------------------------------------------------------------------ helpers
+    def _id(self, tag: str) -> str:
+        self._seq += 1
+        return f"fta_{self._seq:012d}-{tag}"
+
+    def _book_mid(self, symbol: str) -> float:
+        try:
+            bt = self.delegate.book_ticker(symbol)
+            bid, ask = float(bt.get("bid") or 0), float(bt.get("ask") or 0)
+            if bid > 0 and ask > 0:
+                return (bid + ask) / 2
+        except Exception:                                   # noqa: BLE001
+            pass
+        return 0.0
+
+    def mark_price(self, symbol: str) -> float:
+        return float(self._prices.get(symbol) or self._book_mid(symbol) or 0.0)
+
+    def refresh_price(self, symbol: str) -> float:
+        """Pull the latest mid from public book ticker and remember it."""
+        self.update_price(symbol, self._book_mid(symbol))
+        return self.mark_price(symbol)
+
+    def update_price(self, symbol: str, price: float) -> None:
+        try:
+            p = float(price)
+            if p > 0:
+                self._prices[symbol] = p
+        except (TypeError, ValueError):
+            pass
+
+    def tag_position(self, symbol: str, skill_id=None, skill_version=None) -> None:
+        pos = self._positions.get(symbol)
+        if pos is None:
+            return
+        if skill_id:
+            pos.skill_id = skill_id
+        if skill_version:
+            pos.skill_version = str(skill_version)
+
+    def check_exits(self) -> list[tuple[Position, float, str]]:
+        """Return (position, exit_price, reason) for simulated stop/target hits. Does not close."""
+        out = []
+        for sym, pos in list(self._positions.items()):
+            price = self.mark_price(sym)
+            if price <= 0:
+                continue
+            sgn = 1 if pos.side == "long" else -1
+            hit_stop = price <= pos.stop if sgn > 0 else price >= pos.stop
+            hit_tp = price >= pos.target if sgn > 0 else price <= pos.target
+            if hit_stop:
+                out.append((pos, price, "virtual_stop_loss"))
+            elif hit_tp:
+                out.append((pos, price, "virtual_take_profit"))
+        return out
+
+    # ------------------------------------------------------------------ public market data (delegated)
+    def exchange_info(self):
+        return self.delegate.exchange_info()
+
+    def symbol_info(self, symbol: str):
+        return self.delegate.symbol_info(symbol)
+
+    def funding(self, symbol: str) -> dict:
+        return self.delegate.funding(symbol)
+
+    def book_ticker(self, symbol: str) -> dict:
+        return self.delegate.book_ticker(symbol)
+
+    def order_book_depth_usd(self, symbol: str, levels: int = 5) -> float:
+        return self.delegate.order_book_depth_usd(symbol, levels=levels)
+
+    def rest_klines(self, symbol: str, interval: str = "1m", start=None, end=None, limit: int = 1000):
+        return self.delegate.rest_klines(symbol, interval=interval, start=start, end=end, limit=limit)
+
+    # bracket data is simulated locally (never signed)
+    def leverage_brackets(self, symbol: str) -> list:
+        return []
+
+    def max_leverage_at_notional(self, symbol: str, notional: float) -> int:
+        return int(self.cfg.leverage)
+
+    def maint_margin_rate_at_notional(self, symbol: str, notional: float) -> float:
+        return float(self.cfg.maint_margin_rate)
+
+    def symbol_info_for(self, symbol: str, planned_notional: Optional[float] = None):
+        return self.symbol_info(symbol)
+
+    def validate_symbol(self, symbol: str, planned_notional: Optional[float] = None) -> bool:
+        info = self.symbol_info(symbol)
+        return bool(info and info.tradable())
+
+    # ------------------------------------------------------------------ setup/credentials (no-op)
+    def set_margin_mode_and_leverage(self, symbol: str, leverage: int, margin_mode: str = "isolated") -> bool:
+        self.last_setup_error = ""
+        return True
+
+    def set_isolated_leverage(self, symbol: str, leverage: int) -> bool:
+        return self.set_margin_mode_and_leverage(symbol, leverage, "isolated")
+
+    def set_position_mode_one_way(self) -> bool:
+        return True
+
+    def refresh_credentials(self) -> None:
+        """Keep the public-data delegate aligned with the active environment."""
+        from fta.binance import TESTNET_BASE, LIVE_BASE, WS_TESTNET, WS_LIVE
+        d = self.delegate
+        d.cfg = self.cfg
+        d.base = TESTNET_BASE if self.cfg.testnet else LIVE_BASE
+        d.ws_base = WS_TESTNET if self.cfg.testnet else WS_LIVE
+        refresher = getattr(d, "refresh_credentials", None)
+        if callable(refresher):
+            refresher()
+        self.base, self.ws_base = d.base, d.ws_base
+
+    # ------------------------------------------------------------------ simulated trading
+    def place_entry(self, symbol: str, side: str, qty: float, client_id: str, price=None) -> dict:
+        qty = abs(float(qty))
+        px = float(price) if price else self.mark_price(symbol)
+        if px <= 0 or qty <= 0:
+            return {}
+        margin = px * qty / max(1.0, float(self.cfg.leverage))
+        pos = Position(symbol=symbol, side=side, entry=px, stop=px, target=px, qty=qty,
+                       margin=margin, opened_ts=time.time(),
+                       initial_stop_distance=max(px * float(self.cfg.ui_stop_pct), 1e-9))
+        pos.stop_path = []
+        self._positions[symbol] = pos
+        self._entry_meta[symbol] = {"entry_id": client_id, "margin": margin}
+        self._orders[client_id] = {"symbol": symbol, "clientOrderId": client_id, "orderId": client_id,
+                                    "type": "MARKET", "status": "FILLED", "executedQty": qty}
+        return {"qty": qty, "order_id": client_id, "raw": {"status": "FILLED"}}
+
+    def place_stop(self, symbol: str, side: str, stop_price: float, client_id: str) -> bool:
+        pos = self._positions.get(symbol)
+        if pos is not None:
+            pos.stop = float(stop_price)
+            pos.stop_path.append(float(stop_price))
+            if pos.entry:
+                pos.initial_stop_distance = abs(pos.entry - float(stop_price)) or pos.initial_stop_distance
+        self._algo[client_id] = {"symbol": symbol, "algoId": client_id, "clientAlgoId": client_id,
+                                 "algoStatus": "NEW", "type": "STOP_MARKET", "stopPrice": float(stop_price),
+                                 "closePosition": True, "side": side}
+        return True
+
+    def place_take_profit(self, symbol: str, side: str, price: float, client_id: str) -> bool:
+        pos = self._positions.get(symbol)
+        if pos is not None:
+            pos.target = float(price)
+        self._algo[client_id] = {"symbol": symbol, "algoId": client_id, "clientAlgoId": client_id,
+                                 "algoStatus": "NEW", "type": "TAKE_PROFIT_MARKET", "stopPrice": float(price),
+                                 "closePosition": True, "side": side}
+        return True
+
+    def replace_stop(self, symbol: str, side: str, stop_price: float, client_id: str) -> bool:
+        for cid, o in list(self._algo.items()):
+            if o.get("symbol") == symbol and o.get("type") == "STOP_MARKET":
+                self._algo.pop(cid, None)
+        return self.place_stop(symbol, side, stop_price, client_id or self._id("s"))
+
+    def open_positions(self) -> list:
+        out = []
+        for sym, pos in self._positions.items():
+            sgn = 1 if pos.side == "long" else -1
+            out.append({"symbol": sym, "side": pos.side, "qty": sgn * pos.qty, "margin": pos.margin,
+                        "entry": pos.entry, "has_stop": any(o.get("symbol") == sym and o.get("type") == "STOP_MARKET"
+                                                            for o in self._algo.values()),
+                        "mark_price": self.mark_price(sym)})
+        return out
+
+    def open_orders(self) -> list:
+        return list(self._orders.values())
+
+    def open_algo_orders(self, symbol: Optional[str] = None) -> list:
+        return [o for o in self._algo.values() if symbol is None or o.get("symbol") == symbol]
+
+    def historical_algo_orders(self, symbol: Optional[str] = None, **kw) -> list:
+        return self.open_algo_orders(symbol)
+
+    def reconciliation_snapshot(self, symbols=None) -> dict:
+        syms = list(symbols or self._positions.keys())
+        return {"positions": self.open_positions(), "open_orders": self.open_orders(),
+                "open_algo_orders": [o for s in syms for o in self.open_algo_orders(s)]}
+
+    def query_algo_order(self, algo_id=None, client_algo_id=None, symbol=None) -> dict:
+        key = client_algo_id or algo_id
+        o = self._algo.get(key)
+        if not o:
+            for cand in self._algo.values():
+                if cand.get("algoId") == key or cand.get("clientAlgoId") == key:
+                    o = cand; break
+        return {"ok": bool(o), "raw": o or {}, "status": o.get("algoStatus", "") if o else ""}
+
+    def cancel_order(self, symbol: str, client_id: str) -> bool:
+        return self._orders.pop(client_id, None) is not None
+
+    def cancel_algo_order(self, symbol: str, algo_id=None, client_algo_id=None) -> bool:
+        key = client_algo_id or algo_id
+        return self._algo.pop(key, None) is not None
+
+    def cancel_own_orders(self, symbol: str, prefix: Optional[str] = None) -> None:
+        for cid, o in list(self._orders.items()):
+            if o.get("symbol") == symbol and str(cid).startswith("fta_"):
+                self._orders.pop(cid, None)
+
+    def cancel_own_algo_orders(self, symbol: str, prefix: Optional[str] = None) -> None:
+        for cid, o in list(self._algo.items()):
+            if o.get("symbol") == symbol and str(cid).startswith("fta_"):
+                self._algo.pop(cid, None)
+
+    def cancel_all_algo_orders(self, symbol: str) -> None:
+        for cid, o in list(self._algo.items()):
+            if o.get("symbol") == symbol:
+                self._algo.pop(cid, None)
+
+    def cancel_all_orders(self, symbol: str) -> None:
+        for cid, o in list(self._orders.items()):
+            if o.get("symbol") == symbol:
+                self._orders.pop(cid, None)
+        self.cancel_all_algo_orders(symbol)
+
+    def flatten(self, symbol: str) -> None:
+        self._positions.pop(symbol, None)
+        self._entry_meta.pop(symbol, None)
+        self.cancel_all_orders(symbol)
+
+    def balances(self) -> dict:
+        return {"USDT": float(self.cfg.total_capital) + self.realized_pnl_usd}
+
+    def on_position_closed(self, symbol: str) -> None:
+        self.cancel_own_orders(symbol)

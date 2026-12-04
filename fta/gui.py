@@ -304,7 +304,21 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                                          no_gaps=not blocking and readiness["data_healthy"],
                                          last_candle_close_ts=ctx_last_close)
                         if runner is not None:
+                            # PAPER mode: mark live price, close simulated stop/TP hits through the
+                            # normal _close path (so PnL/streak/skill are recorded), then evaluate.
+                            if bool(getattr(cfg, "paper_trading", False)) and hasattr(broker, "check_exits"):
+                                broker.refresh_price(sym)
+                                for pos, exit_px, why in broker.check_exits():
+                                    try:
+                                        runner._close(pos, exit_px, why)
+                                    except Exception as e:  # noqa: BLE001
+                                        runner_state["errors"] = (runner_state["errors"] + [f"paper_close:{e}"])[-10:]
                             res = runner.tick(sym, frames, ctx)
+                            if bool(getattr(cfg, "paper_trading", False)) and hasattr(broker, "tag_position"):
+                                cand = res.get("candidate")
+                                if cand is not None:
+                                    broker.tag_position(sym, skill_id=res.get("skill_id"),
+                                                        skill_version=res.get("skill_version"))
                             last_action, last_reason = res.get("action"), res.get("reason")
                             ticks_inc = 1
                         else:
@@ -376,6 +390,47 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
         if testnet is None:
             return {"ok": True, "testnet": cfg.testnet, "mode": "LIVE" if not cfg.testnet else "TESTNET"}
         return set_environment({"testnet": testnet})
+
+    def _rebuild_broker(new_cfg):
+        from fta.paper import build_broker
+        broker = build_broker(new_cfg)
+        if app is not None and getattr(app, "execution", None) is not None:
+            app.execution.b = broker
+            if hasattr(app.execution, "broker"):
+                app.execution.broker = broker
+        return broker
+
+    @api.post("/api/paper_trading")
+    def set_paper_trading(payload: Optional[dict] = None):
+        """Dashboard toggle: virtual fills on live data (no real Binance orders)."""
+        nonlocal cfg
+        from fta.inputs_spec import apply_overrides, sync_app
+        body = payload or {}
+        val = body.get("paper_trading", body.get("paper"))
+        if isinstance(val, str):
+            v = val.strip().lower()
+            if v in ("true", "1", "yes", "on"):
+                val = True
+            elif v in ("false", "0", "no", "off"):
+                val = False
+        if not isinstance(val, bool):
+            return {"ok": False, "reason": "paper_trading must be a boolean"}
+        new_cfg, problems = apply_overrides(cfg, {"paper_trading": val})
+        if new_cfg is None:
+            return {"ok": False, "problems": problems}
+        try:
+            new_cfg.save(config_path)
+        except OSError as e:                            # noqa: BLE001
+            return {"ok": False, "problems": [f"could not persist config: {e}"]}
+        cfg = new_cfg
+        _rebuild_broker(new_cfg)
+        sync_app(app, new_cfg)
+        return {"ok": True, "paper_trading": cfg.paper_trading,
+                "note": "Virtual fills only; no signed orders are sent to Binance."}
+
+    @api.get("/api/paper_trading")
+    def get_paper_trading():
+        return {"ok": True, "paper_trading": bool(cfg.paper_trading)}
 
     @api.post("/api/runner/start")
     def runner_start():
@@ -605,7 +660,8 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
     # ---------- display ----------
     @api.get("/health")
     def health():
-        return {"ok": True, "connected": app is not None, "mode": "LIVE" if not cfg.testnet else "TESTNET"}
+        return {"ok": True, "connected": app is not None, "mode": "LIVE" if not cfg.testnet else "TESTNET",
+                "paper_trading": bool(cfg.paper_trading)}
 
     @api.get("/api/status")
     def status():
@@ -621,6 +677,7 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                 "note": "Offline-capable. No network/keys unless an Application/broker was provided.",
                 "live": (not cfg.testnet),
                 "mode": "LIVE" if not cfg.testnet else "TESTNET",
+                "paper_trading": bool(cfg.paper_trading),
                 "connected": app is not None,
                 "pipeline": {"data": "on", "situation": "on", "skill": "on", "rules": "on",
                              "agent": "idle", "risk": "on", "exec": "on", "monitor": "on"},
@@ -737,6 +794,7 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
         s = app.risk.state if app is not None else None
         npos = len(s.positions) if s else 0
         return {"live": (not cfg.testnet), "mode": "LIVE" if not cfg.testnet else "TESTNET",
+                "paper_trading": bool(cfg.paper_trading),
                 "connected": app is not None,
                 "note": "connected" if app is not None else "offline; no app",
                 "kill_switch": bool(s.kill_switch) if s else False,
@@ -851,11 +909,11 @@ def main():
     gui_app = app
     if args.online:
         from fta.app import Application
-        from fta.binance import BinanceBroker
+        from fta.paper import build_broker
         from fta.execution import ExecutionService
         config_path = args.config_path or os.environ.get("FTA_CONFIG_PATH") or DEFAULT_CONFIG_PATH
         cfg = _load_persisted_config(config_path) or Config()
-        broker = BinanceBroker(cfg)
+        broker = build_broker(cfg)
         live_app = Application(cfg, ExecutionService(broker, cfg))
         gui_app = create_gui_app(app=live_app, skills_root=args.skills_root, memory_db=args.memory_db,
                                  config_path=args.config_path)

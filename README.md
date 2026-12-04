@@ -176,6 +176,13 @@ testnet and live prices are assumed equivalent. Runner mode and advisory/agent b
 both environments (`agent_enabled` / `agent_advisory_mode` in Inputs decide how the agent participates), so
 only endpoint, credentials, and fake-vs-real money differ.
 
+**Paper trading (dashboard toggle, available in LIVE):** `paper_trading` swaps the broker for
+`fta.paper.PaperBroker`. It still uses the same public live market data (klines, book ticker, funding,
+depth) and the full rules/risk/skills/agent path, but entries, stops, targets and closes are simulated in
+memory and **no signed order is ever sent to Binance**. Simulated stop/target hits are closed through the
+normal `Runner._close` path, so results land in the same SQLite trade log for later analysis. This lets you
+validate the system without funded/depositable live credentials; it is not exchange-verified execution.
+
 The 100-candle 4h warmup still needs 25,440 recent 1m candles (about 17.7 days). The runner keeps that bounded
 window in memory and derives 5m/15m/30m/1h/4h frames from it; 1d/1w bars are built from the persisted year of 1m
 history, so a year of minute candles is not retained in memory. Weekly frames require 50 complete weekly bars

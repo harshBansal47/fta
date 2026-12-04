@@ -196,10 +196,10 @@ def cmd_backtest(args) -> int:
 
 def _app(args):
     from fta.app import Application
-    from fta.binance import BinanceBroker
+    from fta.paper import build_broker
     from fta.execution import ExecutionService
     cfg = _cfg(args)
-    broker = BinanceBroker(cfg)
+    broker = build_broker(cfg)
     ex = ExecutionService(broker, cfg)
     return Application(cfg, ex)
 
@@ -241,10 +241,10 @@ def cmd_serve(args) -> int:
         # no CLI overrides -> reload config saved through the Inputs page (if present)
         from fta.gui import _load_persisted_config
         from fta.app import Application
-        from fta.binance import BinanceBroker
+        from fta.paper import build_broker
         from fta.execution import ExecutionService
         cfg = _load_persisted_config(config_path) or _cfg(args)
-        broker = BinanceBroker(cfg)
+        broker = build_broker(cfg)
         app = Application(cfg, ExecutionService(broker, cfg))
     if _accepts_app(create_app):
         ui = create_app(app=app, config_path=config_path)
@@ -266,7 +266,7 @@ def cmd_gui(args) -> int:
     app = None
     if getattr(args, "online", False):
         from fta.app import Application
-        from fta.binance import BinanceBroker
+        from fta.paper import build_broker
         from fta.execution import ExecutionService
         from fta.gui import _load_persisted_config
         has_overrides = (getattr(args, "testnet", None) is not None
@@ -275,7 +275,7 @@ def cmd_gui(args) -> int:
             cfg = _cfg(args)
         else:
             cfg = _load_persisted_config(config_path or os.environ.get("FTA_CONFIG_PATH") or "fta_config.json") or _cfg(args)
-        broker = BinanceBroker(cfg)
+        broker = build_broker(cfg)
         app = Application(cfg, ExecutionService(broker, cfg))
     # no CLI overrides -> cfg=None so a config saved via the Inputs page can be reloaded
     has_overrides = (getattr(args, "testnet", None) is not None

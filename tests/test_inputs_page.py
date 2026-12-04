@@ -17,7 +17,7 @@ def test_every_config_field_in_exactly_one_section():
     assert _SECTION_FIELDS and len(_SECTION_FIELDS) == len(set(_SECTION_FIELDS))
     # two env-name fields are hidden from the UI; two write-only credential pseudo-fields stand in
     assert set(CREDENTIAL_FIELDS) <= set(_SECTION_FIELDS)
-    assert set(n for n in _SECTION_FIELDS if n not in CREDENTIAL_FIELDS) == _ALL_FIELDS - {"api_key_env", "api_secret_env", "testnet"}
+    assert set(n for n in _SECTION_FIELDS if n not in CREDENTIAL_FIELDS) == _ALL_FIELDS - {"api_key_env", "api_secret_env", "testnet", "paper_trading"}
     assert _ALL_FIELDS == {f.name for f in dataclasses.fields(Config)}
 
 
@@ -165,7 +165,7 @@ def test_api_inputs_schema_and_apply_and_persist(tmp_path):
     c = _client(tmp_path)
     j = c.get("/api/inputs").json()
     assert len(j["sections"]) >= 5
-    n = sum(len(s["fields"]) for s in j["sections"]); assert n == len(_ALL_FIELDS) - 1  # testnet on dashboard
+    n = sum(len(s["fields"]) for s in j["sections"]); assert n == len(_ALL_FIELDS) - 2  # testnet + paper_trading on dashboard
     assert j["config"]["leverage"] == 20
 
     r = c.post("/api/inputs", json={"values": {"total_capital": 5000, "margin_per_trade": 100,
