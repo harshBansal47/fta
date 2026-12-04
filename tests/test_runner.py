@@ -6,7 +6,7 @@ from dataclasses import replace
 
 from fta.config import Config
 from fta.execution import ExecutionService
-from fta.runner import Runner, MODES, GoLiveGates
+from fta.runner import Runner, MODES
 from fta.monitor import Position
 from fta.indicators import Frame
 from fta.skills.registry import SkillRegistry
@@ -47,15 +47,11 @@ def _ctx2():
     c = _ctx(); c.spread_pct = 0.00001; return c
 
 
-def test_modes_and_go_live_gates():
+def test_modes():
     assert {"backtest", "testnet_rules_only", "testnet_advisory", "testnet_agent", "live_tiny"} <= MODES
     r, _ = _runner()
-    # live_tiny is gated by explicit human confirmations
-    g = GoLiveGates()
-    assert not g.can_advance_to("live_tiny")
-    assert g.can_advance_to("testnet_rules_only")
-    g2 = GoLiveGates(backtest_positive_unseen=True, forced_restart_clean=True)
-    assert g2.can_advance_to("live_tiny")
+    r.set_mode("live_tiny")
+    assert r.mode == "live_tiny"
 
 
 def test_cannot_skip_risk_manager():

@@ -15,7 +15,7 @@ from fta.execution import ExecutionService, Broker
 from fta.agent import BudgetGuard, Trigger, DecisionRecord, build_packet, run_agent, should_call_agent, packet_hash
 from fta.memory import Memory, SkillStore
 from fta.sandbox import run_analysis
-from fta.runner import Runner, GoLiveGates
+from fta.runner import Runner
 from fta.alerts import Alerts
 from fta.llm import LLMClient, FakeLLM
 from fta.data_live import BulkDownloader, LiveFeed, verify_checksum

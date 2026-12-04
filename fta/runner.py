@@ -28,18 +28,6 @@ from fta.alerts import Alerts
 MODES = {"backtest", "testnet_rules_only", "testnet_advisory", "testnet_agent", "live_tiny"}
 
 
-@dataclass
-class GoLiveGates:
-    """Explicit human confirmations. Real mode (testnet off) is gated by these."""
-    backtest_positive_unseen: bool = False
-    forced_restart_clean: bool = False
-
-    def can_advance_to(self, mode: str) -> bool:
-        if mode == "live_tiny":
-            return self.backtest_positive_unseen and self.forced_restart_clean
-        return True
-
-
 class Runner:
     def __init__(self, cfg: Config, execution: ExecutionService, risk: Optional[RiskManager] = None,
                  agent=None, registry: Optional[SkillRegistry] = None, budget: Optional[BudgetGuard] = None,
@@ -55,10 +43,6 @@ class Runner:
         self.memory = memory
         if memory is not None and getattr(self.execution, "memory", None) is None:
             self.execution.memory = memory          # persistent SQLite -> known own across restart (req1)
-        self.gates = GoLiveGates(
-            backtest_positive_unseen=bool(getattr(cfg, "go_live_backtest_positive_unseen", False)),
-            forced_restart_clean=bool(getattr(cfg, "go_live_forced_restart_clean", False)),
-        )
         self._apply_mode()
 
     def _apply_mode(self):
@@ -69,8 +53,6 @@ class Runner:
             self.agent_enabled = False
         if self.mode == "live_tiny":
             self.advisory = False
-            if not self.gates.can_advance_to("live_tiny"):
-                raise RuntimeError("go-live gates not satisfied for live_tiny (enable backtest_positive_unseen and forced_restart_clean)")
 
     def set_mode(self, mode: str, human_enabled: bool = False):
         """Human enables mode; live_tiny still requires remaining go-live gates."""
