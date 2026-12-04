@@ -499,13 +499,21 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
         return result
 
     # ---------- pages ----------
+    def _html(name: str, fallback: str) -> str:
+        # read fresh so UI fixes do not require restarting the GUI process
+        try:
+            with open(os.path.join(_HERE, name), encoding="utf-8") as f:
+                return f.read()
+        except OSError:
+            return fallback
+
     @api.get("/", response_class=HTMLResponse)
     def index():
-        return INDEX_HTML
+        return _html("dashboard.html", INDEX_HTML)
 
     @api.get("/inputs", response_class=HTMLResponse)
     def inputs_page():
-        return INPUTS_HTML
+        return _html("inputs.html", INPUTS_HTML)
 
     # ---------- Secrets: WRITE-ONLY, separate file, never in Config/fta_config.json, never returned ----------
     def _secret_alias_map():

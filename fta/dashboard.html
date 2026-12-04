@@ -218,7 +218,7 @@ function poll(){
     // optional endpoints (add to ui_server.py; see brief): status, equity, decisions
     get("/api/equity").then(function(e){S.eq=e}).catch(function(){});
     get("/api/decisions").then(function(d){S.feed=d}).catch(function(){});
-    get("/api/status").then(function(s){S.live=(s.mode?s.mode!=="TESTNET":!!s.live);setConn(!!s.connected,s.connected?"Application wired":"Offline mode");S.pipe=s.pipeline||S.pipe;S.pipeNote=s.note||"";S.risk=Object.assign(S.risk,s.risk||{});S.stats=s.stats||S.stats;S.capital=s.capital||S.capital;S.dailyLimit=s.daily_loss_limit||S.dailyLimit;S.maxPos=s.max_positions||S.maxPos;S.marginFraction=(typeof s.margin_fraction==="number"?s.margin_fraction:S.marginFraction);S.account=s.account||S.account;if($("envToggle"))$("envToggle").textContent=S.live?"Switch to LIVE":"Switch to TESTNET";
+    get("/api/status").then(function(s){S.live=(s.mode?s.mode!=="TESTNET":!!s.live);setConn(!!s.connected,s.connected?"Application wired":"Offline mode");S.pipe=s.pipeline||S.pipe;S.pipeNote=s.note||"";S.risk=Object.assign(S.risk,s.risk||{});S.stats=s.stats||S.stats;S.capital=s.capital||S.capital;S.dailyLimit=s.daily_loss_limit||S.dailyLimit;S.maxPos=s.max_positions||S.maxPos;S.marginFraction=(typeof s.margin_fraction==="number"?s.margin_fraction:S.marginFraction);S.account=s.account||S.account;if($("envToggle"))$("envToggle").textContent=S.live?"Switch to TESTNET":"Switch to LIVE";
       if(!S.previewLoaded&&s.config){S.previewLoaded=true;$("i_cap").value=s.config.total_capital;$("i_mar").value=s.config.margin_per_trade;$("i_sl").value=n(s.config.ui_stop_pct*100,2).replace(/,/g,"");$("i_rk").value=n(s.config.risk_per_trade_pct*100,2).replace(/,/g,"")}
       render()}).catch(function(){});
     get("/api/runner/status").then(function(r){S.runner=r||S.runner}).catch(function(){});
@@ -233,11 +233,11 @@ $("runStart").addEventListener("click",function(){if(!connected){feed("info","de
 $("envToggle").addEventListener("click",function(){
   var goLive=!S.live;
   if(!confirm(goLive?"Switch to LIVE trading? Real money, live endpoint and saved LIVE keys will be used.":"Switch to TESTNET? Fake money and saved TESTNET keys will be used."))return;
-  if(!connected){feed("warn","switch requires the running backend","");render();return}
+  if(!connected){alert("Switch failed: the backend is not connected. Start the GUI with --online.");feed("warn","switch requires the running backend","");render();return}
   post("/api/environment",{testnet:!goLive}).then(function(r){
-    if(r.ok===false){feed("warn","environment switch failed: "+((r.reason)||(r.problems||[]).join(", ")),"");render();return}
+    if(r.ok===false){var why=r.reason||(r.problems||[]).join(", ")||"unknown error";alert("Environment switch failed: "+why);feed("warn","environment switch failed: "+why,"");render();return}
     S.live=goLive;feed("warn","environment switched to "+(goLive?"LIVE":"TESTNET"),"");poll();
-  }).catch(function(){feed("warn","environment switch request failed","");render()});
+  }).catch(function(){alert("Environment switch request failed (endpoint missing or offline). Restart the GUI and hard-refresh the page.");feed("warn","environment switch request failed","");render()});
 });
 $("runStop").addEventListener("click",function(){if(!connected){feed("info","demo: runner stop (connect backend)","");render();return} post("/api/runner/stop").then(function(){feed("info","runner stop requested","");poll()}).catch(function(){feed("warn","runner stop failed","");render()})});
 var armed=0,kt;$("kill").addEventListener("click",function(){var b=$("kill");
