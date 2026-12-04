@@ -104,14 +104,14 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
 
     def _sync_candles(broker, store, book, symbol, cfg):
         """REST backfill into the canonical store; update the in-memory book. Closed 1m only."""
-        from fta.candles import sync_closed_1m
+        from fta.data.rest import sync_closed_1m
         sync_closed_1m(broker, store, book, symbol)
         return book
 
     def _runner_loop():
         from fta.runner import Runner
         from fta.alerts import Alerts
-        from fta.candles import CandleStore, CandleBook
+        from fta.data import CandleStore, CandleBook
         runner = None
         try:
             mode = "live_tiny" if not cfg.testnet else "testnet_rules_only"
@@ -142,7 +142,7 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                         # ensure WS current-data stream
                         ws = streams.get(sym)
                         if ws is None or not getattr(ws, "_thread", None) or not ws._thread.is_alive():
-                            from fta.candles import KlineWS
+                            from fta.data import KlineWS
                             ws = KlineWS(broker, store, book, sym, on_error=lambda e, s=sym: runner_state["errors"].append(f"{s}:{e}") or None)
                             ws.start()
                             streams[sym] = ws
@@ -365,6 +365,10 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
         return {"ok": True, "remaining": remaining}
 
     # ---------- display ----------
+    @api.get("/health")
+    def health():
+        return {"ok": True, "connected": app is not None, "mode": "LIVE" if not cfg.testnet else "TESTNET"}
+
     @api.get("/api/status")
     def status():
         probs = validate_inputs(cfg)

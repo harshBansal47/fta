@@ -49,9 +49,12 @@ svg text{fill:var(--mut);font-size:10px}.foot{color:var(--mut);font-size:11px;te
   <h1>🤖 Futures Trading Agent <span class="pill t" id="mode">TESTNET</span></h1>
   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
     <span class="pill" id="conn"><span class="dot"></span><span id="connt">Demo data</span></span>
+    <span class="pill" id="runpill"><span class="dot" id="rund"></span><span id="runt">Runner stopped</span></span>
     <span class="pill" id="clock"></span>
     <a href="/inputs" class="pill" style="text-decoration:none" title="Configure everything before starting the agent">⚙ Inputs</a>
     <button id="theme" class="sm" title="Toggle theme">◐</button>
+    <button id="runStart" class="sm">Start runner</button>
+    <button id="runStop" class="sm">Stop runner</button>
     <button id="kill" class="kill">Kill switch</button>
   </div>
 </header>
@@ -94,7 +97,7 @@ function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,function(c){retur
 function n(v,d){v=Number(v);return isFinite(v)?v.toLocaleString(undefined,{minimumFractionDigits:d==null?2:d,maximumFractionDigits:d==null?2:d}):"–"}
 function sg(v,d){return(v>=0?"+":"−")+"$"+n(Math.abs(v),d)}
 var API=(new URLSearchParams(location.search).get("api"))||"";   // "" = same origin (served by ui_server.py)
-var S={mode:"TESTNET",live:false,killed:false,capital:1000,maxPos:2,dailyLimit:25,eq:[],pos:[],feed:[],skills:[],alerts:[],
+var S={mode:"TESTNET",live:false,killed:false,capital:1000,maxPos:2,dailyLimit:25,eq:[],pos:[],feed:[],skills:[],alerts:[],runner:{running:false,ws_connected:null,data_healthy:null,last_action:null,last_reason:null},
   risk:{margin:0,marginMax:300,streak:0,audit:"all protected",auditAge:2},stats:{trades:0,win:0},cost:{spent:0,pnl:0},
   pipe:{data:"on",situation:"on",skill:"on",rules:"on",agent:"idle",risk:"on",exec:"on",monitor:"on"},pipeNote:"waiting for next 1m close"};
 
@@ -124,6 +127,8 @@ function render(){
   var cum=S.eq.length?S.eq[S.eq.length-1][1]:0,start=S.eq.length?S.eq[0][1]:0;
   var today=S.todayPnl!=null?S.todayPnl:cum-(S.eq.length>24?S.eq[S.eq.length-24][1]:start);
   $("mode").textContent=S.live?"LIVE":"TESTNET";$("mode").className="pill "+(S.live?"l":"t");
+  var r=S.runner||{}; var rtxt=r.running?(r.ws_connected?"Runner live (WS)":"Runner live (REST)"): "Runner stopped";
+  $("runt").textContent=rtxt; $("runpill").className="pill "+(r.running?(r.ws_connected?"ok":"t"):""); $("rund").className="dot "+(r.running?"ok":"");
   $("eq").textContent="$"+n(S.capital+cum);$("eqs").textContent="Start $"+n(S.capital,0)+" · realised "+sg(cum);
   $("pnl").textContent=sg(today);$("pnl").className="big "+(today>=0?"up":"down");
   var used=Math.max(0,-today)/S.dailyLimit*100;$("dl").style.width=Math.min(100,used)+"%";$("dls").textContent="Daily loss limit $"+n(S.dailyLimit,0)+" · used "+n(used,0)+"%";
@@ -175,12 +180,15 @@ function poll(){
     get("/api/equity").then(function(e){S.eq=e}).catch(function(){});
     get("/api/decisions").then(function(d){S.feed=d}).catch(function(){});
     get("/api/status").then(function(s){S.live=(s.mode?s.mode!=="TESTNET":!!s.live);S.pipe=s.pipeline||S.pipe;S.pipeNote=s.note||"";S.risk=Object.assign(S.risk,s.risk||{});S.stats=s.stats||S.stats;S.capital=s.capital||S.capital;S.dailyLimit=s.daily_loss_limit||S.dailyLimit;S.maxPos=s.max_positions||S.maxPos}).catch(function(){});
+    get("/api/runner/status").then(function(r){S.runner=r||S.runner}).catch(function(){});
   }).catch(function(){connected=false;setConn(false);tickDemo()}).then(render);
 }
 document.addEventListener("click",function(e){var b=e.target.closest("button[data-a]");if(!b)return;var id=b.dataset.id,a=b.dataset.a;
   var path=a==="promote"?"/api/skills/"+encodeURIComponent(id)+"/promote?version="+b.dataset.v+"&human_confirmed=true":"/api/skills/"+encodeURIComponent(id)+"/rollback";
   if(connected)post(path).then(poll).catch(function(){alert("error","request failed")});
   else{S.skills.forEach(function(s){if(s.id===id){if(a==="promote")s.status="active";else s.status="retired"}});feed("tighten","demo: skill "+id+" "+a,"");render()}});
+$("runStart").addEventListener("click",function(){if(!connected){feed("info","demo: runner start (connect backend)","");render();return} post("/api/runner/start").then(function(){feed("info","runner start requested","");poll()}).catch(function(){feed("warn","runner start failed","");render()})});
+$("runStop").addEventListener("click",function(){if(!connected){feed("info","demo: runner stop (connect backend)","");render();return} post("/api/runner/stop").then(function(){feed("info","runner stop requested","");poll()}).catch(function(){feed("warn","runner stop failed","");render()})});
 var armed=0,kt;$("kill").addEventListener("click",function(){var b=$("kill");
   if(!armed){armed=1;b.textContent="Press again to CONFIRM";kt=setTimeout(function(){armed=0;b.textContent="Kill switch"},5000);return}
   clearTimeout(kt);armed=0;b.textContent="Kill switch";S.killed=true;alert("kill_switch","kill switch activated by operator");
