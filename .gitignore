@@ -12,3 +12,4 @@ candles_parquet/
 data/parquet/
 candles*.db
 *.corrupt-*
+logs/

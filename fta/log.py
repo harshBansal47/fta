@@ -1,17 +1,27 @@
-"""Small coloured console logger used across the project.
+"""Project logger. Same API as before (debug/info/ok/warn/error/exception/log, format_line, color_enabled, min_level) plus:
 
-- ANSI colours only when the stream is a TTY (so logs, tests and JSON output stay clean).
-- `NO_COLOR` disables colour; `FORCE_COLOR=1` enables it for pipes/CI.
-- `FTA_LOG_LEVEL` filters levels (default `debug` = show everything).
-- Logging NEVER raises: a broken/non-blocking/closed console (e.g. debugger consoles, which can
-  raise `AttributeError('characters_written')` from TextIOWrapper) is handled and the line is
-  dropped rather than crashing the caller.
+- ATOMIC console lines (one write under a lock): lines from many threads never interleave.
+- UTC millisecond timestamp on every console line, and optional context (`with bind(symbol="BTCUSDT"):`).
+- Optional ROTATING FILE sink fed through a bounded queue (producers never block on disk): `setup_logging()`.
+  Text by default, JSON lines with FTA_LOG_JSON=1. Console and file levels are independent
+  (FTA_LOG_LEVEL for console, FTA_FILE_LOG_LEVEL for the file; both default to debug).
+- `log_every(key, msg, ...)` collapses error storms ("+N similar suppressed"); `timed(label, warn_ms)` times operations.
+- Logging NEVER raises: a broken/non-blocking/closed console (debugger consoles can raise AttributeError
+  ('characters_written'); non-blocking fds raise BlockingIOError) falls back to a raw fd write, then drops the line.
+- ANSI colour only on a TTY; NO_COLOR disables, FORCE_COLOR=1 forces.
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import json
+import logging
+import logging.handlers
 import os
+import queue
 import sys
 import threading
+import time
 from typing import Optional
 
 _RESET = "\033[0m"
@@ -24,7 +34,10 @@ _LEVELS = {
     "error": ("ERROR", "\033[31m"),   # red
 }
 _ORDER = {"debug": 10, "info": 20, "ok": 20, "warn": 30, "error": 40}
-_WRITE_LOCK = threading.Lock()
+_PY_LEVEL = {"debug": logging.DEBUG, "info": logging.INFO, "ok": logging.INFO, "warn": logging.WARNING, "error": logging.ERROR}
+
+_console_lock = threading.Lock()
+_ctx: contextvars.ContextVar = contextvars.ContextVar("fta_log_ctx", default=())
 
 
 def color_enabled(stream=None) -> bool:
@@ -39,11 +52,6 @@ def color_enabled(stream=None) -> bool:
         return False
 
 
-def min_level() -> str:
-    """`FTA_LOG_LEVEL` (default `debug` = show everything; set `info` to quiet debug lines)."""
-    return os.environ.get("FTA_LOG_LEVEL", "debug").strip().lower()
-
-
 def format_line(msg: str, level: str = "info", *, color: bool = False) -> str:
     tag, col = _LEVELS.get(str(level).lower(), _LEVELS["info"])
     if color:
@@ -51,34 +59,143 @@ def format_line(msg: str, level: str = "info", *, color: bool = False) -> str:
     return f"[{tag}] {msg}"
 
 
+def min_level() -> str:
+    """`FTA_LOG_LEVEL` for the CONSOLE (default `debug` = show everything; `info` quiets debug lines)."""
+    return os.environ.get("FTA_LOG_LEVEL", "debug").strip().lower()
+
+
+def _file_level() -> str:
+    return os.environ.get("FTA_FILE_LOG_LEVEL", "debug").strip().lower()
+
+
+@contextlib.contextmanager
+def bind(**fields):
+    """Attach context (e.g. symbol) to every log line emitted inside the block, including from pooled tasks."""
+    cur = dict(_ctx.get())
+    cur.update({k: v for k, v in fields.items() if v is not None})
+    tok = _ctx.set(tuple(cur.items()))
+    try:
+        yield
+    finally:
+        _ctx.reset(tok)
+
+
+def _ts() -> str:
+    now = time.time()
+    t = time.gmtime(now)
+    return f"{t.tm_hour:02d}:{t.tm_min:02d}:{t.tm_sec:02d}.{int((now % 1) * 1000):03d}"
+
+
+# ---------------- file sink (rotating, queue-fed) ----------------
+class _DropQueueHandler(logging.handlers.QueueHandler):
+    dropped = 0
+
+    def enqueue(self, record):                       # never block the caller; count drops instead
+        try:
+            self.queue.put_nowait(record)
+        except queue.Full:
+            type(self).dropped += 1
+
+
+class _TextFmt(logging.Formatter):
+    def format(self, record):
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(record.created)) + f".{int(record.msecs):03d}Z"
+        ctx = getattr(record, "fta_ctx", None)
+        c = (" {" + ",".join(f"{k}={v}" for k, v in ctx.items()) + "}") if ctx else ""
+        return f"{ts} {getattr(record, 'fta_level', record.levelname):<5} [{getattr(record, 'fta_thread', '?')}]{c} {record.getMessage()}"
+
+
+class _JsonFmt(logging.Formatter):
+    def format(self, record):
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(record.created)) + f".{int(record.msecs):03d}Z"
+        return json.dumps({"ts": ts, "level": getattr(record, "fta_level", record.levelname),
+                           "thread": getattr(record, "fta_thread", "?"), **(getattr(record, "fta_ctx", None) or {}),
+                           "msg": record.getMessage()}, default=str)
+
+
+_sink = {"listener": None, "logger": None, "path": None}
+_sink_lock = threading.Lock()
+
+
+def setup_logging(path: Optional[str] = None, *, json_lines: Optional[bool] = None, max_bytes: int = 10_000_000,
+                  backups: int = 5, queue_size: int = 10_000) -> Optional[str]:
+    """Enable the rotating file sink (idempotent). path defaults to $FTA_LOG_FILE or logs/fta.log;
+    FTA_LOG_FILE=off disables. Returns the path in use (or None)."""
+    path = path if path is not None else os.environ.get("FTA_LOG_FILE", "logs/fta.log")
+    if str(path).strip().lower() in ("", "off", "0", "false", "none"):
+        return None
+    with _sink_lock:
+        if _sink["listener"] is not None:
+            return _sink["path"]
+        d = os.path.dirname(os.path.abspath(path))
+        os.makedirs(d, exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(path, maxBytes=max_bytes, backupCount=backups, encoding="utf-8")
+        use_json = json_lines if json_lines is not None else os.environ.get("FTA_LOG_JSON", "").lower() in ("1", "true", "yes", "on")
+        handler.setFormatter(_JsonFmt() if use_json else _TextFmt())
+        q: queue.Queue = queue.Queue(maxsize=queue_size)
+        listener = logging.handlers.QueueListener(q, handler, respect_handler_level=False)
+        listener.start()
+        lg = logging.getLogger("fta.filesink")
+        lg.handlers[:] = [_DropQueueHandler(q)]
+        lg.propagate = False
+        lg.setLevel(logging.DEBUG)
+        _sink.update(listener=listener, logger=lg, path=path)
+        return path
+
+
+def shutdown_logging() -> None:
+    """Flush and stop the file sink (call at exit / in tests)."""
+    with _sink_lock:
+        lst, lg = _sink["listener"], _sink["logger"]
+        if lst is not None:
+            lst.stop()
+        if lg is not None:
+            lg.handlers[:] = []
+        _sink.update(listener=None, logger=None, path=None)
+
+
+def _to_file(lvl: str, text: str) -> None:
+    lg = _sink["logger"]
+    if lg is None or _ORDER.get(lvl, 20) < _ORDER.get(_file_level(), 10):
+        return
+    try:
+        lg.log(_PY_LEVEL.get(lvl, logging.INFO), text,
+               extra={"fta_level": _LEVELS.get(lvl, _LEVELS["info"])[0], "fta_thread": threading.current_thread().name,
+                      "fta_ctx": dict(_ctx.get()) or None})
+    except Exception:                                # noqa: BLE001
+        pass
+
+
 def _safe_write(stream, line: str) -> None:
-    """Write one complete line without ever raising (thread-safe)."""
-    with _WRITE_LOCK:
+    """Write one complete line (single write, under a lock) without ever raising."""
+    with _console_lock:
         try:
             stream.write(line + "\n")
             stream.flush()
             return
         except (BlockingIOError, OSError, ValueError, UnicodeError, AttributeError):
             pass
-        # fall back to a raw fd write (handles TextIOWrapper failures / odd encodings)
-        try:
-            fd = stream.fileno()
-            os.write(fd, (line + "\n").encode("utf-8", "replace"))
-        except Exception:  # noqa: BLE001
+        try:                                         # raw fd fallback (TextIOWrapper failures / odd encodings)
+            os.write(stream.fileno(), (line + "\n").encode("utf-8", "replace"))
+        except Exception:                            # noqa: BLE001
             pass
 
 
 def log(msg: str, level: str = "info", *, stream=None, color: Optional[bool] = None) -> None:
-    """Print one coloured line. Warnings/errors default to stderr. Never raises."""
+    """Emit one line. Warnings/errors default to stderr. Console writes are atomic; file writes are queued. Never raises."""
     try:
         lvl = str(level).lower()
+        text = str(msg)
+        _to_file(lvl, text)
         if _ORDER.get(lvl, 20) < _ORDER.get(min_level(), 10):
             return
         st = stream or (sys.stderr if lvl in ("warn", "error") else sys.stdout)
         if color is None:
             color = color_enabled(st)
-        _safe_write(st, format_line(str(msg), lvl, color=color))
-    except Exception:  # noqa: BLE001
+        ctx = _ctx.get()
+        prefix = ("[" + ",".join(str(v) for _, v in ctx) + "] ") if ctx else ""
+        _safe_write(st, f"{_ts()} {format_line(prefix + text, lvl, color=color)}")
+    except Exception:                                # noqa: BLE001
         pass
 
 
@@ -95,3 +212,45 @@ def info(msg: str, **kw) -> None: log(msg, "info", **kw)
 def ok(msg: str, **kw) -> None: log(msg, "ok", **kw)
 def warn(msg: str, **kw) -> None: log(msg, "warn", **kw)
 def error(msg: str, **kw) -> None: log(msg, "error", **kw)
+
+
+# ---------------- rate limiting + timing ----------------
+_every: dict = {}
+_every_lock = threading.Lock()
+
+
+def log_every(key, msg: str, level: str = "warn", every_s: float = 30.0, **kw) -> bool:
+    """Log at most once per `every_s` for `key`; suppressed repeats are counted and reported on the next emit."""
+    now = time.monotonic()
+    with _every_lock:
+        n, last = _every.get(key, (0, None))
+        if last is not None and now - last < every_s:
+            _every[key] = (n + 1, last)
+            return False
+        _every[key] = (0, now)
+        if len(_every) > 2000:                       # bound memory
+            for k in sorted(_every, key=lambda x: _every[x][1] or 0)[:500]:
+                _every.pop(k, None)
+    log(msg + (f" (+{n} similar suppressed)" if n else ""), level, **kw)
+    return True
+
+
+class timed(contextlib.ContextDecorator):
+    """`with timed("sync BTCUSDT", warn_ms=800):` or `@timed("frames")`. Logs duration; WARN when slower than warn_ms."""
+
+    def __init__(self, label: str, warn_ms: float = 1000.0, level: str = "debug"):
+        self.label, self.warn_ms, self.level, self.ms, self._t0 = label, float(warn_ms), level, 0.0, 0.0
+
+    def _recreate_cm(self):                          # fresh state per call (thread-safe decorator use)
+        return timed(self.label, self.warn_ms, self.level)
+
+    def __enter__(self):
+        self._t0 = time.perf_counter()
+        return self
+
+    def __exit__(self, et, ev, tb):
+        self.ms = (time.perf_counter() - self._t0) * 1000.0
+        slow = self.ms >= self.warn_ms
+        log(f"{self.label} took {self.ms:.0f} ms" + (" (failed)" if et else "") + (" [SLOW]" if slow else ""),
+            "warn" if slow else self.level)
+        return False

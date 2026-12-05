@@ -228,6 +228,26 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
         initial_backfills = {}
         history_retry_after = {}
         _seen = {}
+        _history_announced = set()
+        from fta.data.history import HistoryManager
+        from fta.data.rest import build_history_from_bulk_then_rest as _build_history
+        history = HistoryManager(
+            lambda sym, broker, progress: _build_history(broker, store, sym, days=HISTORY_DAYS, progress=progress),
+            max_workers=2, retry_after_s=300)          # symbols build concurrently (bounded: REST limits)
+
+        def _history_progress(symbol):
+            def cb(detail):
+                phase = detail.get("phase")
+                summary = {k: v for k, v in detail.items() if k in
+                           ("phase", "file", "period", "bulk_files", "fetched", "requests", "missing_after", "filled")}
+                _rlog(("history", symbol, phase), f"{symbol}: history {summary}", "info")
+                with _runner_lock:
+                    runner_state["data_status"][symbol] = {
+                        "symbol": symbol, "ready": False, "reason": "loading_historical_data",
+                        "phase": "preparing_history", "history_ready": False,
+                        "history_target_days": HISTORY_DAYS, "history_target_candles": HISTORY_DAYS * 24 * 60,
+                        "history_progress": detail}
+            return cb
 
         def _rlog(key, msg, level="info"):
             """Console log on change only (avoids one line per symbol per minute)."""
@@ -253,56 +273,35 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                         if book is None:
                             book = CandleBook(store, sym, warmup=getattr(cfg, "warmup_candles", 100))
                             books[sym] = book
-                        if time.time() >= history_retry_after.get(sym, 0):
-                            history_stats = initial_backfills.get(sym)
-                            if history_stats is None or not history_stats.get("history_ready", False):
-                                history_retry_after[sym] = time.time() + 300
-
-                                def history_progress(detail, symbol=sym):
-                                    phase = detail.get("phase")
-                                    summary = {k: v for k, v in detail.items() if k in
-                                               ("phase", "file", "period", "bulk_files", "fetched", "requests", "missing_after", "filled")}
-                                    _rlog(("history", symbol, phase), f"{symbol}: history {summary}", "info")
-                                    with _runner_lock:
-                                        runner_state["data_status"][symbol] = {
-                                            "symbol": symbol,
-                                            "ready": False,
-                                            "reason": "loading_historical_data",
-                                            "phase": "preparing_history",
-                                            "history_ready": False,
-                                            "history_target_days": HISTORY_DAYS,
-                                            "history_target_candles": HISTORY_DAYS * 24 * 60,
-                                            "history_progress": detail,
-                                        }
-
-                                _rlog(("history_start", sym), f"{sym}: preparing {HISTORY_DAYS}d history (bulk + REST repair)", "info")
+                        hstate, hval = history.poll(
+                            sym, rebuild=lambda st: not st.get("history_ready", False),
+                            broker=broker, progress=_history_progress(sym))
+                        if hstate == "done":
+                            _history_announced.discard(sym)
+                            initial_backfills[sym] = hval
+                        elif hstate == "loading":
+                            if sym not in _history_announced:             # build runs in the background; loop keeps going
+                                _history_announced.add(sym)
+                                _rlog(("history_start", sym),
+                                      f"{sym}: preparing {HISTORY_DAYS}d history in background (bulk + REST repair)", "info")
                                 with _runner_lock:
                                     runner_state["data_status"][sym] = {
-                                        "symbol": sym, "ready": False,
-                                        "reason": "loading_historical_data",
-                                        "phase": "preparing_history",
-                                        "history_ready": False,
+                                        "symbol": sym, "ready": False, "reason": "loading_historical_data",
+                                        "phase": "preparing_history", "history_ready": False,
                                         "history_target_days": HISTORY_DAYS,
                                         "history_target_candles": HISTORY_DAYS * 24 * 60,
-                                        "history_progress": {"phase": "starting"},
-                                    }
-                                try:
-                                    from fta.data.rest import build_history_from_bulk_then_rest
-                                    initial_backfills[sym] = build_history_from_bulk_then_rest(
-                                        broker, store, sym, days=HISTORY_DAYS, progress=history_progress)
-                                except Exception as e:
-                                    from fta.log import error as _err
-                                    _err(f"[runner] {sym}: history load failed: {e}")
-                                    with _runner_lock:
-                                        runner_state["data_status"][sym] = {
-                                            "symbol": sym, "ready": False,
-                                            "reason": "historical_load_failed",
-                                            "phase": "history_error",
-                                            "history_ready": False,
-                                            "history_target_days": HISTORY_DAYS,
-                                            "history_error": str(e),
-                                        }
-                                    raise
+                                        "history_progress": {"phase": "starting"}}
+                            continue
+                        else:
+                            _history_announced.discard(sym)
+                            from fta.log import log_every as _every
+                            _every(("history_err", sym), f"[runner] {sym}: history load failed: {hval}", "error", every_s=60)
+                            with _runner_lock:
+                                runner_state["data_status"][sym] = {
+                                    "symbol": sym, "ready": False, "reason": "historical_load_failed",
+                                    "phase": "history_error", "history_ready": False,
+                                    "history_target_days": HISTORY_DAYS, "history_error": str(hval)}
+                            continue
                         # ensure WS current-data stream
                         ws = streams.get(sym)
                         if ws is None or not getattr(ws, "_thread", None) or not ws._thread.is_alive():
@@ -392,8 +391,8 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                             runner_state["data_healthy"] = book.data_healthy()
                             runner_state["ws_connected"] = bool(getattr(ws,'connected',False))
                 except Exception as e:  # noqa: BLE001
-                    from fta.log import error as _err
-                    _err(f"[runner] loop error: {e}")
+                    from fta.log import log_every as _every
+                    _every(("runner_loop_error", str(e)[:100]), f"[runner] loop error: {e}", "error", every_s=30)
                     with _runner_lock:
                         runner_state["errors"] = (runner_state["errors"] + [str(e)])[-10:]
                         runner_state["last_action"] = "error"
@@ -403,6 +402,7 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                 wait_s = max(3, min(60, next_min - now))
                 _runner_stop.wait(wait_s)
         finally:
+            history.shutdown()
             for ws in streams.values():
                 try: ws.stop()
                 except Exception: pass
@@ -999,4 +999,6 @@ app = create_gui_app()
 
 
 if __name__ == "__main__":
+    from fta.log import setup_logging
+    setup_logging()
     main()

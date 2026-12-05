@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import glob
 import os
+from collections import OrderedDict
 import queue
 import sqlite3
 import threading
@@ -111,6 +112,36 @@ def _row_to_candle(r: dict) -> Candle:
     c.taker_buy_base = float(r.get("taker_buy_base", 0.0) or 0.0)
     c.is_filled = bool(r.get("is_filled", False))
     return c
+
+
+_OT_CACHE: "OrderedDict" = OrderedDict()
+_OT_LOCK = threading.Lock()
+
+
+def _open_times(path: str, include_filled: bool):
+    """Set of open_times in one day partition, cached by (path, mtime, size, flag): resuming a long build no longer
+    re-reads a Parquet file for every minute. Unreadable/missing file -> None."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = (path, st.st_mtime_ns, st.st_size, include_filled)
+    with _OT_LOCK:
+        hit = _OT_CACHE.get(key)
+        if hit is not None:
+            _OT_CACHE.move_to_end(key)
+            return hit
+    try:
+        cols = ["open_time"] if include_filled else ["open_time", "is_filled"]
+        rows = pq.read_table(path, columns=cols).to_pylist()
+    except Exception:
+        return None
+    ots = {int(r["open_time"]) for r in rows if include_filled or not bool(r.get("is_filled", False))}
+    with _OT_LOCK:
+        _OT_CACHE[key] = ots
+        while len(_OT_CACHE) > 16:
+            _OT_CACHE.popitem(last=False)
+    return ots
 
 
 class CandleStore:
@@ -280,18 +311,8 @@ class CandleStore:
     def has_open_time(self, symbol: str, open_time: int, interval: str = "1m", *,
                       include_filled: bool = True) -> bool:
         ot = int(open_time)
-        p = self._partition_path(symbol, interval, ot)
-        if not os.path.exists(p):
-            return False
-        try:
-            columns = ["open_time", "is_filled"] if not include_filled else ["open_time"]
-            table = pq.read_table(p, columns=columns)
-            for row in table.to_pylist():
-                if int(row["open_time"]) == ot:
-                    return include_filled or not bool(row.get("is_filled", False))
-            return False
-        except Exception:
-            return False
+        ots = _open_times(self._partition_path(symbol, interval, ot), include_filled)
+        return ots is not None and ot in ots
 
     def fetch_range(self, symbol: str, start_ms: int, end_ms: int, interval: str = "1m") -> List[Candle]:
         out = []
