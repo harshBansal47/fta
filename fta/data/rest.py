@@ -143,8 +143,12 @@ async def rest_fetch_range_async(broker, store: CandleStore, symbol: str, start_
             retry_budget_s = float(os.environ.get("FTA_REST_RETRY_BUDGET_S", "90"))
         except ValueError:
             retry_budget_s = 90.0
+    total_minutes = max(1, (end_ms - cursor) // BASE_MS)
+    t_start = time.time()
+    last_progress = 0.0
+    last_log = [0.0]
     info(f"REST history {symbol}: fetching {cursor // 1000}..{end_ms // 1000} "
-         f"(resume={resume_existing}, concurrency={max(1, int(max_concurrency))})")
+         f"({total_minutes} minutes, resume={resume_existing}, concurrency={max(1, int(max_concurrency))})")
     while cursor < end_ms:
         while resume_existing and cursor < end_ms and store.has_open_time(symbol, cursor, "1m"):
             cursor += BASE_MS
@@ -175,9 +179,21 @@ async def rest_fetch_range_async(broker, store: CandleStore, symbol: str, start_
             cursor = nxt if nxt > cursor else cursor + BASE_MS
             if nxt < min(st + page * BASE_MS, end_ms):
                 stop = True
+            # live progress: one line every 10s (or 10% of the range), with ETA
+            now_t = time.time()
+            done_minutes = max(1, (cursor - start_ms) // BASE_MS)
+            pct = min(100.0, 100.0 * done_minutes / total_minutes)
             if progress:
                 progress({"phase": "rest", "requests": requests, "fetched": fetched,
-                          "cursor_ms": cursor, "start_ms": start_ms, "end_ms": end_ms})
+                          "cursor_ms": cursor, "start_ms": start_ms, "end_ms": end_ms, "pct": round(pct, 1)})
+            if pct - last_progress >= 10 or now_t - last_log[0] >= 10:
+                elapsed = max(0.1, now_t - t_start)
+                rate = done_minutes / elapsed
+                eta = (total_minutes - done_minutes) / rate if rate > 0 else 0.0
+                info(f"REST history {symbol}: {pct:.0f}% ({done_minutes}/{total_minutes} min, "
+                     f"rows={fetched}, requests={requests}, {rate:.0f} min/s, ETA {eta:.0f}s)")
+                last_progress = pct
+                last_log[0] = now_t
         if stop_all:
             break
         if pause_s:
