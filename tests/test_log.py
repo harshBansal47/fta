@@ -1,3 +1,4 @@
+import time
 """Coloured console logger: plain when piped, ANSI when forced, NO_COLOR wins."""
 from fta.log import format_line, color_enabled, log
 
@@ -104,3 +105,33 @@ def test_logging_survives_non_blocking_stdout(monkeypatch, tmp_path):
     info("fallback line")
     os.close(fd)
     assert "fallback line" in path.read_text()
+
+
+def test_stalled_console_does_not_block_producer(monkeypatch):
+    import sys
+    from fta import log
+    from fta.log import info, console_health
+
+    class Stall:
+        def write(self, s):
+            time.sleep(0.7)                       # simulates a briefly blocked debugger console
+
+        def flush(self):
+            pass
+
+        def isatty(self):
+            return False
+
+    # reset circuit breaker for this test only
+    monkeypatch.setattr(sys, "stdout", Stall())
+    old = log._console_broken[0]
+    log._console_broken[0] = False
+    t0 = time.monotonic()
+    info("first (stalled)", color=False)
+    info("second (skipped)", color=False)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.2                          # producers did not block on the stalled write
+    assert console_health()["console_ok"] is False
+    time.sleep(0.8)                                # let the worker drain the stalled line
+    log._console_q.join()
+    log._console_broken[0] = old

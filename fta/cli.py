@@ -251,7 +251,7 @@ def cmd_serve(args) -> int:
         ui = create_app(app=app, config_path=config_path)
     else:
         ui = create_app(app.execution, app.risk)
-    uvicorn.run(ui, host=args.host, port=args.port)
+    uvicorn.run(ui, host=args.host, port=args.port, access_log=False)
     return 0
 
 
@@ -286,7 +286,7 @@ def cmd_gui(args) -> int:
                         cfg=None if app is not None else (_cfg(args) if has_overrides else None),
                         skills_root=args.skills_root, memory_db=args.memory_db,
                         config_path=config_path)
-    uvicorn.run(ui, host=args.host, port=args.port)
+    uvicorn.run(ui, host=args.host, port=args.port, access_log=False)
     return 0
 
 

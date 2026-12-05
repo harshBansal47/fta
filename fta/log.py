@@ -39,6 +39,49 @@ _PY_LEVEL = {"debug": logging.DEBUG, "info": logging.INFO, "ok": logging.INFO, "
 _console_lock = threading.Lock()
 _ctx: contextvars.ContextVar = contextvars.ContextVar("fta_log_ctx", default=())
 
+# Console writes go through a daemon worker with a circuit breaker: if a console
+# (e.g. a debugger or a full pipe) blocks, producers wait at most 0.5s once, then
+# console output is abandoned and only the rotating file sink is used. This keeps
+# the trading/GUI event loop responsive.
+_console_q: "queue.Queue" = queue.Queue()
+_console_broken = [False]
+_console_broken_lock = threading.Lock()
+
+
+def _console_worker():
+    while True:
+        stream, line, done = _console_q.get()
+        try:
+            _safe_write(stream, line)
+        finally:
+            done.set()
+            _console_q.task_done()
+
+
+threading.Thread(target=_console_worker, name="fta-console", daemon=True).start()
+
+
+def _console_emit(stream, line: str) -> None:
+    with _console_broken_lock:
+        if _console_broken[0]:
+            return
+    done = threading.Event()
+    _console_q.put((stream, line, done))
+    if not done.wait(timeout=0.5):                 # console stalled -> stop using it
+        with _console_broken_lock:
+            if not _console_broken[0]:
+                _console_broken[0] = True
+                try:
+                    _to_file("error", "console output stalled; continuing with file log only "
+                                      "(set FTA_LOG_FILE=off only if you do not need logs)")
+                except Exception:  # noqa: BLE001
+                    pass
+
+
+def console_health() -> dict:
+    with _console_broken_lock:
+        return {"console_ok": not _console_broken[0], "pending": _console_q.qsize()}
+
 
 def color_enabled(stream=None) -> bool:
     if os.environ.get("NO_COLOR"):
@@ -167,18 +210,21 @@ def _to_file(lvl: str, text: str) -> None:
 
 
 def _safe_write(stream, line: str) -> None:
-    """Write one complete line (single write, under a lock) without ever raising."""
-    with _console_lock:
-        try:
-            stream.write(line + "\n")
-            stream.flush()
-            return
-        except (BlockingIOError, OSError, ValueError, UnicodeError, AttributeError):
-            pass
-        try:                                         # raw fd fallback (TextIOWrapper failures / odd encodings)
-            os.write(stream.fileno(), (line + "\n").encode("utf-8", "replace"))
-        except Exception:                            # noqa: BLE001
-            pass
+    """Write one complete line without ever raising.
+
+    Atomicity comes from the single console worker thread (one writer), NOT from a
+    lock held across the write: a stalled console must not block other threads.
+    """
+    try:
+        stream.write(line + "\n")
+        stream.flush()
+        return
+    except (BlockingIOError, OSError, ValueError, UnicodeError, AttributeError):
+        pass
+    try:                                             # raw fd fallback (TextIOWrapper failures / odd encodings)
+        os.write(stream.fileno(), (line + "\n").encode("utf-8", "replace"))
+    except Exception:                                # noqa: BLE001
+        pass
 
 
 def log(msg: str, level: str = "info", *, stream=None, color: Optional[bool] = None) -> None:
@@ -194,7 +240,7 @@ def log(msg: str, level: str = "info", *, stream=None, color: Optional[bool] = N
             color = color_enabled(st)
         ctx = _ctx.get()
         prefix = ("[" + ",".join(str(v) for _, v in ctx) + "] ") if ctx else ""
-        _safe_write(st, f"{_ts()} {format_line(prefix + text, lvl, color=color)}")
+        _console_emit(st, f"{_ts()} {format_line(prefix + text, lvl, color=color)}")
     except Exception:                                # noqa: BLE001
         pass
 

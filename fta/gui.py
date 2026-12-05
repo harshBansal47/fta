@@ -984,7 +984,7 @@ def main():
     elif any([args.config_path, args.skills_root != "skills", args.memory_db != ":memory:"]):
         gui_app = create_gui_app(skills_root=args.skills_root, memory_db=args.memory_db, config_path=args.config_path)
     try:
-        uvicorn.run(gui_app, host=args.host, port=args.port)
+        uvicorn.run(gui_app, host=args.host, port=args.port, access_log=False)
     except KeyboardInterrupt:
         from fta.log import warn
         warn("GUI stopped")
