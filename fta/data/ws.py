@@ -2,11 +2,17 @@
 from __future__ import annotations
 
 import json
+import random
 import threading
 import time
 
 from fta.indicators import Candle
 from fta.data.store import BASE_MS, CandleStore, CandleBook, backfill_range
+
+# Binance USD-M Futures kline WS rules: proactive rollover ~23h50m before the 24h hard disconnect,
+# and application-level silent-freeze watchdog based on last received frame.
+WS_INACTIVITY_WATCHDOG_S = 90.0   # silent freeze -> treat as stale + reconnect
+WS_ROLLOVER_AFTER_S = 23 * 3600 + 300     # 23h50m -> proactively replace before the 24h hard close
 
 class KlineWS:
     """Public <symbol>@kline_1m WS. Stores only closed candles (kline.x). REST backfill on gaps/reconnect."""
@@ -47,15 +53,30 @@ class KlineWS:
             if self.on_error: self.on_error(e)
             return
         base = getattr(self.broker, "ws_base", "wss://fstream.binance.com")
-        url = f"{base}/ws/{self.symbol}@kline_{self.interval}"
+        url = f"{base}/market/ws/{self.symbol}@kline_{self.interval}"   # Binance 2026: mandatory /market route for klines
         attempt = 0
         while not self._stop.is_set():
             try:
                 ws = websocket.create_connection(url, timeout=30)
                 self.connected = True
                 self.last_msg_ts = time.time()
+                conn_started = time.time()
                 while not self._stop.is_set():
-                    raw = ws.recv()
+                    now = time.time()
+                    if now - conn_started > WS_ROLLOVER_AFTER_S:             # proactive rollover before 24h hard close
+                        try: ws.close()
+                        except Exception:                 # noqa: BLE001
+                            pass
+                        break
+                    if now - self.last_msg_ts > WS_INACTIVITY_WATCHDOG_S:   # silent freeze -> treat as stale
+                        try: ws.close()
+                        except Exception:                 # noqa: BLE001
+                            pass
+                        break
+                    try:
+                        raw = ws.recv()
+                    except websocket.WebSocketTimeoutException:
+                        continue            # idle within socket timeout; watchdog above decides
                     self.last_msg_ts = time.time()
                     self._handle_kline(json.loads(raw))
                 try: ws.close()
@@ -64,7 +85,7 @@ class KlineWS:
             except Exception as e:                # noqa: BLE001
                 self.connected = False
                 attempt += 1
-                delay = min(2.0 * (2 ** min(attempt, 5)), 60.0)   # backoff: 2,4,8,16,32,60s
+                delay = min(2.0 * (2 ** min(attempt, 5)), 60.0) * (0.5 + random.random())   # backoff + jitter
                 log_every(("ws_connect", self.symbol),
                           f"kline WS {self.symbol}: {type(e).__name__}: {e}; reconnecting", "warn", every_s=30)
                 self._stop.wait(delay)
