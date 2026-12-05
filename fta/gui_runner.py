@@ -1,0 +1,475 @@
+"""Background trading-runner worker for the online GUI.
+
+Holds the runner thread lifecycle and the market-data loop. The FastAPI endpoints in
+`fta.gui` act as a thin receptor: they start/stop/status this worker and delegate
+background execution here, keeping `fta.gui` focused on HTTP/UI concerns.
+"""
+from __future__ import annotations
+
+import copy
+import math
+import threading
+import time
+from typing import Optional
+
+from fta.config import Config
+
+
+def _jsonable(o):
+    """dataclass->dict but convert inf/nan floats to None (JSON-safe)."""
+    if isinstance(o, float) and (math.isinf(o) or math.isnan(o)):
+        return None
+    if isinstance(o, dict):
+        return {k: _jsonable(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_jsonable(v) for v in o]
+    return o
+
+
+def _build_ctx(broker, symbol, cfg, *, ws_healthy: bool, no_gaps: bool, last_candle_close_ts: float):
+    """Market context for one symbol: three concurrent public REST reads (book, funding, depth)."""
+    from fta.rules import MarketCtx
+    from fta.async_utils import run_concurrently
+    from fta.log import warn as _warn
+
+    def _capture(fn, *args, **kwargs):
+        try:
+            return True, fn(*args, **kwargs)
+        except Exception as e:  # noqa: BLE001
+            _warn(f"{symbol}: {getattr(fn, '__name__', 'call')} failed: {e}")
+            return False, e
+
+    # three independent public REST reads -> run concurrently instead of sequentially
+    (bt_ok, bt), (fr_ok, fr), (depth_ok, depth) = run_concurrently([
+        (_capture, (broker.book_ticker, symbol), {}),
+        (_capture, (broker.funding, symbol), {}),
+        (_capture, (broker.order_book_depth_usd, symbol), {"levels": 5}),
+    ], max_concurrency=3)
+    if not bt_ok:
+        raise RuntimeError(f"book ticker unavailable for {symbol}: {bt}") from bt
+    try:
+        spread_pct = float(bt["spread_pct"])
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"invalid book ticker for {symbol}: {e}") from e
+    if not fr_ok:
+        raise RuntimeError(f"funding data unavailable for {symbol}: {fr}") from fr
+    try:
+        funding = float(fr["funding_rate"])
+        nft = float(fr["next_funding_time_ms"])
+        if nft > 1e12: nft = nft/1000.0
+        mark_price = float(fr["mark_price"])
+        secs_to_funding = max(0.0, nft - time.time())
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"funding data invalid for {symbol}: {e}") from e
+    if not math.isfinite(funding) or not math.isfinite(nft) or nft <= 0 or not math.isfinite(mark_price) or mark_price <= 0:
+        raise RuntimeError(f"funding snapshot invalid for {symbol}")
+    if not depth_ok:
+        raise RuntimeError(f"order-book depth unavailable for {symbol}: {depth}") from depth
+    try:
+        book_depth = float(depth)
+        if not math.isfinite(book_depth) or book_depth <= 0:
+            raise ValueError(f"invalid order-book depth: {book_depth}")
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"order-book depth invalid for {symbol}: {e}") from e
+    if not math.isfinite(spread_pct) or spread_pct < 0:
+        raise RuntimeError(f"invalid book spread for {symbol}: {spread_pct}")
+    return MarketCtx(now=time.time(), last_candle_close_ts=last_candle_close_ts, spread_pct=spread_pct,
+                     funding_rate=funding, secs_to_funding=secs_to_funding, book_depth_usd=book_depth,
+                     ws_healthy=ws_healthy, no_gaps=no_gaps)
+
+
+def _sync_candles(broker, store, book, symbol, cfg, stop=None, connectivity=None, limiter=None):
+    """REST backfill into the canonical store; update the in-memory book. Closed 1m only."""
+    from fta.data.rest import sync_closed_1m
+    from fta.data.connectivity import default_connectivity
+    from fta.data.rate_limit import default_limiter
+    return sync_closed_1m(broker, store, book, symbol, stop=stop,
+                          connectivity=connectivity or default_connectivity(),
+                          limiter=limiter or default_limiter())
+
+
+def _runner_data_readiness(book, ws, frames, *, blocking_gaps: bool, cfg: Config,
+                           history_ready: bool = False,
+                           now: Optional[float] = None) -> dict:
+    """Fail closed unless one-year history, recent candles, required frames and a fresh WS are available."""
+    now = time.time() if now is None else float(now)
+    candles = book.snapshot_1m()
+    latest_open_ms = int(candles[-1].t) * 1000 if candles else None
+    latest_close_ts = latest_open_ms / 1000.0 + 60 if latest_open_ms is not None else None
+    age_s = now - latest_close_ts if latest_close_ts is not None else None
+    stale = age_s is None or age_s < -2 or age_s > cfg.max_data_age_s
+    ws_last_msg = float(getattr(ws, "last_msg_ts", 0.0) or 0.0)
+    ws_age_s = now - ws_last_msg if ws_last_msg else None
+    ws_healthy = bool(getattr(ws, "connected", False) and ws_age_s is not None and
+                      -2 <= ws_age_s <= cfg.ws_max_reconnect_gap_s)
+    enough_history = len(candles) >= int(getattr(book, "need", 0) or 0)
+    contiguous = bool(book.data_healthy())
+    required_frames = {"1m", "5m", "15m", "1h", "4h", "1w"}
+    missing_frames = sorted(required_frames - set(frames))
+
+    reason = None
+    if not enough_history:
+        reason = "insufficient_history"
+    elif not history_ready:
+        reason = "historical_data_incomplete"
+    elif blocking_gaps or not contiguous:
+        reason = "blocking_gaps" if blocking_gaps else "unhealthy_candles"
+    elif missing_frames:
+        reason = "insufficient_frames"
+    elif stale:
+        reason = "stale_data"
+    elif not ws_healthy:
+        reason = "waiting_for_ws"
+
+    return {
+        "ready": reason is None,
+        "reason": reason,
+        "candles_loaded": len(candles),
+        "candles_required": int(getattr(book, "need", 0) or 0),
+        "data_healthy": contiguous,
+        "history_ready": bool(history_ready),
+        "blocking_gaps": bool(blocking_gaps),
+        "latest_candle_open_time_ms": latest_open_ms,
+        "latest_candle_close_time_ms": int(latest_close_ts * 1000) if latest_close_ts is not None else None,
+        "latest_candle_age_s": round(age_s, 3) if age_s is not None else None,
+        "frames_ready": sorted(set(frames)),
+        "missing_frames": missing_frames,
+        "ws_connected": bool(getattr(ws, "connected", False)),
+        "ws_last_message_age_s": round(ws_age_s, 3) if ws_age_s is not None else None,
+        "ws_healthy": ws_healthy,
+    }
+
+
+class BackgroundRunner:
+    """Background trading-runner worker: owns runner thread state and the market-data loop."""
+
+    def __init__(self, *, cfg: Config, app, mem, registry, alerts: list, history_days: int = 365) -> None:
+        self.cfg = cfg
+        self.app = app
+        self.mem = mem
+        self.registry = registry
+        self.alerts = alerts
+        self.history_days = int(history_days)
+        self.runner_state = {"running": False, "started_ts": None, "last_tick_ts": None, "last_action": None,
+                              "last_reason": None, "ticks": 0, "errors": [], "symbols": [], "data_healthy": None, "ws_connected": None,
+                              "data_status": {}}
+        self._runner_stop = threading.Event()
+        self._runner_thread: dict = {"t": None}
+        self._runner_lock = threading.Lock()
+        self.books: dict = {}
+        self.streams: dict = {}
+        self.initial_backfills: dict = {}
+        self._history_announced: set = set()
+        self._seen: dict = {}
+        self.history = None
+        self.conn = None
+
+    # ---------- lifecycle ----------
+    def status(self) -> dict:
+        with self._runner_lock:
+            d = copy.deepcopy(self.runner_state)
+            t = self._runner_thread.get("t")
+            d["thread_alive"] = bool(t is not None and t.is_alive())
+            return d
+
+    def start(self) -> dict:
+        with self._runner_lock:
+            t = self._runner_thread.get("t")
+            if t is not None and t.is_alive():
+                return {"ok": True, "already_running": True, "status": self.status()}
+        self._runner_stop.set()
+        old = self._runner_thread.get("t")
+        if old is not None and old.is_alive():
+            old.join(timeout=2.0)
+        with self._runner_lock:
+            self._runner_stop.clear()
+            self.runner_state.update({"running": True, "started_ts": time.time(), "errors": [], "symbols": list(getattr(self.cfg, 'symbols', [])),
+                                     "data_status": {}})
+            t = threading.Thread(target=self.run_loop, daemon=True, name="fta-runner")
+            self._runner_thread["t"] = t
+            t.start()
+        return {"ok": True, "started": True, "status": self.status()}
+
+    def stop(self) -> dict:
+        self._runner_stop.set()
+        t = self._runner_thread.get("t")
+        if t is not None and t.is_alive():
+            t.join(3.0)
+        with self._runner_lock:
+            self.runner_state["running"] = False
+        status = self.status()
+        return {"ok": True, "status": status,
+                "note": "runner stopped" if not status["thread_alive"] else "stop requested; worker still finishing"}
+
+    # ---------- helpers ----------
+    def rebuild_broker(self, new_cfg) -> None:
+        from fta.paper import build_broker
+        broker = build_broker(new_cfg)
+        if self.app is not None and getattr(self.app, "execution", None) is not None:
+            self.app.execution.b = broker
+            if hasattr(self.app.execution, "broker"):
+                self.app.execution.broker = broker
+
+    def skills_registry(self):
+        if self.app is not None and getattr(self.app, "registry", None) is not None:
+            return self.app.registry
+        return self.registry
+
+    # ---------- background loop ----------
+    def run_loop(self) -> None:
+        from fta.runner import Runner
+        from fta.alerts import Alerts
+        from fta.data import CandleStore, CandleBook
+        from fta.data.history import HistoryManager
+        from fta.data.connectivity import default_connectivity
+        from fta.data.rest import build_history_from_bulk_then_rest as _build_history
+        from fta.log import info as _info
+
+        runner = None
+        try:
+            # Same trading behaviour in testnet and live: only endpoint + credentials differ.
+            # Agent participation is controlled by agent_enabled / agent_advisory_mode in Inputs.
+            mode = "agent" if self.cfg.agent_enabled else "rules_only"
+            runner = Runner(self.cfg, self.app.execution,
+                            risk=getattr(self.app, "risk", None),
+                            agent=None,
+                            registry=self.skills_registry(),
+                            budget=getattr(self.app, "budget", None),
+                            memory=self.mem,
+                            mode=mode,
+                            alerts=Alerts(sink=lambda k, m: self.alerts.append({"t": int(time.time() * 1000), "kind": k, "message": m})))
+        except Exception as e:  # noqa: BLE001
+            with self._runner_lock:
+                self.runner_state["errors"] = (self.runner_state["errors"] + [str(e)])[-10:]
+                self.runner_state["last_action"] = "data_only"
+                self.runner_state["last_reason"] = f"trading runner unavailable: {e}"
+            from fta.log import error as _err
+            _err(f"[runner] trading runner unavailable: {e}")
+        # Single shared market-data store for both environments (testnet/live prices are
+        # assumed equivalent); only the trading endpoint and credentials switch.
+        store = CandleStore(path=self._candles_db_path())
+        books = {}
+        streams = {}
+        initial_backfills = {}
+        history_retry_after = {}
+        _seen = self._seen
+        _history_announced = self._history_announced
+        conn = default_connectivity()
+        history = HistoryManager(
+            lambda sym, broker, progress: _build_history(broker, store, sym, days=self.history_days,
+                                                          progress=progress, connectivity=conn,
+                                                          stop=self._runner_stop),
+            max_workers=2, retry_after_s=300, stop_event=self._runner_stop)  # bounded: REST limits
+        for sym0 in (getattr(self.cfg, "symbols", ()) or ()):
+            saved = store.load_history_status(sym0)
+            if saved:
+                with self._runner_lock:
+                    self.runner_state["data_status"][sym0] = saved
+
+        def _history_progress(symbol):
+            def cb(detail):
+                phase = detail.get("phase")
+                summary = {k: v for k, v in detail.items() if k in
+                           ("phase", "file", "period", "bulk_files", "fetched", "requests", "missing_after", "filled")}
+                _rlog(("history", symbol, phase), f"{symbol}: history {summary}", "info")
+                with self._runner_lock:
+                    self.runner_state["data_status"][symbol] = {
+                        "symbol": symbol, "ready": False, "reason": "loading_historical_data",
+                        "phase": "preparing_history", "history_ready": False,
+                        "history_target_days": self.history_days, "history_target_candles": self.history_days * 24 * 60,
+                        "history_progress": detail}
+            return cb
+
+        def _rlog(key, msg, level="info"):
+            """Console log on change only (avoids one line per symbol per minute)."""
+            if _seen.get(key) == msg:
+                return
+            _seen[key] = msg
+            from fta.log import log as _clog
+            _clog(f"[runner] {msg}", level)
+
+        _rlog("lifecycle", f"started (env={'TESTNET' if self.cfg.testnet else 'LIVE'} paper={bool(self.cfg.paper_trading)} "
+                            f"symbols={','.join(getattr(self.cfg, 'symbols', ()) or ())})", "ok")
+        try:
+            while not self._runner_stop.is_set():
+                try:
+                    syms = list(getattr(self.cfg, "symbols", []) or [])
+                    broker = getattr(self.app.execution, "b", None) or getattr(self.app.execution, "broker", None)
+                    if broker is None or self.app is None:
+                        raise RuntimeError("no broker/app wired")
+                    for sym in syms:
+                        if self._runner_stop.is_set():
+                            break
+                        book = self.books.get(sym)
+                        if book is None:
+                            book = CandleBook(store, sym, warmup=getattr(self.cfg, "warmup_candles", 100))
+                            self.books[sym] = book
+                        hstate, hval = history.poll(
+                            sym, rebuild=lambda st: not st.get("history_ready", False),
+                            retry_allowed=conn.available,
+                            broker=broker, progress=_history_progress(sym))
+                        if hstate == "done":
+                            _history_announced.discard(sym)
+                            initial_backfills[sym] = hval
+                        elif hstate == "stopped":
+                            break
+                        elif hstate == "waiting_connectivity":
+                            _history_announced.discard(sym)
+                            from fta.log import log_every as _every
+                            _every(("history_wait", sym),
+                                   f"[runner] {sym}: REST unavailable; waiting for connectivity "
+                                   f"({conn.cooldown_remaining():.0f}s)", "warn", every_s=60)
+                            with self._runner_lock:
+                                cur = dict(self.runner_state["data_status"].get(sym, {}))
+                                cur.update({"symbol": sym, "ready": False,
+                                            "reason": "rest_unavailable", "phase": "waiting_connectivity",
+                                            "connectivity": conn.status(),
+                                            "history_progress": hval or {}})
+                                self.runner_state["data_status"][sym] = cur
+                            continue
+                        elif hstate == "loading":
+                            if sym not in _history_announced:             # build runs in the background; loop keeps going
+                                _history_announced.add(sym)
+                                _rlog(("history_start", sym),
+                                      f"{sym}: preparing {self.history_days}d history in background (bulk + REST repair)", "info")
+                                with self._runner_lock:
+                                    self.runner_state["data_status"][sym] = {
+                                        "symbol": sym, "ready": False, "reason": "loading_historical_data",
+                                        "phase": "preparing_history", "history_ready": False,
+                                        "history_target_days": self.history_days, "history_target_candles": self.history_days * 24 * 60,
+                                        "history_progress": {"phase": "starting"}}
+                            continue
+                        else:
+                            _history_announced.discard(sym)
+                            from fta.log import log_every as _every
+                            _every(("history_err", sym), f"[runner] {sym}: history load failed: {hval}", "error", every_s=60)
+                            with self._runner_lock:
+                                self.runner_state["data_status"][sym] = {
+                                    "symbol": sym, "ready": False, "reason": "historical_load_failed",
+                                    "phase": "history_error", "history_ready": False,
+                                    "history_target_days": self.history_days, "history_error": str(hval)}
+                            continue
+                        # ensure WS current-data stream
+                        ws = streams.get(sym)
+                        if ws is None or not getattr(ws, "_thread", None) or not ws._thread.is_alive():
+                            from fta.data import KlineWS
+                            ws = KlineWS(broker, store, book, sym, on_error=lambda e, s=sym: self.runner_state["errors"].append(f"{s}:{e}") or None)
+                            ws.start()
+                            streams[sym] = ws
+                            _rlog(("ws", sym), f"{sym}: kline WS started", "info")
+                        # periodic REST reconciliation/backfill (authoritative); honour the circuit
+                        if conn.available():
+                            sync_result = _sync_candles(broker, store, book, sym, self.cfg, stop=self._runner_stop)
+                        else:
+                            from fta.log import log_every
+                            log_every(("sync_wait", sym),
+                                      f"[runner] {sym}: REST circuit open ({conn.cooldown_remaining():.0f}s); "
+                                      "skipping REST reconciliation", "warn", every_s=60)
+                            sync_result = {"fetched": 0, "skipped": True}
+                        now_ms = int(time.time()*1000)
+                        history_stats = initial_backfills.get(sym, {})
+                        frames, frame_status = book.frames_with_status(
+                            warmup=getattr(self.cfg, "warmup_candles", 100),
+                            history_start_ms=history_stats.get("start_ms"),
+                            history_end_ms=now_ms)
+                        start_ms = now_ms - book.need*60_000
+                        blocking = store.has_blocking_gaps(sym, start_ms, now_ms, "1m")
+                        readiness = _runner_data_readiness(
+                            book, ws, frames, blocking_gaps=blocking, cfg=self.cfg,
+                            history_ready=bool(history_stats.get("history_ready", False)))
+                        rest_stats = [item for item in
+                                      [history_stats.get("rest"), *history_stats.get("gap_rest", [])] if item]
+                        historical_rest_fetched = sum(int(item.get("fetched", 0)) for item in rest_stats)
+                        readiness.update({
+                            "symbol": sym,
+                            "phase": "ready" if readiness["ready"] else "waiting_for_data",
+                            "history_phase": "complete" if history_stats.get("history_ready") else "incomplete",
+                            "history_target_days": history_stats.get("history_days", self.history_days),
+                            "history_candles": history_stats.get("history_candles", 0),
+                            "history_target_candles": history_stats.get(
+                                "history_target_candles", self.history_days * 24 * 60),
+                            "history_missing": history_stats.get("missing_after"),
+                            "history_filled": history_stats.get("filled_after"),
+                            "history_errors": history_stats.get("errors", []),
+                            "historical_rest_fetched": historical_rest_fetched,
+                            "last_rest_sync_fetched": sync_result.get("fetched", 0),
+                            "last_rest_mismatches": sync_result.get("mismatches", 0),
+                            "timeframes": frame_status,
+                        })
+                        with self._runner_lock:
+                            self.runner_state["data_status"][sym] = readiness
+                        if not readiness["ready"]:
+                            _rlog(("readiness", sym), f"{sym}: waiting for data ({readiness['reason']})", "warn")
+                            with self._runner_lock:
+                                self.runner_state["last_action"] = "skip"
+                                self.runner_state["last_reason"] = readiness["reason"]
+                                self.runner_state["last_tick_ts"] = time.time()
+                                self.runner_state["data_healthy"] = readiness["data_healthy"] and not blocking
+                                self.runner_state["ws_connected"] = readiness["ws_connected"]
+                            continue
+                        ctx_last_close = readiness["latest_candle_close_time_ms"] / 1000.0
+                        ctx = _build_ctx(broker, sym, self.cfg,
+                                         ws_healthy=readiness["ws_healthy"],
+                                         no_gaps=not blocking and readiness["data_healthy"],
+                                         last_candle_close_ts=ctx_last_close)
+                        if runner is not None:
+                            # PAPER mode: mark live price, close simulated stop/TP hits through the
+                            # normal _close path (so PnL/streak/skill are recorded), then evaluate.
+                            if bool(getattr(self.cfg, "paper_trading", False)) and hasattr(broker, "check_exits"):
+                                broker.refresh_price(sym)
+                                for pos, exit_px, why in broker.check_exits():
+                                    try:
+                                        _rlog(("paper_exit", sym, why), f"{sym}: PAPER close {why} @ {exit_px}", "ok")
+                                        runner._close(pos, exit_px, why)
+                                    except Exception as e:  # noqa: BLE001
+                                        self.runner_state["errors"] = (self.runner_state["errors"] + [f"paper_close:{e}"])[-10:]
+                            res = runner.tick(sym, frames, ctx)
+                            if bool(getattr(self.cfg, "paper_trading", False)) and hasattr(broker, "tag_position"):
+                                cand = res.get("candidate")
+                                if cand is not None:
+                                    broker.tag_position(sym, skill_id=res.get("skill_id"),
+                                                        skill_version=res.get("skill_version"))
+                            last_action, last_reason = res.get("action"), res.get("reason")
+                            _rlog(("tick", sym), f"{sym}: {last_action} ({last_reason})",
+                                  "ok" if last_action in ("entered", "advisory_enter") else "info")
+                            ticks_inc = 1
+                        else:
+                            last_action, last_reason = "data_only", self.runner_state.get("last_reason") or "data_only"
+                            ticks_inc = 0
+                        with self._runner_lock:
+                            self.runner_state["ticks"] += ticks_inc
+                            self.runner_state["last_tick_ts"] = time.time()
+                            self.runner_state["last_action"] = last_action
+                            self.runner_state["last_reason"] = last_reason
+                            self.runner_state["symbols"] = syms
+                            self.runner_state["data_healthy"] = book.data_healthy()
+                            self.runner_state["ws_connected"] = bool(getattr(ws, 'connected', False))
+                except Exception as e:  # noqa: BLE001
+                    from fta.log import log_every as _every
+                    _every(("runner_loop_error", str(e)[:100]), f"[runner] loop error: {e}", "error", every_s=30)
+                    with self._runner_lock:
+                        self.runner_state["errors"] = (self.runner_state["errors"] + [str(e)])[-10:]
+                        self.runner_state["last_action"] = "error"
+                        self.runner_state["last_reason"] = str(e)
+                now = time.time()
+                next_min = (int(now // 60) + 1) * 60 + 3
+                wait_s = max(3, min(60, next_min - now))
+                self._runner_stop.wait(wait_s)
+        finally:
+            history.shutdown()
+            for ws in streams.values():
+                try: ws.stop()
+                except Exception: pass
+            try:
+                store.close()
+            except Exception:  # noqa: BLE001
+                pass
+        with self._runner_lock:
+            self.runner_state["running"] = False
+            self.runner_state["last_action"] = "stopped"
+        from fta.log import info as _info
+        _info("[runner] stopped")
+
+    def _candles_db_path(self) -> str:
+        import os
+        return os.path.join(os.getcwd(), "candles.db")
