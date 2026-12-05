@@ -141,16 +141,17 @@ def test_gap_fill_small_and_block_large(tmp_path):
         store.close()
 
 
-def test_mark_gaps_filled_closes_open_gaps_in_window(tmp_path):
+def test_has_blocking_gaps_detects_live_missing_runs(tmp_path):
     store = CandleStore(path=str(tmp_path/"c.db"))
     try:
         start = NOW - 41*BASE_MS; end = NOW
-        store.record_gap(SYM, start - BASE_MS, start, "1m", status="open")      # before window: untouched
-        store.record_gap(SYM, start, start + 12*BASE_MS, "1m", status="open")   # 12 min -> blocking
-        store.record_gap(SYM, end - 2*BASE_MS, end, "1m", status="open")        # 2 min
+        base = [mk(start + i*BASE_MS, 100+i) for i in range(41) if not (9 <= i <= 20)]  # 12 consecutive missing -> blocking
+        store.write_many(base, SYM, source="rest")
+        assert len(store.missing_minutes(SYM, start, end)) == 12
         assert store.has_blocking_gaps(SYM, start, end)
-        closed = store.mark_gaps_filled(SYM, start, end, "1m")
-        assert closed == 2                       # both overlapping gaps closed; pre-window gap kept
+        # small gap (3 min) -> forward-fillable, not blocking
+        rows_small = [mk(start + i*BASE_MS, 100+i) for i in range(41) if not (9 <= i <= 11)]  # 3 missing
+        store.write_many(rows_small, SYM, source="rest")
         assert not store.has_blocking_gaps(SYM, start, end)
     finally:
         store.close()

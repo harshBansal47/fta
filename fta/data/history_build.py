@@ -54,11 +54,6 @@ class _HistoryBuild:
     def stopped(self) -> bool:
         return self.stop is not None and self.stop.is_set()
 
-    def _task_done(self, a: int, b: int) -> None:
-        """Task range confirmed covered by fetched data -> close any open gap there."""
-        self.store.complete_history_task(self.symbol, a, b)
-        self.store.mark_gaps_filled(self.symbol, a, b, "1m")
-
     def missing(self) -> list[int]:
         return self.store.missing_minutes(self.symbol, self.start_ms, self.end_ms,
                                           include_filled=False)
@@ -71,9 +66,7 @@ class _HistoryBuild:
         if self.missing() or self.store.duplicates(self.symbol):
             return False
         for t in self.store.pending_history_tasks(self.symbol):
-            self._task_done(int(t["start"]), int(t["end"]))
-        # data confirmed complete for the build window -> close any stale open gaps there
-        self.store.mark_gaps_filled(self.symbol, self.start_ms, self.end_ms, "1m")
+            self.store.complete_history_task(self.symbol, int(t["start"]), int(t["end"]))
         self.stats = dict(cached)
         self.stats.update({"skipped": True, "bulk_files": 0, "bulk_rows": 0,
                            "rest": {"skipped": True}, "errors": [], "missing_after": 0,
@@ -99,7 +92,7 @@ class _HistoryBuild:
             a, b = int(task["start"]), int(task["end"])
             overlap = [(max(a, x), min(b, y)) for x, y in runs if max(a, x) < min(b, y)]
             if not overlap:
-                self._task_done(a, b)
+                self.store.complete_history_task(self.symbol, a, b)
                 pruned += 1
                 continue
             na, nb = min(x for x, _ in overlap), max(y for _, y in overlap)
@@ -135,7 +128,7 @@ class _HistoryBuild:
                 break
             task = self.store.get_history_task(self.symbol, a, b) or {"attempts": 0, "last_error": ""}
             if not self.store.missing_minutes(self.symbol, a, b, include_filled=False):
-                self._task_done(a, b)
+                self.store.complete_history_task(self.symbol, a, b)
                 continue
             self.store.upsert_history_task(self.symbol, a, b, status="pending",
                                            attempts=int(task.get("attempts", 0)) + 1)
@@ -149,7 +142,7 @@ class _HistoryBuild:
                 self.stats["gap_rest"].append(res)
                 if res.get("skipped") or res.get("error"):
                     raise RestUnavailable(res.get("error") or "skipped")
-                self._task_done(a, b)
+                self.store.complete_history_task(self.symbol, a, b)
             except Exception as e:  # noqa: BLE001
                 from fta.log import exception
                 exception(f"{self.symbol}: REST repair failed for {a // 1000}..{b // 1000}")
@@ -165,7 +158,7 @@ class _HistoryBuild:
         for t in self.store.pending_history_tasks(self.symbol):
             a, b = int(t["start"]), int(t["end"])
             if not self.store.missing_minutes(self.symbol, a, b, include_filled=False):
-                self._task_done(a, b)
+                self.store.complete_history_task(self.symbol, a, b)
 
     def verify(self) -> dict:
         self.finish_pending_tasks()
@@ -193,9 +186,6 @@ class _HistoryBuild:
         })
         self.stats["history_ready"] = (not missing and not dups and not bad_ohlc
                                        and not filled and not self.store.pending_history_tasks(self.symbol))
-        if not missing:
-            # confirmed present -> close open gaps in the built window so they no longer block
-            self.store.mark_gaps_filled(self.symbol, self.start_ms, self.end_ms, "1m")
         self.report("complete", history_ready=self.stats["history_ready"],
                     history_candles=collected, history_target_candles=self.expected,
                     missing_after=len(missing), missing_ranges=self.stats["missing_ranges_after"],
