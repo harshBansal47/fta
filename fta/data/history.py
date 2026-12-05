@@ -1,8 +1,9 @@
 """Background history builds, one daemon thread per symbol, bounded concurrency.
 
-Before: the runner built each symbol's 365-day history inline, one symbol after another, blocking the whole loop
-(and every other symbol) for the duration. Now builds run concurrently (bounded, to respect REST limits) and the
-loop keeps polling: `poll()` returns ("loading"|"done"|"error", value) instantly."""
+The runner loop only polls: `poll()` returns ("loading"|"done"|"error"|"waiting_connectivity"|"stopped", value)
+instantly. `shutdown()` (or a shared stop event) actually cancels queued builds and makes running
+builds stop at their next safe checkpoint, so "Stop runner" ends history work too.
+"""
 from __future__ import annotations
 
 import threading
@@ -12,25 +13,37 @@ from typing import Any, Callable, Dict, Optional, Tuple
 
 class HistoryManager:
     def __init__(self, build: Callable[..., Any], *, max_workers: int = 2, retry_after_s: float = 300.0,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time, stop_event: Optional[threading.Event] = None):
         self._build, self._retry, self._clock = build, float(retry_after_s), clock
         self._sem = threading.BoundedSemaphore(max(1, int(max_workers)))
         self._lock = threading.Lock()
         self._st: Dict[str, dict] = {}
+        self._stop = stop_event or threading.Event()
+        self._own_stop = stop_event is None
+
+    def stopped(self) -> bool:
+        return self._stop.is_set()
 
     def _start(self, sym: str, kw: dict) -> None:
         st = {"status": "loading", "value": None, "at": self._clock()}
         self._st[sym] = st
 
         def work():
+            if self.stopped():                         # do not start queued work after Stop
+                with self._lock:
+                    st.update(status="stopped", value=None, at=self._clock())
+                return
             try:
                 with self._sem:
+                    if self.stopped():
+                        raise InterruptedError("history build cancelled")
                     val = self._build(sym, **kw)
-                new = ("done", val)
+                new = ("stopped" if self.stopped() else "done", val)
             except Exception as e:  # noqa: BLE001
                 from fta.log import exception
-                exception(f"history build failed for {sym}")
-                new = ("error", e)
+                if not isinstance(e, InterruptedError):
+                    exception(f"history build failed for {sym}")
+                new = ("stopped" if self.stopped() else "error", e)
             with self._lock:
                 st.update(status=new[0], value=new[1], at=self._clock())
             from fta.log import info, warn
@@ -41,6 +54,8 @@ class HistoryManager:
                     f"history {sym}: build {'complete' if complete else 'incomplete'} "
                     f"({val.get('history_candles', 0)}/{val.get('history_target_candles', 0)} candles, "
                     f"missing={val.get('missing_after', '?')}, errors={len(val.get('errors', []))})")
+            elif new[0] == "stopped":
+                info(f"history {sym}: build cancelled")
             else:
                 warn(f"history {sym}: attempt failed; will retry in {self._retry:.0f}s")
 
@@ -54,12 +69,16 @@ class HistoryManager:
         says the shared REST circuit is usable. An open circuit never restarts a build.
         """
         with self._lock:
+            if self.stopped():
+                return "stopped", None
             st = self._st.get(sym)
             if st is None:
                 self._start(sym, build_kwargs)
                 return "loading", None
             if st["status"] == "loading":
                 return "loading", None
+            if st["status"] == "stopped":
+                return "stopped", st["value"]
             due = self._clock() - st["at"] >= self._retry
             allowed = True if retry_allowed is None else bool(retry_allowed())
             if due and allowed and (st["status"] == "error" or (rebuild is not None and rebuild(st["value"]))):
@@ -70,6 +89,7 @@ class HistoryManager:
             return st["status"], st["value"]
 
     def shutdown(self) -> None:
-        """Threads are daemons; nothing to join. Forget state so a restart rebuilds cleanly."""
+        """Stop all builds at their next checkpoint; threads are daemons and are not joined."""
+        self._stop.set()
         with self._lock:
             self._st.clear()

@@ -12,11 +12,12 @@ from fta.indicators import Candle
 from fta.data.live import BulkDownloader
 
 
-def sync_closed_1m(broker, store: CandleStore, book: CandleBook, symbol: str, cfg=None, now_ms: Optional[int] = None):
+def sync_closed_1m(broker, store: CandleStore, book: CandleBook, symbol: str, cfg=None,
+                   now_ms: Optional[int] = None, stop=None):
     """Compat wrapper: accepts (broker,store,book,symbol,cfg) or original signature."""
     if now_ms is None:
         now_ms = int(time.time() * 1000)
-    return _sync_closed_1m(broker, store, book, symbol, now_ms=now_ms)
+    return _sync_closed_1m(broker, store, book, symbol, now_ms=now_ms, stop=stop)
 
 
 def _sleep_rate_limit(i: int, backoff: float = 0.25):
@@ -145,7 +146,8 @@ async def rest_fetch_range_async(broker, store: CandleStore, symbol: str, start_
                                  progress: Optional[Callable[[dict], None]] = None,
                                  resume_existing: bool = True, timeout: Optional[float] = 30.0,
                                  max_concurrency: int = 3, retry_budget_s: Optional[float] = None,
-                                 limiter=None, connectivity=None, preflight: bool = False) -> dict:
+                                 limiter=None, connectivity=None, preflight: bool = False,
+                                 stop=None) -> dict:
     """Async chunked REST fetch: paced by the shared limiter, writes off the event loop."""
     import asyncio
     from fta.async_utils import gather_blocking
@@ -180,6 +182,9 @@ async def rest_fetch_range_async(broker, store: CandleStore, symbol: str, start_
     info(f"REST history {symbol}: fetching {cursor // 1000}..{end_ms // 1000} "
          f"({total_minutes} minutes, resume={resume_existing}, concurrency={max(1, int(max_concurrency))})")
     while cursor < end_ms:
+        if stop is not None and stop.is_set():
+            info(f"REST history {symbol}: stopped by operator")
+            break
         while resume_existing and cursor < end_ms and store.has_open_time(symbol, cursor, "1m"):
             cursor += BASE_MS
         if cursor >= end_ms:
@@ -196,14 +201,14 @@ async def rest_fetch_range_async(broker, store: CandleStore, symbol: str, start_
             warn(f"REST history {symbol}: circuit open, stopping collection ({e})")
             break
         requests += len(calls)
-        stop = stop_all = False
+        batch_stop = stop_all = False
         for st, batch in zip(starts, results):
-            if stop:
+            if batch_stop:
                 break
             closed = [c for c in (batch or []) if st <= int(c.t) * 1000 < min(st + page * BASE_MS, end_ms)]
             if not closed:
                 warn(f"REST history {symbol}: no candles returned from {st // 1000}; stopping this pass")
-                stop = True
+                batch_stop = True
                 stop_all = (st == starts[0])
                 break
             # parquet write is blocking -> keep it off the event loop
@@ -287,7 +292,7 @@ def _parse_binance_kline_csv(data: bytes, symbol: str) -> List[Candle]:
 def build_history_from_bulk_then_rest(broker, store: CandleStore, symbol: str, *, days: int = 365,
                                       now_ms: Optional[int] = None, fetch_bytes: Optional[Callable[[str], bytes]] = None,
                                       pause_s: float = 0.0, progress: Optional[Callable[[dict], None]] = None,
-                                      connectivity=None, limiter=None) -> dict:
+                                      connectivity=None, limiter=None, stop=None) -> dict:
     """Build 1y of 1m candles: bulk archive first, REST only for missing/recent ranges.
 
     Resumable and idempotent: already-covered months/days are never downloaded again,
@@ -348,6 +353,9 @@ def build_history_from_bulk_then_rest(broker, store: CandleStore, symbol: str, *
     def _consume_bulk(items, period):
         for key, data, err in _prefetch_ordered(items,
                 lambda k: dl.download_verified(symbol, "1m", k, period=period), workers=3):
+            if stop is not None and stop.is_set():
+                stats["stopped"] = True
+                return False
             report("bulk", file=key, period=period, bulk_files=stats["bulk_files"])
             if err is not None:
                 stats["errors"].append(f"bulk:{key}:{err}")
@@ -369,6 +377,7 @@ def build_history_from_bulk_then_rest(broker, store: CandleStore, symbol: str, *
                 exception(f"{symbol}: {period} bulk {key} could not be parsed")
                 stats["errors"].append(f"bulk:{key}:{e}")
                 report("bulk_error", file=key, period=period, error=str(e))
+        return True
 
     cur = datetime.fromtimestamp(start_ms / 1000, timezone.utc).replace(
         day=1, hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
@@ -381,7 +390,9 @@ def build_history_from_bulk_then_rest(broker, store: CandleStore, symbol: str, *
         if store.missing_minutes(symbol, max(start_ms, m_start), min(end_ms, m_end), include_filled=False):
             months.append(f"{cur.year:04d}-{cur.month:02d}")
         cur = nxt
-    _consume_bulk(months, "monthly")
+    if not _consume_bulk(months, "monthly"):
+        persist(stopped=True)
+        return stats
 
     month_start_ms = int(datetime(now_dt.year, now_dt.month, 1, tzinfo=timezone.utc).timestamp() * 1000)
     day = datetime.fromtimestamp(max(start_ms, month_start_ms) / 1000, timezone.utc).replace(tzinfo=None)
@@ -393,7 +404,9 @@ def build_history_from_bulk_then_rest(broker, store: CandleStore, symbol: str, *
         if store.missing_minutes(symbol, max(start_ms, d_start), min(end_ms, d_end), include_filled=False):
             day_list.append(day.strftime("%Y-%m-%d"))
         day = day + timedelta(days=1)
-    _consume_bulk(day_list, "daily")
+    if not _consume_bulk(day_list, "daily"):
+        persist(stopped=True)
+        return stats
 
     # --- REST repair, only when the shared circuit allows it ---
     missing = store.missing_minutes(symbol, start_ms, end_ms, include_filled=False)
@@ -410,13 +423,17 @@ def build_history_from_bulk_then_rest(broker, store: CandleStore, symbol: str, *
         if connectivity.preflight(broker, symbol):
             stats["source"] = "bulk+rest"
             for task in tasks:
+                if stop is not None and stop.is_set():
+                    stats["stopped"] = True
+                    break
                 a, b = int(task["start"]), int(task["end"])
                 store.upsert_history_task(symbol, a, b, status="pending",
                                           attempts=int(task.get("attempts", 0)) + 1)
                 try:
                     res = rest_fetch_range_resumable(
                         broker, store, symbol, a, b, pause_s=0.0, progress=progress,
-                        resume_existing=False, connectivity=connectivity, limiter=limiter, preflight=False)
+                        resume_existing=False, connectivity=connectivity, limiter=limiter,
+                        preflight=False, stop=stop)
                     stats["rest"] = res
                     stats["gap_rest"].append(res)
                     if res.get("skipped") or res.get("error"):

@@ -1,3 +1,4 @@
+import threading
 """Historical collection hardening: preflight, circuit breaker, persistence, resume."""
 import io
 import json
@@ -230,3 +231,71 @@ def test_logger_shutdown_is_bounded(tmp_path):
         assert _t.monotonic() - t0 < 1.0
     finally:
         L._sink.update(old)
+
+
+def test_history_manager_shutdown_cancels_worker():
+    import time as _t
+    from fta.data.history import HistoryManager
+
+    calls = []
+
+    def build(sym, **kw):
+        calls.append(sym)
+        for _ in range(100):
+            if kw.get("stop") and kw["stop"].is_set():
+                return {"stopped": True}
+            _t.sleep(0.01)
+        return {"history_ready": True}
+
+    hm = HistoryManager(build, max_workers=1, retry_after_s=0)
+    st, _ = hm.poll("BTCUSDT", stop=threading.Event())
+    assert st == "loading"
+    _t.sleep(0.05)
+    hm.shutdown()
+    _t.sleep(0.2)
+    assert hm.poll("BTCUSDT", stop=hm._stop)[0] == "stopped"
+    assert calls.count("BTCUSDT") == 1                 # no rebuild after shutdown
+
+
+def test_stop_runner_actually_stops_thread_and_build(tmp_path, monkeypatch):
+    import time as _t
+    import fta.data.rest as rest_mod
+    from fta.app import Application
+    from fta.execution import ExecutionService
+    from fta.gui import create_gui_app
+
+    seen = {"stopped": False}
+
+    def slow_build(*a, **k):
+        stop = k.get("stop")
+        for _ in range(200):
+            if stop is not None and stop.is_set():
+                seen["stopped"] = True
+                return {"stopped": True, "history_ready": False}
+            _t.sleep(0.01)
+        return {"history_ready": False}
+
+    monkeypatch.setattr(rest_mod, "build_history_from_bulk_then_rest", slow_build)
+
+    class B(Broker):
+        def set_margin_mode_and_leverage(self, *a, **k): return True
+        def set_position_mode_one_way(self): return True
+        def open_positions(self): return []
+        def open_orders(self): return []
+        def open_algo_orders(self, symbol=None): return []
+        def balances(self): return {"USDT": 1000.0}
+        def reconciliation_snapshot(self, symbols=None):
+            return {"positions": [], "open_orders": [], "open_algo_orders": []}
+
+    cfg = Config(symbols=(SYM,), testnet=True)
+    ex = ExecutionService(B({}, fail=True), cfg, log=lambda *_: None, sleep=lambda *_: None)
+    app = Application(cfg, ex)
+    c = TestClient(create_gui_app(app=app, skills_root="skills", memory_db=":memory:",
+                                  config_path=str(tmp_path / "cfg.json")))
+    assert c.post("/api/runner/start").json()["ok"] is True
+    _t.sleep(0.1)
+    r = c.post("/api/runner/stop")
+    assert r.status_code == 200 and r.json()["ok"] is True
+    assert r.json()["status"]["thread_alive"] is False
+    assert c.get("/api/runner/status").json()["running"] is False
+    assert seen["stopped"] is True                     # build observed the stop signal

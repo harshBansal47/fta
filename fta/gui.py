@@ -139,7 +139,10 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
     def _runner_status():
         import copy
         with _runner_lock:
-            return copy.deepcopy(runner_state)
+            d = copy.deepcopy(runner_state)
+            t = _runner_thread.get("t")
+            d["thread_alive"] = bool(t is not None and t.is_alive())
+            return d
 
     def _build_ctx(broker, symbol, cfg, *, ws_healthy: bool, no_gaps: bool, last_candle_close_ts: float):
         from fta.rules import MarketCtx
@@ -194,7 +197,7 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
     def _sync_candles(broker, store, book, symbol, cfg):
         """REST backfill into the canonical store; update the in-memory book. Closed 1m only."""
         from fta.data.rest import sync_closed_1m
-        return sync_closed_1m(broker, store, book, symbol)
+        return sync_closed_1m(broker, store, book, symbol, stop=_runner_stop)
 
     def _runner_loop():
         from fta.runner import Runner
@@ -236,8 +239,9 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
         conn = default_connectivity()
         history = HistoryManager(
             lambda sym, broker, progress: _build_history(broker, store, sym, days=HISTORY_DAYS,
-                                                          progress=progress, connectivity=conn),
-            max_workers=2, retry_after_s=300)          # symbols build concurrently (bounded: REST limits)
+                                                          progress=progress, connectivity=conn,
+                                                          stop=_runner_stop),
+            max_workers=2, retry_after_s=300, stop_event=_runner_stop)  # bounded: REST limits
         for sym0 in (getattr(cfg, "symbols", ()) or ()):
             saved = store.load_history_status(sym0)
             if saved:
@@ -289,6 +293,8 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                         if hstate == "done":
                             _history_announced.discard(sym)
                             initial_backfills[sym] = hval
+                        elif hstate == "stopped":
+                            break
                         elif hstate == "waiting_connectivity":
                             _history_announced.discard(sym)
                             from fta.log import log_every as _every
@@ -436,6 +442,7 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                 pass
         with _runner_lock:
             runner_state["running"] = False
+            runner_state["last_action"] = "stopped"
         from fta.log import info as _info
         _info("[runner] stopped")
 
@@ -536,7 +543,12 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
         with _runner_lock:
             t = _runner_thread.get("t")
             if t is not None and t.is_alive():
-                return {"ok": True, "already_running": True, "status": dict(runner_state)}
+                return {"ok": True, "already_running": True, "status": _runner_status()}
+        _runner_stop.set()
+        old = _runner_thread.get("t")
+        if old is not None and old.is_alive():
+            old.join(timeout=2.0)
+        with _runner_lock:
             _runner_stop.clear()
             runner_state.update({"running": True, "started_ts": time.time(), "errors": [], "symbols": list(getattr(cfg,'symbols',[])),
                                  "data_status": {}})
@@ -546,11 +558,16 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
         return {"ok": True, "started": True, "status": _runner_status()}
 
     @api.post("/api/runner/stop")
-    def runner_stop():
+    async def runner_stop():
         _runner_stop.set()
+        t = _runner_thread.get("t")
+        if t is not None and t.is_alive():
+            await asyncio.to_thread(t.join, 3.0)
         with _runner_lock:
             runner_state["running"] = False
-        return {"ok": True, "status": _runner_status()}
+        status = _runner_status()
+        return {"ok": True, "status": status,
+                "note": "runner stopped" if not status["thread_alive"] else "stop requested; worker still finishing"}
 
     def _skills_app_registry():
         if app is not None and getattr(app, "registry", None) is not None:

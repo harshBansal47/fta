@@ -864,7 +864,8 @@ def load_parquet_candles(path_or_root: str, symbol: Optional[str] = None, start_
 
 
 
-def sync_closed_1m(broker, store: CandleStore, book: CandleBook, symbol: str, now_ms: Optional[int] = None) -> dict:
+def sync_closed_1m(broker, store: CandleStore, book: CandleBook, symbol: str,
+                   now_ms: Optional[int] = None, stop=None) -> dict:
     """One sync step (call every minute). 1) fill every hole in the window the slowest frame needs (first run pages
     ~26 REST calls per symbol; later runs fetch only the new minute), 2) re-check the last 3 closed candles against
     REST (REST wins). Never stores the in-progress candle."""
@@ -878,7 +879,7 @@ def sync_closed_1m(broker, store: CandleStore, book: CandleBook, symbol: str, no
         if (a, b) in book.confirmed_holes:
             continue
         runs += 1
-        fetched += backfill_range(broker, store, book, symbol, a, b)
+        fetched += backfill_range(broker, store, book, symbol, a, b, stop=stop)
     recent = broker.rest_klines(symbol, interval="1m", start=(end_ms - 3 * BASE_MS) // 1000, end=end_ms // 1000 - 1, limit=5) or []
     recent = [c for c in recent if end_ms - 3 * BASE_MS <= int(c.t) * 1000 < end_ms]
     mismatches = book.merge_closed(recent, replace=True, end_ms=end_ms)
