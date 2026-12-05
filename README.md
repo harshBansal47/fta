@@ -262,6 +262,8 @@ clear report instead of minutes of retries. Incomplete ranges are stored as `his
 only after connectivity returns; already-covered months/days are never downloaded twice. `history_status` persists
 progress %, expected/collected candles, exact missing ranges, source, REST connectivity, retries, last error,
 rate/ETA and last success. Verification (duplicates, OHLC sanity, missing and filled counts) gates `history_ready`.
+The code is split into `data.bulk` (archive import), `data.fetch` (paged REST) and `data.history_build`
+(orchestration/verification); `data.rest` is a thin compatibility facade.
 All REST workers share one weighted limiter (`fta.data.rate_limit`, 1200 weight/min, 250ms gap) fed by
 `X-MBX-USED-WEIGHT-1M`; 418/429 pause every worker. Console logging is queue-based with a bounded queue and a
 circuit breaker; the rotating file log (`logs/fta.log`) is independent and logging shutdown is bounded. Uvicorn
