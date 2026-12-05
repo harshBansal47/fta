@@ -884,7 +884,7 @@ def load_parquet_candles(path_or_root: str, symbol: Optional[str] = None, start_
 
 
 def sync_closed_1m(broker, store: CandleStore, book: CandleBook, symbol: str,
-                   now_ms: Optional[int] = None, stop=None) -> dict:
+                   now_ms: Optional[int] = None, stop=None, connectivity=None, limiter=None) -> dict:
     """One sync step (call every minute). 1) fill every hole in the window the slowest frame needs (first run pages
     ~26 REST calls per symbol; later runs fetch only the new minute), 2) re-check the last 3 closed candles against
     REST (REST wins). Never stores the in-progress candle."""
@@ -893,12 +893,27 @@ def sync_closed_1m(broker, store: CandleStore, book: CandleBook, symbol: str,
     if book.last_open_time_ms is None:
         book.hydrate(end_ms=end_ms)                             # fast restart from stored history
     start_ms = end_ms - book.need * BASE_MS
+    from fta.data.connectivity import default_connectivity
+    connectivity = connectivity or default_connectivity()
     fetched, runs = 0, 0
+    if not connectivity.available():
+        from fta.log import log_every
+        log_every(("sync_circuit", symbol),
+                  f"REST {symbol}: circuit open ({connectivity.cooldown_remaining():.0f}s); skipping per-minute sync",
+                  "warn", every_s=60)
+        return {"fetched": 0, "runs": 0, "mismatches": 0, "healthy": book.data_healthy(),
+                "candles": len(book.snapshot_1m()), "skipped": True, "connectivity": connectivity.status()}
     for a, b in book.missing_runs(start_ms, end_ms):
         if (a, b) in book.confirmed_holes:
             continue
         runs += 1
-        fetched += backfill_range(broker, store, book, symbol, a, b, stop=stop)
+        fetched += backfill_range(broker, store, book, symbol, a, b, stop=stop,
+                                  connectivity=connectivity, limiter=limiter)
+        if not connectivity.available():
+            break
+    if stop is not None and stop.is_set():
+        return {"fetched": fetched, "runs": runs, "mismatches": 0, "healthy": book.data_healthy(),
+                "candles": len(book.snapshot_1m()), "stopped": True}
     recent = broker.rest_klines(symbol, interval="1m", start=(end_ms - 3 * BASE_MS) // 1000, end=end_ms // 1000 - 1, limit=5) or []
     recent = [c for c in recent if end_ms - 3 * BASE_MS <= int(c.t) * 1000 < end_ms]
     mismatches = book.merge_closed(recent, replace=True, end_ms=end_ms)
@@ -909,7 +924,7 @@ def sync_closed_1m(broker, store: CandleStore, book: CandleBook, symbol: str,
 
 
 def backfill_range(broker, store: CandleStore, book: CandleBook, symbol: str, start_ms: int, end_ms: int,
-                   page: int = 1000, max_pages: int = 80, stop=None) -> int:
+                   page: int = 1000, max_pages: int = 80, stop=None, connectivity=None, limiter=None) -> int:
     """REST-fetch CLOSED 1m candles in [start_ms, end_ms), paged. Writes to the store (REST authoritative) and the
     book. If the exchange itself has no candle for part of the range, that hole is recorded as confirmed_missing
     (and remembered) instead of being re-requested forever. Returns the number of candles fetched."""
@@ -917,7 +932,20 @@ def backfill_range(broker, store: CandleStore, book: CandleBook, symbol: str, st
     for _ in range(max_pages):
         if cursor >= end_ms or (stop is not None and stop.is_set()):
             break
-        batch = broker.rest_klines(symbol, interval="1m", start=cursor // 1000, end=end_ms // 1000 - 1, limit=page)
+        if connectivity is not None and not connectivity.available():
+            from fta.log import log_every
+            log_every(("backfill_circuit", symbol),
+                      f"REST {symbol}: circuit open; skipping gap backfill from {cursor // 1000}",
+                      "warn", every_s=60)
+            break
+        if limiter is not None:
+            limiter.acquire(5.0)
+        try:
+            batch = broker.rest_klines(symbol, interval="1m", start=cursor // 1000, end=end_ms // 1000 - 1, limit=page)
+        except Exception as e:  # noqa: BLE001
+            if connectivity is not None:
+                connectivity.fail(e, source="gap backfill")
+            raise
         closed = [c for c in (batch or []) if start_ms <= int(c.t) * 1000 < end_ms]
         if not closed:
             store.record_gap(symbol, cursor, end_ms, "1m", status="confirmed_missing")

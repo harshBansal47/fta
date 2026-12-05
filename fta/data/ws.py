@@ -35,7 +35,11 @@ class KlineWS:
 
     def _run(self):
         import json
-        from fta.log import exception, warn
+        from fta.log import exception, log_every
+        from fta.data.connectivity import default_connectivity
+        from fta.data.rate_limit import default_limiter
+        conn = default_connectivity()
+        limiter = default_limiter()
         try:
             import websocket
         except Exception as e:
@@ -58,16 +62,23 @@ class KlineWS:
                     pass
             except Exception as e:                # noqa: BLE001
                 self.connected = False
-                warn(f"kline WS {self.symbol}: {e}; reconnecting")
-                if self.on_error: self.on_error(e)
+                log_every(("ws_connect", self.symbol),
+                          f"kline WS {self.symbol}: {type(e).__name__}: {e}; reconnecting", "warn", every_s=30)
                 self._stop.wait(2)
+                if not conn.available():
+                    log_every(("ws_circuit", self.symbol),
+                              f"kline WS {self.symbol}: REST circuit open ({conn.cooldown_remaining():.0f}s); "
+                              "skipping gap backfill", "warn", every_s=60)
+                    continue
                 try:
                     last = self.store.last_open_time(self.book.symbol, "1m")
                     now_ms = (int(time.time()*1000)//BASE_MS)*BASE_MS
                     if last is not None and now_ms > last + BASE_MS:
-                        self._backfill(last + BASE_MS, now_ms)
-                except Exception:                 # noqa: BLE001
-                    exception(f"kline WS {self.symbol}: gap backfill failed")
+                        self._backfill(last + BASE_MS, now_ms, conn, limiter)
+                except Exception as be:            # noqa: BLE001
+                    log_every(("ws_backfill", self.symbol),
+                              f"kline WS {self.symbol}: gap backfill failed: {type(be).__name__}: {be}",
+                              "warn", every_s=60)
         self.connected = False
 
     def _handle_kline(self, msg: dict) -> bool:
@@ -84,11 +95,17 @@ class KlineWS:
         debug(f"kline WS {self.book.symbol}: closed {c.t} o={c.o} h={c.h} l={c.l} c={c.c} v={c.v}")
         last = self.book.last_open_time_ms
         if last is not None and ot > last + BASE_MS:
-            self._backfill(last + BASE_MS, ot)
+            from fta.data.connectivity import default_connectivity
+            if default_connectivity().available():
+                self._backfill(last + BASE_MS, ot)
         self.store.write_many([c], self.book.symbol, interval="1m", source="ws")
         return self.book.merge_closed([c]) == 0
 
-    def _backfill(self, start_ms: int, end_ms: int):
-        backfill_range(self.broker, self.store, self.book, self.book.symbol, start_ms, end_ms, stop=self._stop)
+    def _backfill(self, start_ms: int, end_ms: int, conn=None, limiter=None):
+        from fta.data.connectivity import default_connectivity
+        from fta.data.rate_limit import default_limiter
+        backfill_range(self.broker, self.store, self.book, self.book.symbol, start_ms, end_ms,
+                       stop=self._stop, connectivity=conn or default_connectivity(),
+                       limiter=limiter or default_limiter())
 
 

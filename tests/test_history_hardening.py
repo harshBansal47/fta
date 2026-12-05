@@ -354,3 +354,55 @@ def test_partially_covered_task_fetches_only_missing_minutes(tmp_path):
         assert not store.pending_history_tasks(SYM)
     finally:
         store.close()
+
+
+def test_backfill_range_skips_when_circuit_open():
+    from fta.data.store import backfill_range
+    from fta.data import CandleBook
+
+    class CountingBroker(Broker):
+        pass
+
+    store = CandleStore(path="/tmp/opencode/noop.db")
+    book = CandleBook(store, SYM)
+    conn = RestConnectivity()
+    conn.fail(TimeoutError("dead"), source="test")
+    b = CountingBroker({}, fail=True)
+    n = backfill_range(b, store, book, SYM, NOW - 100 * BASE_MS, NOW,
+                       connectivity=conn)
+    assert n == 0 and b.calls == 0
+
+
+def test_per_minute_sync_skips_when_circuit_open():
+    from fta.data import CandleBook
+    from fta.data.rest import sync_closed_1m
+
+    store = CandleStore(path="/tmp/opencode/noop.db")
+    book = CandleBook(store, SYM)
+    conn = RestConnectivity()
+    conn.fail(TimeoutError("dead"), source="test")
+    b = Broker({}, fail=True)
+    res = sync_closed_1m(b, store, book, SYM, cfg=None, connectivity=conn)
+    assert res.get("skipped") is True and b.calls == 0
+
+
+def test_ws_gap_backfill_respects_circuit():
+    from fta.data import KlineWS, CandleBook
+
+    store = CandleStore(path="/tmp/opencode/noop.db")
+    book = CandleBook(store, SYM)
+    conn = RestConnectivity()
+    conn.fail(TimeoutError("dead"), source="test")
+    b = Broker({}, fail=True)
+    ws = KlineWS(b, store, book, SYM)
+    calls = []
+    ws._backfill = lambda *a, **k: calls.append(a)
+    import fta.data.connectivity as conn_mod
+    old = conn_mod._DEFAULT
+    conn_mod._DEFAULT = conn
+    try:
+        ws._handle_kline({"k": {"t": NOW, "x": True, "o": 100, "h": 101,
+                                "l": 99, "c": 100.5, "v": 1, "q": 1, "n": 1, "V": 1}})
+        assert calls == []
+    finally:
+        conn_mod._DEFAULT = old

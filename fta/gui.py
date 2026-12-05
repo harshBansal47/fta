@@ -197,7 +197,10 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
     def _sync_candles(broker, store, book, symbol, cfg):
         """REST backfill into the canonical store; update the in-memory book. Closed 1m only."""
         from fta.data.rest import sync_closed_1m
-        return sync_closed_1m(broker, store, book, symbol, stop=_runner_stop)
+        from fta.data.connectivity import default_connectivity
+        from fta.data.rate_limit import default_limiter
+        return sync_closed_1m(broker, store, book, symbol, stop=_runner_stop,
+                              connectivity=default_connectivity(), limiter=default_limiter())
 
     def _runner_loop():
         from fta.runner import Runner
@@ -340,8 +343,15 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                             ws.start()
                             streams[sym] = ws
                             _rlog(("ws", sym), f"{sym}: kline WS started", "info")
-                        # periodic REST reconciliation/backfill (authoritative)
-                        sync_result = _sync_candles(broker, store, book, sym, cfg)
+                        # periodic REST reconciliation/backfill (authoritative); honour the circuit
+                        if conn.available():
+                            sync_result = _sync_candles(broker, store, book, sym, cfg)
+                        else:
+                            from fta.log import log_every
+                            log_every(("sync_wait", sym),
+                                      f"[runner] {sym}: REST circuit open ({conn.cooldown_remaining():.0f}s); "
+                                      "skipping REST reconciliation", "warn", every_s=60)
+                            sync_result = {"fetched": 0, "skipped": True}
                         now_ms = int(time.time()*1000)
                         history_stats = initial_backfills.get(sym, {})
                         frames, frame_status = book.frames_with_status(

@@ -13,11 +13,12 @@ from fta.data.live import BulkDownloader
 
 
 def sync_closed_1m(broker, store: CandleStore, book: CandleBook, symbol: str, cfg=None,
-                   now_ms: Optional[int] = None, stop=None):
+                   now_ms: Optional[int] = None, stop=None, connectivity=None, limiter=None):
     """Compat wrapper: accepts (broker,store,book,symbol,cfg) or original signature."""
     if now_ms is None:
         now_ms = int(time.time() * 1000)
-    return _sync_closed_1m(broker, store, book, symbol, now_ms=now_ms, stop=stop)
+    return _sync_closed_1m(broker, store, book, symbol, now_ms=now_ms, stop=stop,
+                           connectivity=connectivity, limiter=limiter)
 
 
 def _sleep_rate_limit(i: int, backoff: float = 0.25):
