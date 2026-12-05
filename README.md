@@ -8,13 +8,13 @@ are fixed human-written tested code; agent-written code sandboxed, never
 order/sizing/risk; hard daily API budget vs realized PnL; etc.).
 
 **Not financial advice.** This is engineering/risk scaffolding. Read §13 open
-questions and the go-live gates (§12) before any live trading.
+questions before any live trading.
 
 Run tests:
 ```
 pip install pytest PyYAML && pytest -q
 ```
-(or use `uv`). **82 tests.**
+(or use `uv`). **283 tests.**
 
 ## What this package provides (maps to design doc)
 
@@ -64,7 +64,9 @@ Set **trade-only** (no withdrawal) keys, IP-whitelisted, via environment — nev
 export BINANCE_API_KEY=...      # trade permission ONLY
 export BINANCE_API_SECRET=...
 ```
-`Config.testnet=True` (default) targets `testnet.binancefuture.com`. **Do NOT go live** until §12 gates pass. Use `BinanceBroker`, call `set_position_mode_one_way()` + `set_isolated_leverage`, `validate_symbol(...)`, read `symbol_info`/`leverage_brackets`, and `ExecutionService.reconcile(...)` BEFORE any action.
+`Config.testnet=True` (default) targets `testnet.binancefuture.com`. Switch to **LIVE** via the single
+dashboard/Inputs environment toggle (`POST /api/environment` → `sync_app` swaps REST/WS endpoints + credentials);
+no go-live gate machinery remains. Use `BinanceBroker`, call `set_position_mode_one_way()` + `set_isolated_leverage`, `validate_symbol(...)`, read `symbol_info`/`leverage_brackets`, and `ExecutionService.reconcile(...)` BEFORE any action.
 
 ## Verify exchange numbers before building/live (design doc intro + §7)
 
@@ -92,11 +94,11 @@ stop is tighter (swing) or target wider or costs lower. This is **faithful rejec
 
 - No **desktop UI**; `fta.ui` provides pure input/preview/validation helpers + contracts.
 - No **live LLM calls**; `fta.agent` takes an injected `agent.review(packet)->dict`; budget/schema/logging/fallback are implemented; provide LLM key separately.
-- No **live WebSocket** transport; `fta.data.ReconnectingStream` + backfill logic is implemented; `fta.binance` exposes REST klines; WS connect is a thin injectable hook.
+- **Live WebSocket transport** implemented (`fta.data` `KlineWS` + `ReconnectingStream`); on reconnect the runner **reconciles / backfills gaps** before merging newly closed candles (REST authoritative for closed candles). `fta.binance` exposes REST klines and the WS stream.
 - Binance adapter **not verified against live Binance** (no network/keys here); transport injectable for tests.
 - No `data.binance.vision` network download; `HistoricalLoader` reads local bulk + injected REST.
 - **Skills** versioning/rollback + guardrails implemented; actual LLM skill-file generation in daily review is a hook, not auto-applied (numeric changes need backtest; human approval).
-- Still **not financial advice**; verify everything; testnet first; tiny capital; never skip gates.
+- Still **not financial advice**; verify everything; testnet first; tiny capital; never skip risk checks.
 
 
 ## Appended requirement: Skills are the core + safety envelope
@@ -194,7 +196,7 @@ permissions and IP configuration; do not treat mocked tests or a green history s
 
 ## Commands
 ```
-pytest -q                                  # 82 tests
+pytest -q                                  # 283 tests
 python -m fta.backtest ...                 # see tests; fta.backtest.run_backtest / walk_forward
 # modes via fta.runner.Runner(mode=...)    # backtest | rules_only | advisory | agent
 # skills: fta.skills.SkillRegistry(root).load()/seed_starters(); daily_review...
@@ -230,7 +232,7 @@ python -m fta.backtest ...                 # see tests; fta.backtest.run_backtes
 1. `pytest -q`. 
 2. set testnet keys env (trade-only no-withdrawal IP-whitelisted) → `python tests/capture_algo_fixtures.py`. Check output has no keys; share captured `tests/fixtures/algo_real/*.json`. 
 3. ~1yr 1m BTCUSDT+ETHUSDT (no sandbox network). `walk_forward`; **random-walk control: after-cost expectancy must NOT be positive**. 
-4. `rules_only` several weeks + forced restarts. 5. advisory only if it improves after-cost vs rules-only baseline net of API cost. (never skip gates.)
+4. `rules_only` several weeks + forced restarts. 5. advisory only if it improves after-cost vs rules-only baseline net of API cost.)
 
 
 ## Three additions before multi-week testnet run
