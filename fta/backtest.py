@@ -124,11 +124,22 @@ def _backtest_symbol(symbol: str, candles_1m: List[Candle], cfg: Config, *,
                      spread_pct: float = 0.0002, funding_rate: float = 0.0001,
                      funding_interval_s: float = HOURS_PER_FUNDING * 3600, slippage_pct: Optional[float] = None,
                      start_idx: int = 0, end_idx: Optional[int] = None, _shared_state: Optional[RiskState] = None) -> Tuple[List[TradeRecord], int]:
-    slip = cfg.slippage_pct if slippage_pct is None else slippage_pct
+    """Backtest one symbol on closed 1m candles; returns (trades, candidate_count)."""
     candles = sorted(candles_1m, key=lambda c: c.t)
     end = len(candles) if end_idx is None else end_idx
-    trades: List[TradeRecord] = []; candidates = 0
     state = _shared_state if _shared_state is not None else RiskState()   # req4 shared + req7 daily/streak/cooldown
+    trades, candidates = _simulate_symbol(symbol, candles, end=end, cfg=cfg, state=state, spread_pct=spread_pct,
+                                          funding_rate=funding_rate, funding_interval_s=funding_interval_s,
+                                          slippage_pct=slippage_pct, start_idx=start_idx)
+    return trades, candidates
+
+
+def _simulate_symbol(symbol: str, candles: List[Candle], *, end: int, cfg: Config, state: RiskState,
+                     spread_pct: float, funding_rate: float, funding_interval_s: float,
+                     slippage_pct: Optional[float], start_idx: int) -> Tuple[List[TradeRecord], int]:
+    """Candle-by-candle simulation loop for one symbol (entry fill, stops/targets, funding, risk state updates)."""
+    slip = cfg.slippage_pct if slippage_pct is None else slippage_pct
+    trades: List[TradeRecord] = []; candidates = 0
     pos: Optional[Position] = None
     series = _precompute(candles, cfg)                    # REQ1: compute once
     i = max(start_idx, cfg.warmup_candles + 5)

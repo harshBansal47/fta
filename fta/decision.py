@@ -28,6 +28,35 @@ def _tighter(side, new, old):
     return new > old if side == "long" else new < old
 
 
+def _validate_enter(d: dict, proposal) -> tuple:
+    if proposal is None:
+        return False, "no_proposal"
+    if d.get("side") != proposal.side:
+        return False, "side_mismatch"
+    sp = d.get("stop_price", proposal.stop)
+    if sp != proposal.stop and not _tighter(proposal.side, sp, proposal.stop):
+        return False, "stop_widened"
+    # stop must stay on the correct side of entry (never widen past entry)
+    if (proposal.side == "long" and sp >= proposal.entry) or (proposal.side == "short" and sp <= proposal.entry):
+        return False, "stop_wrong_side"
+    # cannot enlarge size / change leverage (no such keys allowed) / cannot change target
+    if "target_price" in d and d["target_price"] != proposal.target:
+        return False, "target_changed"
+    return True, "ok"
+
+
+def _validate_tighten_stop(d: dict, position, price) -> tuple:
+    if not position or "stop_price" not in d:
+        return False, "missing_stop"
+    sp, s = d["stop_price"], position["side"]
+    if not _tighter(s, sp, position["stop"]):
+        return False, "stop_not_tighter"          # only ever tighten
+    px = price if price is not None else position.get("price")
+    if px is not None and ((s == "long" and sp >= px) or (s == "short" and sp <= px)):
+        return False, "stop_beyond_price"
+    return True, "ok"
+
+
 def validate_decision(d: dict, proposal=None, position=None, price=None, allowed_skill_ids=None):
     """Returns (ok, reason).
 
@@ -65,28 +94,9 @@ def validate_decision(d: dict, proposal=None, position=None, price=None, allowed
             return False, "bad_price:" + k
 
     if a == "enter":
-        if proposal is None:
-            return False, "no_proposal"
-        if d.get("side") != proposal.side:
-            return False, "side_mismatch"
-        sp = d.get("stop_price", proposal.stop)
-        if sp != proposal.stop and not _tighter(proposal.side, sp, proposal.stop):
-            return False, "stop_widened"
-        # stop must stay on the correct side of entry (never widen past entry)
-        if (proposal.side == "long" and sp >= proposal.entry) or (proposal.side == "short" and sp <= proposal.entry):
-            return False, "stop_wrong_side"
-        # cannot enlarge size / change leverage (no such keys allowed) / cannot change target
-        if "target_price" in d and d["target_price"] != proposal.target:
-            return False, "target_changed"
-    elif a == "tighten_stop":
-        if not position or "stop_price" not in d:
-            return False, "missing_stop"
-        sp, s = d["stop_price"], position["side"]
-        if not _tighter(s, sp, position["stop"]):
-            return False, "stop_not_tighter"          # only ever tighten
-        px = price if price is not None else position.get("price")
-        if px is not None and ((s == "long" and sp >= px) or (s == "short" and sp <= px)):
-            return False, "stop_beyond_price"
-    elif a in ("hold", "exit") and not position:
+        return _validate_enter(d, proposal)
+    if a == "tighten_stop":
+        return _validate_tighten_stop(d, position, price)
+    if a in ("hold", "exit") and not position:
         return False, "no_position"
     return True, "ok"

@@ -313,76 +313,100 @@ def _coerce(f: dataclasses.Field, raw: Any) -> Any:
         s = raw
 
     if kind == "boolean":
-        if isinstance(s, bool):
-            return s
-        if isinstance(s, (int, float)):
-            return bool(s)
-        if isinstance(s, str) and s.lower() in ("true", "1", "yes", "on"):
-            return True
-        if isinstance(s, str) and s.lower() in ("false", "0", "no", "off"):
-            return False
-        raise ValueError(f"{f.name}: not a boolean: {raw!r}")
+        return _coerce_bool(f, s)
 
     if kind == "integer":
-        if isinstance(s, bool):
-            raise ValueError(f"{f.name}: not an integer: {raw!r}")
-        try:
-            v = float(s)
-        except (TypeError, ValueError):
-            raise ValueError(f"{f.name}: not an integer: {raw!r}") from None
-        if v != int(v):
-            raise ValueError(f"{f.name}: not an integer: {raw!r}")
-        return int(v)
+        return _coerce_int(f, s)
 
     if kind == "number":
-        if isinstance(s, bool):
-            raise ValueError(f"{f.name}: not a number: {raw!r}")
-        try:
-            v = float(s)
-        except (TypeError, ValueError):
-            raise ValueError(f"{f.name}: not a number: {raw!r}") from None
-        if math.isnan(v):
-            raise ValueError(f"{f.name}: NaN not allowed")
-        # 'inf'/'null' handling: explicit inf string allowed for unbounded fields; null -> SKIP above
-        return v
+        return _coerce_number(f, s)
 
     if kind == "list":
-        if isinstance(s, str):
-            parts = [p.strip() for p in s.replace(";", ",").split(",") if p.strip()]
-        elif isinstance(s, (list, tuple)):
-            parts = [str(p).strip() for p in s if str(p).strip()]
-        else:
-            raise ValueError(f"{f.name}: expected comma-separated list")
-        return tuple(parts)
+        return _coerce_list(f, s)
 
     if kind == "pair":
-        if isinstance(s, str):
-            parts = [p.strip() for p in s.replace(";", ",").split(",") if p.strip()]
-        elif isinstance(s, (list, tuple)):
-            parts = list(s)
-        else:
-            raise ValueError(f"{f.name}: expected two numbers lo,hi")
-        if len(parts) != 2:
-            raise ValueError(f"{f.name}: expected exactly two numbers lo,hi")
-        try:
-            return (float(parts[0]), float(parts[1]))
-        except (TypeError, ValueError):
-            raise ValueError(f"{f.name}: expected two numbers lo,hi") from None
+        return _coerce_pair(f, s)
 
     if kind == "json":
-        if isinstance(s, str):
-            try:
-                return json.loads(s)
-            except json.JSONDecodeError as e:
-                raise ValueError(f"{f.name}: invalid JSON: {e}") from None
-        if isinstance(s, (dict, list)):
-            return s
-        raise ValueError(f"{f.name}: expected JSON object/array")
+        return _coerce_json(f, s)
 
     # text
     if not isinstance(s, str):
         s = str(s)
     return s
+
+
+def _coerce_bool(f: dataclasses.Field, s: Any) -> Any:
+    if isinstance(s, bool):
+        return s
+    if isinstance(s, (int, float)):
+        return bool(s)
+    if isinstance(s, str) and s.lower() in ("true", "1", "yes", "on"):
+        return True
+    if isinstance(s, str) and s.lower() in ("false", "0", "no", "off"):
+        return False
+    raise ValueError(f"{f.name}: not a boolean: {s!r}")
+
+
+def _coerce_int(f: dataclasses.Field, s: Any) -> Any:
+    if isinstance(s, bool):
+        raise ValueError(f"{f.name}: not an integer: {s!r}")
+    try:
+        v = float(s)
+    except (TypeError, ValueError):
+        raise ValueError(f"{f.name}: not an integer: {s!r}") from None
+    if v != int(v):
+        raise ValueError(f"{f.name}: not an integer: {s!r}")
+    return int(v)
+
+
+def _coerce_number(f: dataclasses.Field, s: Any) -> Any:
+    if isinstance(s, bool):
+        raise ValueError(f"{f.name}: not a number: {s!r}")
+    try:
+        v = float(s)
+    except (TypeError, ValueError):
+        raise ValueError(f"{f.name}: not a number: {s!r}") from None
+    if math.isnan(v):
+        raise ValueError(f"{f.name}: NaN not allowed")
+    # 'inf'/'null' handling: explicit inf string allowed for unbounded fields; null -> SKIP above
+    return v
+
+
+def _coerce_list(f: dataclasses.Field, s: Any) -> Any:
+    if isinstance(s, str):
+        parts = [p.strip() for p in s.replace(";", ",").split(",") if p.strip()]
+    elif isinstance(s, (list, tuple)):
+        parts = [str(p).strip() for p in s if str(p).strip()]
+    else:
+        raise ValueError(f"{f.name}: expected comma-separated list")
+    return tuple(parts)
+
+
+def _coerce_pair(f: dataclasses.Field, s: Any) -> Any:
+    if isinstance(s, str):
+        parts = [p.strip() for p in s.replace(";", ",").split(",") if p.strip()]
+    elif isinstance(s, (list, tuple)):
+        parts = list(s)
+    else:
+        raise ValueError(f"{f.name}: expected two numbers lo,hi")
+    if len(parts) != 2:
+        raise ValueError(f"{f.name}: expected exactly two numbers lo,hi")
+    try:
+        return (float(parts[0]), float(parts[1]))
+    except (TypeError, ValueError):
+        raise ValueError(f"{f.name}: expected two numbers lo,hi") from None
+
+
+def _coerce_json(f: dataclasses.Field, s: Any) -> Any:
+    if isinstance(s, str):
+        try:
+            return json.loads(s)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"{f.name}: invalid JSON: {e}") from None
+    if isinstance(s, (dict, list)):
+        return s
+    raise ValueError(f"{f.name}: expected JSON object/array")
 
 
 def extract_credentials(cfg: Config, values: dict) -> dict:
