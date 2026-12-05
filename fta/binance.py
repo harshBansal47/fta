@@ -20,6 +20,7 @@ import hashlib
 import hmac
 import json
 import os
+import threading
 import time
 import uuid
 import io
@@ -187,15 +188,39 @@ class BinanceBanned(Exception):
 USER_AGENT = "fta-bot/1.0 (+python-urllib)"
 
 
+_weight_lock = threading.Lock()
+_last_used_weight = {"value": None, "ts": 0.0}
+
+
+def last_used_weight():
+    """Last X-MBX-USED-WEIGHT-1M reported by Binance (shared by all workers)."""
+    with _weight_lock:
+        return _last_used_weight["value"]
+
+
+def _report_headers(headers) -> None:
+    if headers is None:
+        return
+    try:
+        val = headers.get("X-MBX-USED-WEIGHT-1M")
+        if val is not None:
+            with _weight_lock:
+                _last_used_weight.update(value=float(val), ts=time.time())
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _default_request(method: str, url: str, headers: Optional[dict], body: Optional[bytes], timeout: float):
     h = {"User-Agent": USER_AGENT, "Accept": "application/json"}
     h.update(headers or {})
     req = urllib.request.Request(url, data=body, method=method, headers=h)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:    # noqa: S310
+            _report_headers(resp.headers)
             raw = resp.read().decode()
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as e:
+        _report_headers(e.headers)
         try:
             payload = e.read()
         except Exception:                                   # noqa: BLE001
@@ -239,6 +264,7 @@ class BinanceBroker:
         def call(method, url, headers, body, timeout):
             rem = self.ban_remaining()
             if rem > 0:
+                self._report_ban(rem)
                 raise BinanceBanned(rem)
             try:
                 return fn(method, url, headers, body, timeout)
@@ -246,8 +272,17 @@ class BinanceBroker:
                 if e.code in (418, 429):
                     wait = getattr(e, "retry_after", None) or (300.0 if e.code == 418 else 60.0)
                     self._ban_until = max(self._ban_until, time.time() + float(wait))
+                    self._report_ban(self._ban_until - time.time())
                 raise
         return call
+
+    def _report_ban(self, remaining_s: float) -> None:
+        """Tell every worker's limiter to stop sending during a 418/429 ban."""
+        try:
+            from fta.data.rate_limit import default_limiter
+            default_limiter().pause(remaining_s)
+        except Exception:  # noqa: BLE001
+            pass
 
     def refresh_credentials(self) -> None:
         """Re-read keys for the CURRENT cfg.testnet (called when GUI toggles testnet)."""

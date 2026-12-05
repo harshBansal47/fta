@@ -137,8 +137,9 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
     _runner_lock = threading.Lock()
 
     def _runner_status():
+        import copy
         with _runner_lock:
-            return dict(runner_state)
+            return copy.deepcopy(runner_state)
 
     def _build_ctx(broker, symbol, cfg, *, ws_healthy: bool, no_gaps: bool, last_candle_close_ts: float):
         from fta.rules import MarketCtx
@@ -230,10 +231,18 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
         _seen = {}
         _history_announced = set()
         from fta.data.history import HistoryManager
+        from fta.data.connectivity import default_connectivity
         from fta.data.rest import build_history_from_bulk_then_rest as _build_history
+        conn = default_connectivity()
         history = HistoryManager(
-            lambda sym, broker, progress: _build_history(broker, store, sym, days=HISTORY_DAYS, progress=progress),
+            lambda sym, broker, progress: _build_history(broker, store, sym, days=HISTORY_DAYS,
+                                                          progress=progress, connectivity=conn),
             max_workers=2, retry_after_s=300)          # symbols build concurrently (bounded: REST limits)
+        for sym0 in (getattr(cfg, "symbols", ()) or ()):
+            saved = store.load_history_status(sym0)
+            if saved:
+                with _runner_lock:
+                    runner_state["data_status"][sym0] = saved
 
         def _history_progress(symbol):
             def cb(detail):
@@ -275,10 +284,25 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                             books[sym] = book
                         hstate, hval = history.poll(
                             sym, rebuild=lambda st: not st.get("history_ready", False),
+                            retry_allowed=conn.available,
                             broker=broker, progress=_history_progress(sym))
                         if hstate == "done":
                             _history_announced.discard(sym)
                             initial_backfills[sym] = hval
+                        elif hstate == "waiting_connectivity":
+                            _history_announced.discard(sym)
+                            from fta.log import log_every as _every
+                            _every(("history_wait", sym),
+                                   f"[runner] {sym}: REST unavailable; waiting for connectivity "
+                                   f"({conn.cooldown_remaining():.0f}s)", "warn", every_s=60)
+                            with _runner_lock:
+                                cur = dict(runner_state["data_status"].get(sym, {}))
+                                cur.update({"symbol": sym, "ready": False,
+                                            "reason": "rest_unavailable", "phase": "waiting_connectivity",
+                                            "connectivity": conn.status(),
+                                            "history_progress": hval or {}})
+                                runner_state["data_status"][sym] = cur
+                            continue
                         elif hstate == "loading":
                             if sym not in _history_announced:             # build runs in the background; loop keeps going
                                 _history_announced.add(sym)
@@ -438,7 +462,7 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
         if new_cfg is None:
             return {"ok": False, "problems": problems}
         try:
-            new_cfg.save(config_path)
+            await asyncio.to_thread(new_cfg.save, config_path)
         except OSError as e:                            # noqa: BLE001
             return {"ok": False, "problems": [f"could not persist config: {e}"]}
         cfg = new_cfg
@@ -482,11 +506,11 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
         if new_cfg is None:
             return {"ok": False, "problems": problems}
         try:
-            new_cfg.save(config_path)
+            await asyncio.to_thread(new_cfg.save, config_path)
         except OSError as e:                            # noqa: BLE001
             return {"ok": False, "problems": [f"could not persist config: {e}"]}
         cfg = new_cfg
-        _rebuild_broker(new_cfg)
+        await asyncio.to_thread(_rebuild_broker, new_cfg)
         await asyncio.to_thread(sync_app, app, new_cfg)
         return {"ok": True, "paper_trading": cfg.paper_trading,
                 "note": "Virtual fills only; no signed orders are sent to Binance."}

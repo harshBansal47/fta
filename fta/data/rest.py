@@ -67,9 +67,25 @@ def _prefetch_ordered(items, fn, workers: int = 3):
                 yield it, None, e
 
 
+class RestUnavailable(Exception):
+    """Raised when the shared REST circuit breaker is open (no requests are attempted)."""
+
+
+def _observe(broker, limiter) -> None:
+    if limiter is None:
+        return
+    try:
+        from fta.binance import last_used_weight
+        used = last_used_weight()
+        if used is not None:
+            limiter.report_used_weight(used)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _fetch_page(broker, symbol: str, a_ms: int, b_ms: int, page: int, *, timeout: Optional[float],
                 max_retries: int, retry_budget_s: Optional[float] = None, limiter=None,
-                weight: Optional[float] = None) -> list:
+                weight: Optional[float] = None, connectivity=None) -> list:
     """One REST page, paced by the shared rate limiter and retried on transient errors.
 
     Pacing: limit=1000 costs weight 5; the limiter keeps us at ~50% of Binance's
@@ -95,7 +111,14 @@ def _fetch_page(broker, symbol: str, a_ms: int, b_ms: int, page: int, *, timeout
         t0 = time.time()
         try:
             batch = broker.rest_klines(symbol, **kwargs)
+            _observe(broker, limiter)
         except Exception as e:  # noqa: BLE001
+            _observe(broker, limiter)
+            if getattr(e, "code", None) in (418, 429):
+                if connectivity is not None:
+                    connectivity.fail(e, source="429/418")
+                limiter.pause(getattr(broker, "ban_remaining", lambda: 60.0)())
+                raise RestUnavailable(str(e)) from e
             consecutive += 1
             if _is_transient(e) and attempt < max_retries - 1 and consecutive < 3:
                 delay = min(120.0, max(float(2 ** attempt) + 1.0, float(getattr(broker, "ban_remaining", lambda: 0.0)())))
@@ -122,12 +145,19 @@ async def rest_fetch_range_async(broker, store: CandleStore, symbol: str, start_
                                  progress: Optional[Callable[[dict], None]] = None,
                                  resume_existing: bool = True, timeout: Optional[float] = 30.0,
                                  max_concurrency: int = 3, retry_budget_s: Optional[float] = None,
-                                 limiter=None) -> dict:
+                                 limiter=None, connectivity=None, preflight: bool = False) -> dict:
     """Async chunked REST fetch: paced by the shared limiter, writes off the event loop."""
     import asyncio
     from fta.async_utils import gather_blocking
+    from fta.data.connectivity import default_connectivity
     from fta.data.rate_limit import default_limiter
     from fta.log import info, warn
+    limiter = limiter or default_limiter()
+    connectivity = connectivity or default_connectivity()
+    if preflight and not connectivity.preflight(broker, symbol):
+        return {"fetched": 0, "requests": 0, "start_ms": start_ms, "end_ms": end_ms,
+                "error": connectivity.status().get("last_error", "unreachable"), "skipped": True,
+                "connectivity": connectivity.status()}
     start_ms = (int(start_ms) // BASE_MS) * BASE_MS
     end_ms = (int(end_ms) // BASE_MS) * BASE_MS
     cursor = start_ms
@@ -158,9 +188,13 @@ async def rest_fetch_range_async(broker, store: CandleStore, symbol: str, start_
         starts = [cursor + i * page * BASE_MS for i in range(n_pages)]
         calls = [(_fetch_page, (broker, symbol, st, min(st + page * BASE_MS, end_ms), page),
                   {"timeout": timeout, "max_retries": max_retries,
-                   "retry_budget_s": retry_budget_s, "limiter": limiter,
+                   "retry_budget_s": retry_budget_s, "limiter": limiter, "connectivity": connectivity,
                    "weight": 2.0 if page <= 100 else 5.0 if page <= 1000 else 10.0}) for st in starts]
-        results = await gather_blocking(calls, max_concurrency=n_pages)
+        try:
+            results = await gather_blocking(calls, max_concurrency=n_pages)
+        except RestUnavailable as e:
+            warn(f"REST history {symbol}: circuit open, stopping collection ({e})")
+            break
         requests += len(calls)
         stop = stop_all = False
         for st, batch in zip(starts, results):
@@ -204,7 +238,9 @@ async def rest_fetch_range_async(broker, store: CandleStore, symbol: str, start_
              f"limiter={stats}")
     except Exception:  # noqa: BLE001
         info(f"REST history {symbol}: done, fetched={fetched} requests={requests}")
-    return {"fetched": fetched, "requests": requests, "start_ms": start_ms, "end_ms": end_ms}
+    return {"fetched": fetched, "requests": requests, "start_ms": start_ms, "end_ms": end_ms,
+            "connectivity": connectivity.status(), "limiter": limiter.stats(),
+            "last_success_ts": time.time() if fetched else 0.0}
 
 
 def rest_fetch_range_resumable(broker, store: CandleStore, symbol: str, start_ms: int, end_ms: int, **kw) -> dict:
@@ -250,26 +286,56 @@ def _parse_binance_kline_csv(data: bytes, symbol: str) -> List[Candle]:
 
 def build_history_from_bulk_then_rest(broker, store: CandleStore, symbol: str, *, days: int = 365,
                                       now_ms: Optional[int] = None, fetch_bytes: Optional[Callable[[str], bytes]] = None,
-                                      pause_s: float = 0.2,
-                                      progress: Optional[Callable[[dict], None]] = None) -> dict:
-    """Build 1y+ 1m history. Prefer bulk (data.binance.vision) for older history, REST for recent."""
+                                      pause_s: float = 0.0, progress: Optional[Callable[[dict], None]] = None,
+                                      connectivity=None, limiter=None) -> dict:
+    """Build 1y of 1m candles: bulk archive first, REST only for missing/recent ranges.
+
+    Resumable and idempotent: already-covered months/days are never downloaded again,
+    incomplete ranges are persisted as tasks and retried only when REST connectivity
+    is available. Status/observability is persisted in `history_status`.
+    """
+    from fta.data.connectivity import default_connectivity
+    from fta.data.rate_limit import default_limiter
+    from fta.log import info, warn
+    connectivity = connectivity or default_connectivity()
+    limiter = limiter or default_limiter()
+    started = time.time()
     now_ms = int(now_ms or _now_ms())
     end_ms = (now_ms // BASE_MS) * BASE_MS
     start_ms = end_ms - int(days) * 24 * 60 * BASE_MS
-    # resume
-    last = store.last_open_time(symbol, "1m")
-    resume_ms = start_ms
-    if last is not None and last >= start_ms:
-        resume_ms = ((last + BASE_MS)//BASE_MS)*BASE_MS
-    stats = {"symbol": symbol, "start_ms": start_ms, "end_ms": end_ms, "resume_ms": resume_ms, "bulk_files": 0, "bulk_rows": 0, "rest": None, "errors": []}
+    expected = (end_ms - start_ms) // BASE_MS
+
     def report(phase: str, **details):
+        detail = {"phase": phase, "symbol": symbol, "expected": expected, **details}
         if progress:
-            progress({"phase": phase, **details})
+            progress(detail)
         else:
             from fta.log import log as _log
             _log(f"{symbol} history {phase} {details}", "warn" if "error" in phase else "info")
+        return detail
 
-    # bulk monthly for completed months before current month
+    def persist(**extra):
+        payload = {"symbol": symbol, "start_ms": start_ms, "end_ms": end_ms,
+                   "expected_candles": expected, "updated_at": time.time(), **stats, **extra}
+        store.save_history_status(symbol, payload)
+
+    # --- already complete? never rebuild downloaded data unnecessarily ---
+    cached = store.load_history_status(symbol) or {}
+    if cached.get("history_ready") and int(cached.get("end_ms", 0)) >= end_ms:
+        missing_now = store.missing_minutes(symbol, start_ms, end_ms, include_filled=False)
+        if not missing_now and store.duplicates(symbol) == 0:
+            stats = dict(cached)
+            stats.update({"skipped": True, "bulk_files": 0, "bulk_rows": 0, "rest": {"skipped": True},
+                          "errors": [], "missing_after": 0, "history_ready": True})
+            report("complete_skipped", history_ready=True, history_candles=expected,
+                   history_target_candles=expected, missing_after=0, filled_after=0)
+            persist()
+            return stats
+
+    stats = {"symbol": symbol, "start_ms": start_ms, "end_ms": end_ms, "resume_ms": start_ms,
+             "bulk_files": 0, "bulk_rows": 0, "rest": None, "errors": [], "source": "bulk"}
+
+    # --- bulk archive (only ranges not already present) ---
     if fetch_bytes is None:
         import urllib.request
         def fetch_bytes(url: str) -> bytes:
@@ -277,108 +343,131 @@ def build_history_from_bulk_then_rest(broker, store: CandleStore, symbol: str, *
             with urllib.request.urlopen(req, timeout=30) as r:  # noqa: S310
                 return r.read()
     dl = BulkDownloader(fetch_bytes=fetch_bytes)
-    cur = datetime.fromtimestamp(resume_ms/1000, timezone.utc).replace(
+    import io, zipfile
+
+    def _consume_bulk(items, period):
+        for key, data, err in _prefetch_ordered(items,
+                lambda k: dl.download_verified(symbol, "1m", k, period=period), workers=3):
+            report("bulk", file=key, period=period, bulk_files=stats["bulk_files"])
+            if err is not None:
+                stats["errors"].append(f"bulk:{key}:{err}")
+                report("bulk_error", file=key, period=period, error=str(err))
+                continue
+            try:
+                with zipfile.ZipFile(io.BytesIO(data)) as z:
+                    for name in z.namelist():
+                        if not name.endswith('.csv'):
+                            continue
+                        rows = _parse_binance_kline_csv(z.read(name), symbol)
+                        rows = [c for c in rows if start_ms <= int(c.t) * 1000 < end_ms]
+                        if rows:
+                            store.write_many(rows, symbol, interval="1m", source="rest_bulk")
+                            stats["bulk_rows"] += len(rows)
+                stats["bulk_files"] += 1
+            except Exception as e:  # noqa: BLE001
+                from fta.log import exception
+                exception(f"{symbol}: {period} bulk {key} could not be parsed")
+                stats["errors"].append(f"bulk:{key}:{e}")
+                report("bulk_error", file=key, period=period, error=str(e))
+
+    cur = datetime.fromtimestamp(start_ms / 1000, timezone.utc).replace(
         day=1, hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
-    now_dt = datetime.fromtimestamp(end_ms/1000, timezone.utc).replace(tzinfo=None)
-    # monthly files (downloads prefetched concurrently, written in order)
+    now_dt = datetime.fromtimestamp(end_ms / 1000, timezone.utc).replace(tzinfo=None)
     months = []
     while (cur.year, cur.month) < (now_dt.year, now_dt.month):
-        months.append(f"{cur.year:04d}-{cur.month:02d}")
-        cur = cur.replace(year=cur.year+1, month=1) if cur.month == 12 else cur.replace(month=cur.month+1)
-    import io, zipfile
-    for month_str, data, err in _prefetch_ordered(
-            months, lambda m: dl.download_verified(symbol, "1m", m, period="monthly"), workers=3):
-        report("bulk", file=month_str, period="monthly", bulk_files=stats["bulk_files"])
-        if err is not None:
-            stats["errors"].append(f"bulk:{month_str}:{err}")
-            report("bulk_error", file=month_str, period="monthly", error=str(err))
-            continue
-        try:
-            with zipfile.ZipFile(io.BytesIO(data)) as z:
-                for name in z.namelist():
-                    if not name.endswith('.csv'): continue
-                    rows = _parse_binance_kline_csv(z.read(name), symbol)
-                    rows = [c for c in rows if start_ms <= int(c.t)*1000 < end_ms]
-                    if rows:
-                        store.write_many(rows, symbol, interval="1m", source="rest_bulk")
-                        stats["bulk_rows"] += len(rows)
-            stats["bulk_files"] += 1
-        except Exception as e:  # noqa: BLE001
-            from fta.log import exception
-            exception(f"{symbol}: monthly bulk {month_str} could not be parsed")
-            stats["errors"].append(f"bulk:{month_str}:{e}")
-            report("bulk_error", file=month_str, period="monthly", error=str(e))
-        report("bulk", file=month_str, period="monthly", bulk_files=stats["bulk_files"])
+        m_start = int(cur.replace(tzinfo=timezone.utc).timestamp() * 1000)
+        nxt = cur.replace(year=cur.year + 1, month=1) if cur.month == 12 else cur.replace(month=cur.month + 1)
+        m_end = int(nxt.replace(tzinfo=timezone.utc).timestamp() * 1000)
+        if store.missing_minutes(symbol, max(start_ms, m_start), min(end_ms, m_end), include_filled=False):
+            months.append(f"{cur.year:04d}-{cur.month:02d}")
+        cur = nxt
+    _consume_bulk(months, "monthly")
 
-    # daily files for current month up to yesterday
-    month_start_ms = int(datetime(now_dt.year, now_dt.month, 1, tzinfo=timezone.utc).timestamp()*1000)
-    day = datetime.fromtimestamp(max(resume_ms, month_start_ms)/1000, timezone.utc).replace(tzinfo=None)
+    month_start_ms = int(datetime(now_dt.year, now_dt.month, 1, tzinfo=timezone.utc).timestamp() * 1000)
+    day = datetime.fromtimestamp(max(start_ms, month_start_ms) / 1000, timezone.utc).replace(tzinfo=None)
     yesterday = (now_dt - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
     day_list = []
     while day <= yesterday:
-        day_list.append(day.strftime("%Y-%m-%d"))
+        d_start = int(day.replace(tzinfo=timezone.utc).timestamp() * 1000)
+        d_end = d_start + 86_400_000
+        if store.missing_minutes(symbol, max(start_ms, d_start), min(end_ms, d_end), include_filled=False):
+            day_list.append(day.strftime("%Y-%m-%d"))
         day = day + timedelta(days=1)
-    for date_str, data, err in _prefetch_ordered(
-            day_list, lambda d: dl.download_verified(symbol, "1m", d, period="daily"), workers=3):
-        report("bulk", file=date_str, period="daily", bulk_files=stats["bulk_files"])
-        if err is not None:
-            # missing daily bulk is common for recent days; REST will fill
-            stats["errors"].append(f"bulk:{date_str}:{err}")
-            report("bulk_error", file=date_str, period="daily", error=str(err))
-            continue
-        try:
-            with zipfile.ZipFile(io.BytesIO(data)) as z:
-                for name in z.namelist():
-                    if not name.endswith('.csv'): continue
-                    rows = _parse_binance_kline_csv(z.read(name), symbol)
-                    rows = [c for c in rows if start_ms <= int(c.t)*1000 < end_ms]
-                    if rows:
-                        store.write_many(rows, symbol, interval="1m", source="rest_bulk")
-                        stats["bulk_rows"] += len(rows)
-            stats["bulk_files"] += 1
-        except Exception as e:  # noqa: BLE001
-            from fta.log import exception
-            exception(f"{symbol}: daily bulk {date_str} could not be parsed")
-            stats["errors"].append(f"bulk:{date_str}:{e}")
-            report("bulk_error", file=date_str, period="daily", error=str(e))
-        report("bulk", file=date_str, period="daily", bulk_files=stats["bulk_files"])
+    _consume_bulk(day_list, "daily")
 
-    # REST for recent/residual (bulk history is already stored; a dead REST endpoint must not discard the report)
-    try:
-        stats["rest"] = rest_fetch_range_resumable(
-            broker, store, symbol, start_ms, end_ms, pause_s=0.0, progress=progress)
-    except Exception as e:  # noqa: BLE001
-        from fta.log import exception
-        exception(f"{symbol}: REST phase failed; continuing with stored bulk history and audit")
-        stats["rest"] = {"error": str(e)}
-        stats["errors"].append(f"rest:{e}")
-
-    # gap handling after build
+    # --- REST repair, only when the shared circuit allows it ---
     missing = store.missing_minutes(symbol, start_ms, end_ms, include_filled=False)
+    runs = store._contiguous_runs(missing)
+    for a, b in runs:
+        store.upsert_history_task(symbol, a, b, status="pending")
+    tasks = store.pending_history_tasks(symbol)
     stats["gap_rest"] = []
-    # Repair every missing run, not only short holes: an unavailable monthly bulk file
-    # must not silently leave weeks of history absent.
-    for a,b in store._contiguous_runs(missing):
-        try:
-            stats["gap_rest"].append(
-                rest_fetch_range_resumable(
-                    broker, store, symbol, a, b, pause_s=0.0, progress=progress,
-                    resume_existing=False))
-        except Exception as e:  # noqa: BLE001
-            from fta.log import exception
-            exception(f"{symbol}: REST gap repair failed for {a // 1000}..{b // 1000}")
-            stats["errors"].append(f"rest_gap:{a}:{b}:{e}")
+    stats["retry_count"] = sum(int(t.get("attempts", 0)) for t in tasks)
+    stats["missing_ranges"] = [[a, b] for a, b in runs]
+    stats["missing_candles"] = len(missing)
+
+    if tasks:
+        if connectivity.preflight(broker, symbol):
+            stats["source"] = "bulk+rest"
+            for task in tasks:
+                a, b = int(task["start"]), int(task["end"])
+                store.upsert_history_task(symbol, a, b, status="pending",
+                                          attempts=int(task.get("attempts", 0)) + 1)
+                try:
+                    res = rest_fetch_range_resumable(
+                        broker, store, symbol, a, b, pause_s=0.0, progress=progress,
+                        resume_existing=False, connectivity=connectivity, limiter=limiter, preflight=False)
+                    stats["rest"] = res
+                    stats["gap_rest"].append(res)
+                    if res.get("skipped") or res.get("error"):
+                        raise RestUnavailable(res.get("error") or "skipped")
+                    store.complete_history_task(symbol, a, b)
+                except Exception as e:  # noqa: BLE001
+                    from fta.log import exception
+                    exception(f"{symbol}: REST repair failed for {a // 1000}..{b // 1000}")
+                    stats["errors"].append(f"rest_gap:{a}:{b}:{e}")
+                    stats["last_error"] = str(e)[:500]
+                    store.upsert_history_task(symbol, a, b, status="failed",
+                                              attempts=int(task.get("attempts", 0)) + 1,
+                                              last_error=str(e)[:500])
+                    if isinstance(e, RestUnavailable):
+                        break                          # circuit open: stop all remaining ranges
+        else:
+            stats["source"] = "bulk"
+            stats["rest"] = {"skipped": True, "connectivity": connectivity.status()}
+            stats["last_error"] = connectivity.status().get("last_error", "")
+            warn(f"{symbol}: REST unavailable; {len(tasks)} range(s) persisted for later repair")
+
+    # small forward-fill only when exchange has no data at all
     gap_fill = store.fill_small_gaps(symbol, start_ms, end_ms, max_fill=9)
-    missing_after = store.missing_minutes(symbol, start_ms, end_ms, include_filled=False)
-    stats["missing_after"] = len(missing_after)
-    stats["filled_after"] = store.filled_count(symbol, start_ms, end_ms)
-    stats["history_candles"] = ((end_ms - start_ms) // BASE_MS) - len(missing_after)
-    stats["history_target_candles"] = (end_ms - start_ms) // BASE_MS
-    stats["history_days"] = int(days)
-    stats["history_ready"] = stats["missing_after"] == 0 and stats["filled_after"] == 0
     stats["gap_fill"] = gap_fill
-    report("complete", history_ready=stats["history_ready"],
-           history_candles=stats["history_candles"],
-           history_target_candles=stats["history_target_candles"],
-           missing_after=stats["missing_after"], filled_after=stats["filled_after"])
+
+    # --- verification BEFORE marking complete ---
+    missing_after = store.missing_minutes(symbol, start_ms, end_ms, include_filled=False)
+    dups = store.duplicates(symbol)
+    bad_ohlc = store.ohlc_sanity_violations(symbol, start_ms, end_ms)
+    filled_after = store.filled_count(symbol, start_ms, end_ms)
+    collected = expected - len(missing_after)
+    stats.update({
+        "missing_after": len(missing_after),
+        "missing_ranges_after": [[int(a), int(b)] for a, b in store._contiguous_runs(missing_after)],
+        "duplicates": dups, "ohlc_violations": len(bad_ohlc), "filled_after": filled_after,
+        "collected_candles": collected, "history_candles": collected,
+        "history_target_candles": expected, "history_days": int(days),
+        "connectivity": connectivity.status(), "limiter": limiter.stats(),
+        "elapsed_s": round(time.time() - started, 1),
+        "rate_candles_per_s": round(collected / max(0.1, time.time() - started), 1),
+        "eta_s": round(len(missing_after) / max(1.0, collected / max(0.1, time.time() - started)), 1),
+        "last_success_ts": time.time() if collected else 0.0,
+        "progress_pct": round(100.0 * collected / expected, 2) if expected else 0.0,
+    })
+    stats["history_ready"] = (len(missing_after) == 0 and dups == 0 and not bad_ohlc and filled_after == 0
+                              and not store.pending_history_tasks(symbol))
+    report("complete", history_ready=stats["history_ready"], history_candles=collected,
+           history_target_candles=expected, missing_after=len(missing_after),
+           missing_ranges=stats["missing_ranges_after"], duplicates=dups, ohlc_violations=len(bad_ohlc),
+           filled_after=filled_after, progress_pct=stats["progress_pct"], source=stats["source"],
+           connectivity=stats["connectivity"]["available"], retry_count=stats.get("retry_count", 0),
+           last_error=stats.get("last_error", ""))
+    persist()
     return stats

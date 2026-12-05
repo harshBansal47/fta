@@ -46,9 +46,13 @@ class HistoryManager:
 
         threading.Thread(target=work, name=f"fta-history-{sym}", daemon=True).start()
 
-    def poll(self, sym: str, rebuild: Optional[Callable[[Any], bool]] = None, **build_kwargs) -> Tuple[str, Any]:
-        """Start the build on first call; afterwards report state. A finished-but-incomplete result
-        (rebuild(value) is True) and errors are retried after retry_after_s."""
+    def poll(self, sym: str, rebuild: Optional[Callable[[Any], bool]] = None, *,
+             retry_allowed: Optional[Callable[[], bool]] = None, **build_kwargs) -> Tuple[str, Any]:
+        """Start the build on first call; afterwards report state instantly.
+
+        Incomplete results are retried after retry_after_s ONLY when `retry_allowed()`
+        says the shared REST circuit is usable. An open circuit never restarts a build.
+        """
         with self._lock:
             st = self._st.get(sym)
             if st is None:
@@ -57,9 +61,12 @@ class HistoryManager:
             if st["status"] == "loading":
                 return "loading", None
             due = self._clock() - st["at"] >= self._retry
-            if due and (st["status"] == "error" or (rebuild is not None and rebuild(st["value"]))):
+            allowed = True if retry_allowed is None else bool(retry_allowed())
+            if due and allowed and (st["status"] == "error" or (rebuild is not None and rebuild(st["value"]))):
                 self._start(sym, build_kwargs)
                 return "loading", None
+            if not allowed and (st["status"] == "error" or (rebuild is not None and rebuild(st["value"]))):
+                return "waiting_connectivity", st["value"]
             return st["status"], st["value"]
 
     def shutdown(self) -> None:

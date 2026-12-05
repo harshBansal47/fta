@@ -253,3 +253,16 @@ python -m fta.backtest ...                 # see tests; fta.backtest.run_backtes
    - **Forced-restart test `test_restart_open_own_position_reconciled`:** crash with open own position (**only its `fta_` stop + `fta_` TP open**, **open trade row in SQLite**) → **restart → reconcile recognises it as OWN** (DB + `fta_` prefix), **not `foreign_*` halt**, **still protected**, **no orphan-stop**, not touched. `Application(memory=…)`/`Runner(memory=…)` thread persistent memory into `execution`. 
 2. **Halt != stop protecting.** Foreign `halted` **blocks NEW ENTRIES only** (`risk.can_open`→`halted_mismatch`, `hard_gates`). **`monitor` no longer force-exits own on `halted`.** `audit_protection`, `sweep`, `on_position_closed`, stop management, `update_stop`, **protecting/`_order_is_stop`, flatten-if-unprotected** all **continue while halted**. `halted` separate from `kill_switch`. test `test_foreign_halt_blocks_entries_only_keeps_protecting_own`. (A stray manual order can't leave your own position unchecked.) 
 3. **Kill switch.** `ExecutionService.kill_switch` → `emergency_flatten_all`: **cancel_all_orders + cancel_all_algo_orders + flatten EVERYTHING, LOUD `!!!`.** On a **shared account it would also cancel manual orders**; acceptable only as explicit flatten-everything + loud, **but recommended DEDICATED SUB-ACCOUNT + trade-only keys.** test `test_kill_switch_cancel_all_loud_shared_account_note`. 
+
+### Historical collection reliability
+History builds are background workers (bounded concurrency) and never block FastAPI, WebSockets or trading. Bulk
+archives are primary; REST is used only for persisted missing ranges and is guarded by a shared preflight/circuit
+breaker (`fta.data.connectivity`) — an unreachable `fapi.binance.com` produces one 3s preflight, a cooldown, and a
+clear report instead of minutes of retries. Incomplete ranges are stored as `history_tasks` in SQLite and resumed
+only after connectivity returns; already-covered months/days are never downloaded twice. `history_status` persists
+progress %, expected/collected candles, exact missing ranges, source, REST connectivity, retries, last error,
+rate/ETA and last success. Verification (duplicates, OHLC sanity, missing and filled counts) gates `history_ready`.
+All REST workers share one weighted limiter (`fta.data.rate_limit`, 1200 weight/min, 250ms gap) fed by
+`X-MBX-USED-WEIGHT-1M`; 418/429 pause every worker. Console logging is queue-based with a bounded queue and a
+circuit breaker; the rotating file log (`logs/fta.log`) is independent and logging shutdown is bounded. Uvicorn
+access logging is disabled.

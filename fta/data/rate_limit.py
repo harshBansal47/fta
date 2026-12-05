@@ -31,6 +31,10 @@ class RateLimiter:
         self.acquired = 0
         self.total_weight = 0.0
         self.total_wait_s = 0.0
+        self._external_used = 0.0
+        self._pause_until = 0.0
+        self.observations = 0
+        self.bans = 0
 
     def acquire(self, weight: float = 5.0) -> float:
         """Block until `weight` budget is available, then reserve it. Returns seconds waited."""
@@ -40,8 +44,9 @@ class RateLimiter:
             with self._lock:
                 now = time.monotonic()
                 self._events = [(t, w) for t, w in self._events if now - t < self.window]
-                used = sum(w for _, w in self._events)
-                wait = max(0.0, self.min_interval - (now - self._last))
+                used = max(sum(w for _, w in self._events), self._external_used)
+                pause = max(0.0, self._pause_until - now)
+                wait = max(pause, self.min_interval - (now - self._last))
                 if used + weight > self.cap:
                     need = used + weight - self.cap
                     freed = 0.0
@@ -60,13 +65,35 @@ class RateLimiter:
             time.sleep(wait)
             waited += wait
 
+    def report_used_weight(self, used_1m) -> None:
+        """Feedback from `X-MBX-USED-WEIGHT-1M`: all workers share one limiter."""
+        try:
+            used = float(used_1m)
+        except (TypeError, ValueError):
+            return
+        with self._lock:
+            self._external_used = max(0.0, used)
+            self.observations += 1
+
+    def pause(self, seconds: float) -> None:
+        """Global pause on 418/429: no worker may send until the ban window ends."""
+        try:
+            sec = max(0.0, float(seconds))
+        except (TypeError, ValueError):
+            return
+        with self._lock:
+            self._pause_until = max(self._pause_until, time.monotonic() + sec)
+            self.bans += 1
+
     def stats(self) -> dict:
         with self._lock:
             now = time.monotonic()
-            used = sum(w for t, w in self._events if now - t < self.window)
+            used = max(sum(w for t, w in self._events if now - t < self.window), self._external_used)
             return {"requests": self.acquired, "weight_in_window": used, "cap_per_min": self.cap,
                     "min_interval_s": self.min_interval, "total_wait_s": round(self.total_wait_s, 2),
-                    "utilization": round(used / self.cap, 3) if self.cap else 0.0}
+                    "utilization": round(used / self.cap, 3) if self.cap else 0.0,
+                    "reported_weight": self._external_used, "observations": self.observations,
+                    "bans": self.bans, "paused_s": round(max(0.0, self._pause_until - now), 1)}
 
 
 _DEFAULT: RateLimiter | None = None

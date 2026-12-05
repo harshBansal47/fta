@@ -79,3 +79,60 @@ def test_async_collection_writes_in_order(tmp_path):
         assert [c.t for c in rows] == sorted(c.t for c in rows)
     finally:
         store.close()
+
+
+def test_report_used_weight_feeds_all_workers():
+    from fta.data.rate_limit import RateLimiter
+    rl = RateLimiter(weight_per_min=100, min_interval_s=0.0)
+    rl.report_used_weight(95)
+    st = rl.stats()
+    assert st["reported_weight"] == 95 and st["weight_in_window"] == 95
+    # a global pause stops every worker until the ban expires
+    rl.pause(0.05)
+    t0 = time.monotonic()
+    rl.acquire(weight=5)
+    assert time.monotonic() - t0 >= 0.04
+    assert rl.stats()["bans"] == 1
+
+
+def test_binance_reports_used_weight_header(monkeypatch):
+    from fta import binance as B
+
+    class Resp:
+        headers = {"X-MBX-USED-WEIGHT-1M": "137"}
+        def read(self): return b'{"ok":true}'
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    monkeypatch.setattr(B.urllib.request, "urlopen", lambda *a, **k: Resp())
+    B._default_request("GET", "https://example/fapi/v1/klines", None, None, 1.0)
+    assert B.last_used_weight() == 137
+
+
+def test_429_pauses_shared_limiter(tmp_path):
+    import urllib.error
+    from fta.config import Config
+    from fta.data.rate_limit import RateLimiter
+    from fta.binance import BinanceBroker
+
+    calls = []
+
+    def requester(method, url, headers, body, timeout):
+        calls.append(url)
+        raise urllib.error.HTTPError(url, 429, "too many", {}, None)
+
+    b = BinanceBroker(Config(), request=requester)
+    # inject a fresh limiter to avoid cross-test state
+    import fta.data.rate_limit as rlmod
+    old = rlmod._DEFAULT
+    rlmod._DEFAULT = RateLimiter(weight_per_min=1200, min_interval_s=0)
+    try:
+        with pytest.raises(Exception):
+            b._public("/fapi/v1/klines", {"symbol": "BTCUSDT"})
+        assert rlmod.default_limiter().stats()["bans"] >= 1
+        n = len(calls)
+        with pytest.raises(Exception):
+            b._public("/fapi/v1/klines", {"symbol": "BTCUSDT"})
+        assert len(calls) == n       # no second request during the ban
+    finally:
+        rlmod._DEFAULT = old

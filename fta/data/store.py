@@ -7,6 +7,7 @@ REST is authoritative on conflicts. No WS-only truth.
 from __future__ import annotations
 
 import glob
+import json
 import os
 from collections import OrderedDict
 import queue
@@ -48,6 +49,15 @@ CREATE TABLE IF NOT EXISTS conflicts (
   symbol TEXT NOT NULL, open_time INTEGER NOT NULL,
   rest_values TEXT NOT NULL, ws_values TEXT NOT NULL, resolved_to TEXT NOT NULL, ts INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS history_tasks (
+  symbol TEXT NOT NULL, interval TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL,
+  status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL, completed_at INTEGER,
+  PRIMARY KEY(symbol, interval, start, end)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS history_status (
+  symbol TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER NOT NULL
+) WITHOUT ROWID;
 """
 
 
@@ -350,6 +360,56 @@ class CandleStore:
         rows = rows[-int(n):]
         return [_row_to_candle(r) for r in rows]
 
+    # ---------------- history persistence ----------------
+    def save_history_status(self, symbol: str, payload: dict) -> None:
+        conn = self._connect_meta()
+        try:
+            conn.execute("INSERT OR REPLACE INTO history_status(symbol,payload,updated_at) VALUES(?,?,?)",
+                         (symbol, json.dumps(payload, default=str, sort_keys=True), _now_ms()))
+        finally:
+            conn.close()
+
+    def load_history_status(self, symbol: str) -> Optional[dict]:
+        conn = self._connect_meta()
+        try:
+            row = conn.execute("SELECT payload FROM history_status WHERE symbol=?", (symbol,)).fetchone()
+            return json.loads(row[0]) if row else None
+        except Exception:  # noqa: BLE001
+            return None
+        finally:
+            conn.close()
+
+    def upsert_history_task(self, symbol: str, start_ms: int, end_ms: int, *, status: str = "pending",
+                            attempts: int = 0, last_error: str = "") -> None:
+        conn = self._connect_meta()
+        try:
+            conn.execute("""INSERT OR REPLACE INTO history_tasks
+                (symbol,interval,start,end,status,attempts,last_error,updated_at,completed_at)
+                VALUES(?,?,?,?,?,?,?,?,NULL)""",
+                (symbol, "1m", int(start_ms), int(end_ms), status, int(attempts), str(last_error)[:500], _now_ms()))
+        finally:
+            conn.close()
+
+    def pending_history_tasks(self, symbol: str) -> List[dict]:
+        conn = self._connect_meta()
+        try:
+            rows = conn.execute("""SELECT start,end,status,attempts,last_error FROM history_tasks
+                WHERE symbol=? AND interval='1m' AND status IN ('pending','failed')
+                ORDER BY start""", (symbol,)).fetchall()
+            return [{"start": int(r[0]), "end": int(r[1]), "status": r[2],
+                     "attempts": int(r[3]), "last_error": r[4]} for r in rows]
+        finally:
+            conn.close()
+
+    def complete_history_task(self, symbol: str, start_ms: int, end_ms: int) -> None:
+        conn = self._connect_meta()
+        try:
+            conn.execute("""UPDATE history_tasks SET status='done', completed_at=?, updated_at=?
+                WHERE symbol=? AND interval='1m' AND start=? AND end=?""",
+                (_now_ms(), _now_ms(), symbol, int(start_ms), int(end_ms)))
+        finally:
+            conn.close()
+
     # ---------------- gaps/conflicts (SQLite metadata) ----------------
     def record_gap(self, symbol: str, start_ms: int, end_ms: int, interval: str = "1m", status: str = "open") -> None:
         conn = self._connect_meta()
@@ -397,17 +457,17 @@ class CandleStore:
 
     # ---------------- continuity / quality ----------------
     def missing_minutes(self, symbol: str, start_ms: int, end_ms: int, include_filled: bool = True) -> List[int]:
-        rows = self.fetch_range(symbol, start_ms, end_ms, "1m")
-        # include_filled=True means filled rows count as present (not missing); False means treat filled as missing.
-        have = {int(c.t) * 1000 for c in rows if include_filled or not bool(getattr(c, "is_filled", False))}
-        missing = []
-        t = (int(start_ms) // BASE_MS) * BASE_MS
+        """Minutes absent from [start,end). Uses the cached per-day open-time index: no full row scan."""
+        start_ms = (int(start_ms) // BASE_MS) * BASE_MS
         end_ms = (int(end_ms) // BASE_MS) * BASE_MS
-        while t < end_ms:
-            if t not in have:
-                missing.append(t)
-            t += BASE_MS
-        return missing
+        have: set = set()
+        day = start_ms // 86_400_000 * 86_400_000
+        while day < end_ms:
+            ots = _open_times(self._partition_path(symbol, "1m", day), include_filled)
+            if ots:
+                have.update(ots)
+            day += 86_400_000
+        return [t for t in range(start_ms, end_ms, BASE_MS) if t not in have]
 
     def filled_count(self, symbol: str, start_ms: int, end_ms: int) -> int:
         rows = self.fetch_range(symbol, start_ms, end_ms, "1m")

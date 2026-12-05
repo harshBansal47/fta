@@ -43,8 +43,14 @@ _ctx: contextvars.ContextVar = contextvars.ContextVar("fta_log_ctx", default=())
 # (e.g. a debugger or a full pipe) blocks, producers wait at most 0.5s once, then
 # console output is abandoned and only the rotating file sink is used. This keeps
 # the trading/GUI event loop responsive.
-_console_q: "queue.Queue" = queue.Queue()
+try:
+    _console_max = max(100, int(os.environ.get("FTA_LOG_CONSOLE_QUEUE", "2000")))
+except ValueError:
+    _console_max = 2000
+_console_q: "queue.Queue" = queue.Queue(maxsize=_console_max)
 _console_broken = [False]
+_console_retry_after = [0.0]
+_console_dropped = [0]
 _console_broken_lock = threading.Lock()
 
 
@@ -62,25 +68,35 @@ threading.Thread(target=_console_worker, name="fta-console", daemon=True).start(
 
 
 def _console_emit(stream, line: str) -> None:
+    now = time.monotonic()
     with _console_broken_lock:
         if _console_broken[0]:
-            return
+            if now < _console_retry_after[0]:
+                return                              # console stalled, file sink still has the line
+            _console_broken[0] = False              # periodic retry (console may recover)
     done = threading.Event()
-    _console_q.put((stream, line, done))
-    if not done.wait(timeout=0.5):                 # console stalled -> stop using it
+    try:
+        _console_q.put_nowait((stream, line, done))
+    except queue.Full:
         with _console_broken_lock:
-            if not _console_broken[0]:
-                _console_broken[0] = True
-                try:
-                    _to_file("error", "console output stalled; continuing with file log only "
-                                      "(set FTA_LOG_FILE=off only if you do not need logs)")
-                except Exception:  # noqa: BLE001
-                    pass
+            _console_dropped[0] += 1
+        return
+    if not done.wait(timeout=0.5):                 # console stalled -> stop using it for a while
+        with _console_broken_lock:
+            _console_broken[0] = True
+            _console_retry_after[0] = time.monotonic() + 60.0
+            try:
+                _to_file("error", "console output stalled; continuing with file log only "
+                                  "(set FTA_LOG_FILE=off only if you do not need logs)")
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def console_health() -> dict:
     with _console_broken_lock:
-        return {"console_ok": not _console_broken[0], "pending": _console_q.qsize()}
+        return {"console_ok": not _console_broken[0], "pending": _console_q.qsize(),
+                "queue_max": _console_max, "dropped": _console_dropped[0],
+                "retry_in_s": round(max(0.0, _console_retry_after[0] - time.monotonic()), 1)}
 
 
 def color_enabled(stream=None) -> bool:
@@ -183,15 +199,19 @@ def setup_logging(path: Optional[str] = None, *, json_lines: Optional[bool] = No
         lg.propagate = False
         lg.setLevel(logging.DEBUG)
         _sink.update(listener=listener, logger=lg, path=path)
+        import atexit
+        atexit.register(shutdown_logging)
         return path
 
 
-def shutdown_logging() -> None:
-    """Flush and stop the file sink (call at exit / in tests)."""
+def shutdown_logging(timeout_s: float = 2.0) -> None:
+    """Flush and stop the file sink; NEVER hang (bounded join on a daemon flusher)."""
     with _sink_lock:
         lst, lg = _sink["listener"], _sink["logger"]
         if lst is not None:
-            lst.stop()
+            t = threading.Thread(target=lst.stop, name="fta-log-flush", daemon=True)
+            t.start()
+            t.join(timeout=max(0.0, float(timeout_s)))   # if it is still stuck, leave it as a daemon
         if lg is not None:
             lg.handlers[:] = []
         _sink.update(listener=None, logger=None, path=None)
