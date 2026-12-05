@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import random
 import threading
 import time
 import uuid
@@ -820,3 +821,144 @@ def _binance_close_listen_key(self, listen_key: Optional[str] = None) -> bool:
 BinanceBroker.create_listen_key = _binance_create_listen_key
 BinanceBroker.keepalive_listen_key = _binance_keepalive_listen_key
 BinanceBroker.close_listen_key = _binance_close_listen_key
+
+
+# ---------------- user-data stream transport (same compliance hardening as kline WS) ----------------
+WS_ROLLOVER_AFTER_S = 23 * 3600 + 300                 # proactive rollover ~23h50m before 24h hard disconnect
+USER_WS_INACTIVITY_WATCHDOG_S = 90.0                  # silent freeze -> treat as stale + reconnect (ping/pong/message refresh)
+USER_WS_PING_INTERVAL_S = 180.0                       # client ping cadence (server also pings ~3min)
+USER_WS_PING_TIMEOUT_S = 60.0
+
+
+class UserDataWS:
+    """Binance USD-M user-data stream (listenKey) transport, hardened to the same WS compliance rules as kline WS.
+
+    - listen key: create on connect; keepalive ~30min (expires ~60min); re-create on reconnect; close on stop.
+    - proactive ~23h50m rollover before the 24h hard disconnect (close + reconnect; then FULL RECONCILE).
+    - server `serverShutdown` / unexpected close -> reconnect; on reconnect -> re-create key + `on_reconnect` (full reconcile).
+    - silent-freeze watchdog based on last received frame (message OR ping/pong); ping/pong handled by `websocket`.
+    - exponential backoff + random jitter on reconnect (avoid 300/5min IP cap + 418); reconnect loop honours `stop`.
+    - `on_event(event)` for each user-data event; ALGO_UPDATE / ORDER_TRADE_UPDATE normalization is done upstream.
+    `ws_connect` injectable for tests. User-data routing is independent of the kline `/market` stream route.
+    """
+    def __init__(self, broker, on_event=None, *, on_reconnect=None, on_disconnect=None, alert=None, ws_connect=None, route="/ws"):
+        self.broker = broker; self.on_event = on_event
+        self.on_reconnect = on_reconnect; self.on_disconnect = on_disconnect; self.alert = alert
+        self._ws_connect = ws_connect; self.route = route
+        self._stop = threading.Event(); self._thread = None; self._app = None
+        self.connected = False; self.last_msg_ts = 0.0; self.listen_key = None; self.url = ""
+        self._conn_started = 0.0; self._last_keepalive = 0.0
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True, name="user-ws")
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        app = self._app
+        if app is not None:
+            try: app.close()
+            except Exception: pass
+        if self.listen_key:
+            try: self.broker.close_listen_key(self.listen_key)
+            except Exception: pass
+
+    # ---------- health ----------
+    def _reconnect_delay(self, attempt: int) -> float:
+        return min(2.0 * (2 ** min(attempt, 5)), 60.0) * (0.5 + random.random())   # backoff + jitter
+
+    def _check_health(self, app):
+        now = time.time()
+        if now - self._conn_started > WS_ROLLOVER_AFTER_S or now - self.last_msg_ts > USER_WS_INACTIVITY_WATCHDOG_S:
+            try: app.close()
+            except Exception: pass
+            return
+        if self.listen_key and now - self._last_keepalive >= LISTEN_KEY_KEEPALIVE_INTERVAL_S:
+            try:
+                self.broker.keepalive_listen_key(self.listen_key); self._last_keepalive = now
+            except Exception: pass
+
+    # ---------- websocket callbacks ----------
+    def _on_open(self, app):
+        self.connected = True; self.last_msg_ts = time.time(); self._conn_started = time.time()
+
+    def _on_message(self, app, message):
+        self.last_msg_ts = time.time()
+        try:
+            event = json.loads(message)
+        except (ValueError, TypeError):
+            return
+        if isinstance(event, dict) and event.get("e") == "serverShutdown":
+            try: app.close()
+            except Exception: pass
+            return
+        self._check_health(app)
+        if self.on_event:
+            try: self.on_event(event)
+            except Exception: pass
+
+    def _on_ping(self, app, message):
+        self.last_msg_ts = time.time(); self._check_health(app)
+
+    def _on_pong(self, app, message):
+        self.last_msg_ts = time.time(); self._check_health(app)
+
+    def _on_close(self, app, close_status_code=None, close_msg=None):
+        self.connected = False
+
+    def _on_error(self, app, error):
+        self.connected = False
+
+    # ---------- transport loop ----------
+    def _run(self):
+        from fta.log import log_every
+        try:
+            import websocket
+        except Exception as e:  # noqa: BLE001
+            from fta.log import exception
+            exception("user-data WS: websocket-client unavailable")
+            return
+        connector = self._ws_connect or websocket.WebSocketApp
+        attempt = 0
+        ws_base = getattr(self.broker, "ws_base", WS_LIVE)
+        while not self._stop.is_set():
+            # listen key (create / re-create); cannot stream without it
+            try:
+                self.listen_key = self.broker.create_listen_key() or self.listen_key
+            except Exception as e:  # noqa: BLE001
+                self.listen_key = self.listen_key or ""
+                log_every(("user_ws_key",), f"user-data WS: create_listen_key failed: {type(e).__name__}: {e}", "warn", every_s=60)
+            if not self.listen_key:
+                attempt += 1; self._stop.wait(self._reconnect_delay(attempt)); continue
+            self.url = f"{ws_base}{self.route}/{self.listen_key}"
+            app = connector(self.url, on_message=self._on_message, on_ping=self._on_ping, on_pong=self._on_pong,
+                            on_open=self._on_open, on_close=self._on_close, on_error=self._on_error)
+            self._app = app
+            self.connected = True; self.last_msg_ts = time.time(); self._conn_started = time.time(); self._last_keepalive = time.time()
+            try:
+                app.run_forever(ping_interval=USER_WS_PING_INTERVAL_S, ping_timeout=USER_WS_PING_TIMEOUT_S, reconnect=0)
+            except Exception as e:  # noqa: BLE001
+                log_every(("user_ws_run",), f"user-data WS error: {type(e).__name__}: {e}; reconnecting", "warn", every_s=30)
+            self.connected = False
+            if self._stop.is_set():
+                break
+            attempt += 1
+            if self.on_disconnect:
+                try: self.on_disconnect()
+                except Exception: pass
+            if self.alert:
+                try: self.alert("user-data stream disconnected; reconnect + FULL RECONCILE; listen-key re-created")
+                except Exception: pass
+            self._stop.wait(self._reconnect_delay(attempt))
+            # close stale key (re-created next iteration); then full reconcile
+            if self.listen_key:
+                try: self.broker.close_listen_key(self.listen_key)
+                except Exception: pass
+            if self.on_reconnect:
+                try: self.on_reconnect()
+                except Exception: pass
+        self.connected = False
+
