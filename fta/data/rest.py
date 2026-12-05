@@ -78,9 +78,6 @@ def _fetch_page(broker, symbol: str, a_ms: int, b_ms: int, page: int, *, timeout
         t0 = time.time()
         try:
             batch = broker.rest_klines(symbol, **kwargs)
-            debug(f"REST klines {symbol} [{a_ms // 1000}..{b_ms // 1000}) rows={len(batch or [])} "
-                  f"in {time.time() - t0:.2f}s")
-            return batch
         except Exception as e:  # noqa: BLE001
             if _is_transient(e) and attempt < max_retries - 1:
                 delay = min(120.0, max(float(2 ** attempt) + 1.0, float(getattr(broker, "ban_remaining", lambda: 0.0)())))
@@ -90,6 +87,11 @@ def _fetch_page(broker, symbol: str, a_ms: int, b_ms: int, page: int, *, timeout
                 continue
             exception(f"REST klines {symbol} [{a_ms // 1000}..{b_ms // 1000}) failed permanently")
             raise
+        else:
+            # logging is best-effort and OUTSIDE the request try: a broken console must not look like a fetch error
+            debug(f"REST klines {symbol} [{a_ms // 1000}..{b_ms // 1000}) rows={len(batch or [])} "
+                  f"in {time.time() - t0:.2f}s")
+            return batch
     return []
 
 

@@ -51,3 +51,56 @@ def test_rules_and_skill_selection_logged(capsys):
     out = evaluate("BTCUSDT", {}, MarketCtx(now=0, last_candle_close_ts=0, spread_pct=0.0, funding_rate=0.0, secs_to_funding=0.0), RiskState(), Config())
     assert out == "insufficient_data"
     assert "rules BTCUSDT: reject insufficient_data" in capsys.readouterr().out
+
+
+class _BrokenStream:
+    """Mimics a debugger/non-blocking console: TextIOWrapper write fails oddly."""
+    def write(self, s):
+        raise AttributeError("characters_written")
+
+    def flush(self):
+        pass
+
+    def isatty(self):
+        return False
+
+    def fileno(self):
+        raise OSError("no fd")
+
+
+def test_logging_never_raises_on_broken_console(monkeypatch):
+    import sys
+    from fta.log import debug, warn, exception
+    monkeypatch.setattr(sys, "stdout", _BrokenStream())
+    monkeypatch.setattr(sys, "stderr", _BrokenStream())
+    debug("must not raise")
+    warn("must not raise either")
+    try:
+        raise RuntimeError("boom")
+    except RuntimeError:
+        exception("with traceback")          # must not raise
+
+
+def test_logging_survives_non_blocking_stdout(monkeypatch, tmp_path):
+    import sys, os
+    from fta.log import info
+    path = tmp_path / "out.txt"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK)
+
+    class NonBlocking:
+        def write(self, s):
+            raise BlockingIOError(11, "try again")
+
+        def flush(self):
+            pass
+
+        def isatty(self):
+            return False
+
+        def fileno(self):
+            return fd
+
+    monkeypatch.setattr(sys, "stdout", NonBlocking())
+    info("fallback line")
+    os.close(fd)
+    assert "fallback line" in path.read_text()
