@@ -14,7 +14,7 @@ import queue
 import sqlite3
 import threading
 import time
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional
 
 import pyarrow as pa
 import pyarrow.parquet as pq

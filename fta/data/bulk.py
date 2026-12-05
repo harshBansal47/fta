@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
 
 from fta.data.live import BulkDownloader
-from fta.data.store import CandleStore, BASE_MS
+from fta.data.store import CandleStore
 from fta.indicators import Candle
 
 

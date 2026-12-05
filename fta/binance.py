@@ -19,7 +19,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import os
 import threading
 import time
 import uuid
@@ -27,7 +26,7 @@ import io
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Callable, Dict, List, Optional
+from typing import Callable, List, Optional
 
 from fta.config import Config, SymbolInfo, DEFAULT_MIN_NOTIONAL, DEFAULT_LOT_STEP, DEFAULT_TICK_SIZE
 from fta.indicators import Candle

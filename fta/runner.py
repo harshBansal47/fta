@@ -10,7 +10,6 @@ BUDGET GUARD; rules-only fallback.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Optional
 
 from fta.config import Config

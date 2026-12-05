@@ -9,12 +9,11 @@
 """
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 from fta.config import Config
-from fta.indicators import Candle, compute_frame, WARMUP
+from fta.indicators import Candle, WARMUP
 from fta.data import all_timeframes, warmup, TIMEFRAME_SECONDS
 from fta.rules import evaluate, MarketCtx
 from fta.risk import RiskState, liquidation_price

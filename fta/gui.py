@@ -10,6 +10,7 @@ GUI CANNOT modify risk/execution/config; safe actions: kill switch, skill promot
 """
 from __future__ import annotations
 
+import copy
 import dataclasses
 import asyncio
 import math
@@ -37,6 +38,68 @@ def _jsonable(o):
     if isinstance(o, (list, tuple)):
         return [_jsonable(v) for v in o]
     return o
+
+
+def _build_ctx(broker, symbol, cfg, *, ws_healthy: bool, no_gaps: bool, last_candle_close_ts: float):
+    """Market context for one symbol: three concurrent public REST reads (book, funding, depth)."""
+    from fta.rules import MarketCtx
+    from fta.async_utils import run_concurrently
+    from fta.log import warn as _warn
+
+    def _capture(fn, *args, **kwargs):
+        try:
+            return True, fn(*args, **kwargs)
+        except Exception as e:  # noqa: BLE001
+            _warn(f"{symbol}: {getattr(fn, '__name__', 'call')} failed: {e}")
+            return False, e
+
+    # three independent public REST reads -> run concurrently instead of sequentially
+    (bt_ok, bt), (fr_ok, fr), (depth_ok, depth) = run_concurrently([
+        (_capture, (broker.book_ticker, symbol), {}),
+        (_capture, (broker.funding, symbol), {}),
+        (_capture, (broker.order_book_depth_usd, symbol), {"levels": 5}),
+    ], max_concurrency=3)
+    if not bt_ok:
+        raise RuntimeError(f"book ticker unavailable for {symbol}: {bt}") from bt
+    try:
+        spread_pct = float(bt["spread_pct"])
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"invalid book ticker for {symbol}: {e}") from e
+    if not fr_ok:
+        raise RuntimeError(f"funding data unavailable for {symbol}: {fr}") from fr
+    try:
+        funding = float(fr["funding_rate"])
+        nft = float(fr["next_funding_time_ms"])
+        if nft > 1e12: nft = nft/1000.0
+        mark_price = float(fr["mark_price"])
+        secs_to_funding = max(0.0, nft - time.time())
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"funding data invalid for {symbol}: {e}") from e
+    if not math.isfinite(funding) or not math.isfinite(nft) or nft <= 0 or not math.isfinite(mark_price) or mark_price <= 0:
+        raise RuntimeError(f"funding snapshot invalid for {symbol}")
+    if not depth_ok:
+        raise RuntimeError(f"order-book depth unavailable for {symbol}: {depth}") from depth
+    try:
+        book_depth = float(depth)
+        if not math.isfinite(book_depth) or book_depth <= 0:
+            raise ValueError(f"invalid order-book depth: {book_depth}")
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"order-book depth invalid for {symbol}: {e}") from e
+    if not math.isfinite(spread_pct) or spread_pct < 0:
+        raise RuntimeError(f"invalid book spread for {symbol}: {spread_pct}")
+    return MarketCtx(now=time.time(), last_candle_close_ts=last_candle_close_ts, spread_pct=spread_pct,
+                     funding_rate=funding, secs_to_funding=secs_to_funding, book_depth_usd=book_depth,
+                     ws_healthy=ws_healthy, no_gaps=no_gaps)
+
+
+def _sync_candles(broker, store, book, symbol, cfg, stop=None, connectivity=None, limiter=None):
+    """REST backfill into the canonical store; update the in-memory book. Closed 1m only."""
+    from fta.data.rest import sync_closed_1m
+    from fta.data.connectivity import default_connectivity
+    from fta.data.rate_limit import default_limiter
+    return sync_closed_1m(broker, store, book, symbol, stop=stop,
+                          connectivity=connectivity or default_connectivity(),
+                          limiter=limiter or default_limiter())
 
 
 def _runner_data_readiness(book, ws, frames, *, blocking_gaps: bool, cfg: Config,
@@ -91,10 +154,36 @@ def _runner_data_readiness(book, ws, frames, *, blocking_gaps: bool, cfg: Config
     }
 
 
+DEFAULT_CONFIG_PATH = "fta_config.json"   # Inputs page persists re-validated human config here
+
+
+def _load_persisted_config(path: str) -> Optional[Config]:
+    """Reload a config previously saved through the Inputs page; invalid/missing -> None (use Config())."""
+    try:
+        if os.path.exists(path):
+            return Config.from_file(path)
+    except Exception as e:                                        # noqa: BLE001
+        from fta.log import warn
+        warn(f"ignoring invalid persisted config {path}: {e}")
+    return None
+
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+try:
+    INDEX_HTML = open(os.path.join(_HERE, "dashboard.html"), encoding="utf-8").read()   # fta_dashboard.html style
+except OSError:
+    INDEX_HTML = "<!doctype html><title>Futures Trading Agent</title><h1>Futures Trading Agent</h1>"
+try:
+    INPUTS_HTML = open(os.path.join(_HERE, "inputs.html"), encoding="utf-8").read()
+except OSError:
+    INPUTS_HTML = "<!doctype html><title>FTA Inputs</title><h1>Inputs</h1><p>inputs.html missing</p>"
+
+
 def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                    skills_root: str = "skills", memory_db: str = ":memory:",
                    config_path: Optional[str] = None,
                    kill_cb=None, promote_cb=None, rollback_cb=None) -> "FastAPI":
+    """Create the FastAPI app. Online mode wires a broker via `app`; offline returns read-only API."""
     if FastAPI is None:
         raise RuntimeError("FastAPI not installed; pip install fastapi uvicorn")
     from fta.app import Application, api_key_safety
@@ -137,70 +226,54 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
     _runner_lock = threading.Lock()
 
     def _runner_status():
-        import copy
         with _runner_lock:
             d = copy.deepcopy(runner_state)
             t = _runner_thread.get("t")
             d["thread_alive"] = bool(t is not None and t.is_alive())
             return d
 
-    def _build_ctx(broker, symbol, cfg, *, ws_healthy: bool, no_gaps: bool, last_candle_close_ts: float):
-        from fta.rules import MarketCtx
-        from fta.async_utils import run_concurrently
-        from fta.log import warn as _warn
+    def _rebuild_broker(new_cfg):
+        from fta.paper import build_broker
+        broker = build_broker(new_cfg)
+        if app is not None and getattr(app, "execution", None) is not None:
+            app.execution.b = broker
+            if hasattr(app.execution, "broker"):
+                app.execution.broker = broker
+        return broker
 
-        def _capture(fn, *args, **kwargs):
+    def _skills_app_registry():
+        if app is not None and getattr(app, "registry", None) is not None:
+            return app.registry
+        return registry
+
+    def _apply_inputs(values: dict):
+        """Validate + apply a submitted form onto a NEW frozen Config; persist; sync live app.
+
+        Returns (ok, problems, applied_cfg). NOTHING is applied unless every check passes.
+        """
+        nonlocal cfg
+        from fta.inputs_spec import apply_overrides, sync_app, extract_credentials
+        creds = extract_credentials(cfg, values)
+        new_cfg, problems = apply_overrides(cfg, values)
+        if new_cfg is None:
+            return False, problems, None                 # nothing applied/persisted on invalid input
+        # credentials are write-only: local secrets JSON, never fta_config.json / responses
+        if creds:
             try:
-                return True, fn(*args, **kwargs)
-            except Exception as e:  # noqa: BLE001
-                _warn(f"{symbol}: {getattr(fn, '__name__', 'call')} failed: {e}")
-                return False, e
-
-        # three independent public REST reads -> run concurrently instead of sequentially
-        (bt_ok, bt), (fr_ok, fr), (depth_ok, depth) = run_concurrently([
-            (_capture, (broker.book_ticker, symbol), {}),
-            (_capture, (broker.funding, symbol), {}),
-            (_capture, (broker.order_book_depth_usd, symbol), {"levels": 5}),
-        ], max_concurrency=3)
-        if not bt_ok:
-            raise RuntimeError(f"book ticker unavailable for {symbol}: {bt}") from bt
+                from fta.secrets import save_secrets, secrets_path
+                save_secrets(creds, secrets_path())
+            except OSError as e:
+                problems.append(f"could not persist credentials: {e}")
+                return False, problems, None
+        # persist (human-set, re-validated; agent has no write path here)
         try:
-            spread_pct = float(bt["spread_pct"])
-        except Exception as e:  # noqa: BLE001
-            raise RuntimeError(f"invalid book ticker for {symbol}: {e}") from e
-        if not fr_ok:
-            raise RuntimeError(f"funding data unavailable for {symbol}: {fr}") from fr
-        try:
-            funding = float(fr["funding_rate"])
-            nft = float(fr["next_funding_time_ms"])
-            if nft > 1e12: nft = nft/1000.0
-            mark_price = float(fr["mark_price"])
-            secs_to_funding = max(0.0, nft - time.time())
-        except Exception as e:  # noqa: BLE001
-            raise RuntimeError(f"funding data invalid for {symbol}: {e}") from e
-        if not math.isfinite(funding) or not math.isfinite(nft) or nft <= 0 or not math.isfinite(mark_price) or mark_price <= 0:
-            raise RuntimeError(f"funding snapshot invalid for {symbol}")
-        if not depth_ok:
-            raise RuntimeError(f"order-book depth unavailable for {symbol}: {depth}") from depth
-        try:
-            book_depth = float(depth)
-            if not math.isfinite(book_depth) or book_depth <= 0:
-                raise ValueError(f"invalid order-book depth: {book_depth}")
-        except Exception as e:  # noqa: BLE001
-            raise RuntimeError(f"order-book depth invalid for {symbol}: {e}") from e
-        if not math.isfinite(spread_pct) or spread_pct < 0:
-            raise RuntimeError(f"invalid book spread for {symbol}: {spread_pct}")
-        return MarketCtx(now=time.time(), last_candle_close_ts=last_candle_close_ts, spread_pct=spread_pct,
-                         funding_rate=funding, secs_to_funding=secs_to_funding, book_depth_usd=book_depth,
-                         ws_healthy=ws_healthy, no_gaps=no_gaps)
-
-    def _sync_candles(broker, store, book, symbol, cfg):
-        """REST backfill into the canonical store; update the in-memory book. Closed 1m only."""
-        from fta.data.rest import sync_closed_1m
-        from fta.data.connectivity import default_connectivity
-        from fta.data.rate_limit import default_limiter
-        return sync_closed_1m(broker, store, book, symbol, stop=_runner_stop,
-                              connectivity=default_connectivity(), limiter=default_limiter())
+            new_cfg.save(config_path)
+        except OSError as e:
+            problems.append(f"could not persist config to {config_path}: {e}")
+            return False, problems, None
+        cfg = new_cfg
+        sync_app(app, new_cfg)                          # also refreshes broker keys for the new mode
+        return not problems, problems, new_cfg
 
     def _runner_loop():
         from fta.runner import Runner
@@ -219,7 +292,7 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                             budget=getattr(app, "budget", None),
                             memory=mem,
                             mode=mode,
-                            alerts=Alerts(sink=lambda k,m: alerts.append({"t": int(time.time()*1000), "kind": k, "message": m})))
+                            alerts=Alerts(sink=lambda k, m: alerts.append({"t": int(time.time() * 1000), "kind": k, "message": m})))
         except Exception as e:  # noqa: BLE001
             with _runner_lock:
                 runner_state["errors"] = (runner_state["errors"] + [str(e)])[-10:]
@@ -321,8 +394,7 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                                     runner_state["data_status"][sym] = {
                                         "symbol": sym, "ready": False, "reason": "loading_historical_data",
                                         "phase": "preparing_history", "history_ready": False,
-                                        "history_target_days": HISTORY_DAYS,
-                                        "history_target_candles": HISTORY_DAYS * 24 * 60,
+                                        "history_target_days": HISTORY_DAYS, "history_target_candles": HISTORY_DAYS * 24 * 60,
                                         "history_progress": {"phase": "starting"}}
                             continue
                         else:
@@ -345,7 +417,7 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                             _rlog(("ws", sym), f"{sym}: kline WS started", "info")
                         # periodic REST reconciliation/backfill (authoritative); honour the circuit
                         if conn.available():
-                            sync_result = _sync_candles(broker, store, book, sym, cfg)
+                            sync_result = _sync_candles(broker, store, book, sym, cfg, stop=_runner_stop)
                         else:
                             from fta.log import log_every
                             log_every(("sync_wait", sym),
@@ -429,7 +501,7 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                             runner_state["last_reason"] = last_reason
                             runner_state["symbols"] = syms
                             runner_state["data_healthy"] = book.data_healthy()
-                            runner_state["ws_connected"] = bool(getattr(ws,'connected',False))
+                            runner_state["ws_connected"] = bool(getattr(ws, 'connected', False))
                 except Exception as e:  # noqa: BLE001
                     from fta.log import log_every as _every
                     _every(("runner_loop_error", str(e)[:100]), f"[runner] loop error: {e}", "error", every_s=30)
@@ -456,225 +528,6 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
         from fta.log import info as _info
         _info("[runner] stopped")
 
-    @api.get("/api/runner/status")
-    def runner_status():
-        return _runner_status()
-
-    @api.post("/api/environment")
-    async def set_environment(payload: Optional[dict] = None):
-        """Dashboard environment switch: testnet ON/OFF (endpoint + credentials + config)."""
-        nonlocal cfg
-        from fta.inputs_spec import apply_overrides, sync_app
-        body = payload or {}
-        val = body.get("testnet", body.get("mode"))
-        if isinstance(val, str):
-            v = val.strip().lower()
-            if v in ("live", "off", "false", "0", "no"):
-                val = False
-            elif v in ("testnet", "on", "true", "1", "yes"):
-                val = True
-        if not isinstance(val, bool):
-            return {"ok": False, "reason": "testnet must be a boolean"}
-        new_cfg, problems = apply_overrides(cfg, {"testnet": val})
-        if new_cfg is None:
-            return {"ok": False, "problems": problems}
-        try:
-            await asyncio.to_thread(new_cfg.save, config_path)
-        except OSError as e:                            # noqa: BLE001
-            return {"ok": False, "problems": [f"could not persist config: {e}"]}
-        cfg = new_cfg
-        await asyncio.to_thread(sync_app, app, new_cfg)  # endpoint, credentials, leverage/margin (network)
-        return {"ok": True, "testnet": cfg.testnet,
-                "mode": "LIVE" if not cfg.testnet else "TESTNET",
-                "note": "Endpoint and credentials switched; market data store is shared."}
-
-    @api.get("/api/environment")
-    async def get_environment(testnet: Optional[bool] = None):
-        """Same switch via GET for quick verification: /api/environment?testnet=false."""
-        if testnet is None:
-            return {"ok": True, "testnet": cfg.testnet, "mode": "LIVE" if not cfg.testnet else "TESTNET"}
-        return await set_environment({"testnet": testnet})
-
-    def _rebuild_broker(new_cfg):
-        from fta.paper import build_broker
-        broker = build_broker(new_cfg)
-        if app is not None and getattr(app, "execution", None) is not None:
-            app.execution.b = broker
-            if hasattr(app.execution, "broker"):
-                app.execution.broker = broker
-        return broker
-
-    @api.post("/api/paper_trading")
-    async def set_paper_trading(payload: Optional[dict] = None):
-        """Dashboard toggle: virtual fills on live data (no real Binance orders)."""
-        nonlocal cfg
-        from fta.inputs_spec import apply_overrides, sync_app
-        body = payload or {}
-        val = body.get("paper_trading", body.get("paper"))
-        if isinstance(val, str):
-            v = val.strip().lower()
-            if v in ("true", "1", "yes", "on"):
-                val = True
-            elif v in ("false", "0", "no", "off"):
-                val = False
-        if not isinstance(val, bool):
-            return {"ok": False, "reason": "paper_trading must be a boolean"}
-        new_cfg, problems = apply_overrides(cfg, {"paper_trading": val})
-        if new_cfg is None:
-            return {"ok": False, "problems": problems}
-        try:
-            await asyncio.to_thread(new_cfg.save, config_path)
-        except OSError as e:                            # noqa: BLE001
-            return {"ok": False, "problems": [f"could not persist config: {e}"]}
-        cfg = new_cfg
-        await asyncio.to_thread(_rebuild_broker, new_cfg)
-        await asyncio.to_thread(sync_app, app, new_cfg)
-        return {"ok": True, "paper_trading": cfg.paper_trading,
-                "note": "Virtual fills only; no signed orders are sent to Binance."}
-
-    @api.get("/api/paper_trading")
-    def get_paper_trading():
-        return {"ok": True, "paper_trading": bool(cfg.paper_trading)}
-
-    @api.post("/api/runner/start")
-    async def runner_start():
-        if app is None:
-            return {"ok": False, "reason": "no_app", "note": "Start GUI with --online and a wired broker/app."}
-        try:
-            startup = await asyncio.to_thread(app.startup_checks)
-        except Exception as e:  # noqa: BLE001
-            return {"ok": False, "reason": "startup_check_error", "note": str(e), "started": False}
-        if not startup.get("ok"):
-            return {"ok": False, "reason": "startup_failed", "started": False,
-                    "startup": startup,
-                    "problems": list(startup.get("problems", [])) +
-                                list(startup.get("reconciliation_issues", [])),
-                    "note": "Runner not started; startup checks failed."}
-        with _runner_lock:
-            t = _runner_thread.get("t")
-            if t is not None and t.is_alive():
-                return {"ok": True, "already_running": True, "status": _runner_status()}
-        _runner_stop.set()
-        old = _runner_thread.get("t")
-        if old is not None and old.is_alive():
-            old.join(timeout=2.0)
-        with _runner_lock:
-            _runner_stop.clear()
-            runner_state.update({"running": True, "started_ts": time.time(), "errors": [], "symbols": list(getattr(cfg,'symbols',[])),
-                                 "data_status": {}})
-            t = threading.Thread(target=_runner_loop, daemon=True, name="fta-runner")
-            _runner_thread["t"] = t
-            t.start()
-        return {"ok": True, "started": True, "status": _runner_status()}
-
-    @api.post("/api/runner/stop")
-    async def runner_stop():
-        _runner_stop.set()
-        t = _runner_thread.get("t")
-        if t is not None and t.is_alive():
-            await asyncio.to_thread(t.join, 3.0)
-        with _runner_lock:
-            runner_state["running"] = False
-        status = _runner_status()
-        return {"ok": True, "status": status,
-                "note": "runner stopped" if not status["thread_alive"] else "stop requested; worker still finishing"}
-
-    def _skills_app_registry():
-        if app is not None and getattr(app, "registry", None) is not None:
-            return app.registry
-        return registry
-
-    # ---------- Inputs page (human-operator config channel; agent can never edit config) ----------
-    def _apply_inputs(values: dict):
-        """Validate + apply a submitted form onto a NEW frozen Config; persist; sync live app.
-
-        Returns (ok, problems, applied_cfg). NOTHING is applied unless every check passes.
-        """
-        nonlocal cfg
-        from fta.inputs_spec import apply_overrides, sync_app, extract_credentials
-        creds = extract_credentials(cfg, values)
-        new_cfg, problems = apply_overrides(cfg, values)
-        if new_cfg is None:
-            return False, problems, None                 # nothing applied/persisted on invalid input
-        # credentials are write-only: local secrets JSON, never fta_config.json / responses
-        if creds:
-            try:
-                from fta.secrets import save_secrets, secrets_path
-                save_secrets(creds, secrets_path())
-            except OSError as e:
-                problems.append(f"could not persist credentials: {e}")
-                return False, problems, None
-        # persist (human-set, re-validated; agent has no write path here)
-        try:
-            new_cfg.save(config_path)
-        except OSError as e:
-            problems.append(f"could not persist config to {config_path}: {e}")
-            return False, problems, None
-        cfg = new_cfg
-        sync_app(app, new_cfg)                          # also refreshes broker keys for the new mode
-        return not problems, problems, new_cfg
-
-    @api.get("/api/inputs")
-    def inputs_schema_endpoint():
-        from fta.inputs_spec import inputs_schema, public_view, READ_ONLY_FIELDS
-        return {
-            "sections": inputs_schema(cfg),
-            "config": public_view(cfg),
-            "read_only_fields": sorted(READ_ONLY_FIELDS),
-            "config_path": config_path,
-            "agent_enabled": bool(cfg.agent_enabled),
-            "note": "Set everything BEFORE starting the agent. Validated config is applied + persisted; "
-                    "nothing applies unless all checks pass. Fixed safety is read-only. "
-                    "API keys are env vars, never config.",
-        }
-
-    @api.post("/api/inputs")
-    async def apply_inputs(payload: Optional[dict] = None):
-        """Apply submitted values -> new validated Config (+persist). Body: {\"values\": {...}} or raw map."""
-        from fta.inputs_spec import public_view
-        payload = payload or {}
-        values = payload.get("values", payload) if isinstance(payload, dict) else payload
-        ok, problems, applied = await asyncio.to_thread(_apply_inputs, values)
-        return {"ok": ok, "problems": problems, "config": public_view(cfg), "applied": public_view(applied) if applied else None}
-
-    @api.post("/api/inputs/start")
-    async def apply_inputs_and_start(payload: Optional[dict] = None):
-        """Apply + validate + persist config, then run agent startup checks. Agent cannot start on problems."""
-        payload = payload or {}
-        values = payload.get("values", payload) if isinstance(payload, dict) else payload
-        ok, problems, applied = await asyncio.to_thread(_apply_inputs, values)
-        result = {"ok": ok, "applied": bool(applied), "problems": list(problems),
-                  "started": False, "config_path": config_path}
-        if not ok:
-            result["note"] = ("agent NOT started. See problems. "
-                              "Configuration is applied only when every check passes.")
-            return result
-        # agent hard lines re-checked at startup; never weakened by this page
-        if app is None:
-            result["note"] = ("configuration saved; no Application/broker wired in this GUI instance, "
-                              "so the agent runtime itself is not started here. "
-                              "Start it with fta.startup + fta Runner on a connected broker.")
-            result["started"] = False
-            result["ok"] = True
-            return result
-        try:
-            checks = await asyncio.to_thread(app.startup_checks)  # reconcile + safety verification BEFORE any action
-        except Exception as e:                 # noqa: BLE001
-            result["ok"] = False
-            result["note"] = f"startup checks raised: {e}"
-            return result
-        result["startup"] = checks
-        started = bool(checks.get("ok")) and not problems
-        result["started"] = started
-        result["ok"] = started
-        result["note"] = ("agent started (startup checks passed); risk manager has final veto; "
-                          "exchange-side stops on every entry." if started else
-                          "startup checks failed; agent NOT started. See problems/reconciliation.")
-        if not started:
-            result["problems"] = list(problems) + list(checks.get("problems", [])) + list(checks.get("reconciliation_issues", []))
-        return result
-
-    # ---------- pages ----------
     def _html(name: str, fallback: str) -> str:
         # read fresh so UI fixes do not require restarting the GUI process
         try:
@@ -683,25 +536,255 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
         except OSError:
             return fallback
 
-    @api.get("/", response_class=HTMLResponse)
-    def index():
-        return _html("dashboard.html", INDEX_HTML)
+    def _register_runner_endpoints() -> None:
+        @api.get("/api/runner/status")
+        def runner_status():
+            return _runner_status()
 
-    @api.get("/inputs", response_class=HTMLResponse)
-    def inputs_page():
-        return _html("inputs.html", INPUTS_HTML)
+        @api.post("/api/environment")
+        async def set_environment(payload: Optional[dict] = None):
+            """Dashboard environment switch: testnet ON/OFF (endpoint + credentials + config)."""
+            nonlocal cfg
+            from fta.inputs_spec import apply_overrides, sync_app
+            body = payload or {}
+            val = body.get("testnet", body.get("mode"))
+            if isinstance(val, str):
+                v = val.strip().lower()
+                if v in ("live", "off", "false", "0", "no"):
+                    val = False
+                elif v in ("testnet", "on", "true", "1", "yes"):
+                    val = True
+            if not isinstance(val, bool):
+                return {"ok": False, "reason": "testnet must be a boolean"}
+            new_cfg, problems = apply_overrides(cfg, {"testnet": val})
+            if new_cfg is None:
+                return {"ok": False, "problems": problems}
+            try:
+                await asyncio.to_thread(new_cfg.save, config_path)
+            except OSError as e:                            # noqa: BLE001
+                return {"ok": False, "problems": [f"could not persist config: {e}"]}
+            cfg = new_cfg
+            await asyncio.to_thread(sync_app, app, new_cfg)  # endpoint, credentials, leverage/margin (network)
+            return {"ok": True, "testnet": cfg.testnet,
+                    "mode": "LIVE" if not cfg.testnet else "TESTNET",
+                    "note": "Endpoint and credentials switched; market data store is shared."}
 
-    # ---------- Secrets: WRITE-ONLY, separate file, never in Config/fta_config.json, never returned ----------
+        @api.get("/api/environment")
+        async def get_environment(testnet: Optional[bool] = None):
+            """Same switch via GET for quick verification: /api/environment?testnet=false."""
+            if testnet is None:
+                return {"ok": True, "testnet": cfg.testnet, "mode": "LIVE" if not cfg.testnet else "TESTNET"}
+            return await set_environment({"testnet": testnet})
+
+        @api.post("/api/paper_trading")
+        async def set_paper_trading(payload: Optional[dict] = None):
+            """Dashboard toggle: virtual fills on live data (no real Binance orders)."""
+            nonlocal cfg
+            from fta.inputs_spec import apply_overrides, sync_app
+            body = payload or {}
+            val = body.get("paper_trading", body.get("paper"))
+            if isinstance(val, str):
+                v = val.strip().lower()
+                if v in ("true", "1", "yes", "on"):
+                    val = True
+                elif v in ("false", "0", "no", "off"):
+                    val = False
+            if not isinstance(val, bool):
+                return {"ok": False, "reason": "paper_trading must be a boolean"}
+            new_cfg, problems = apply_overrides(cfg, {"paper_trading": val})
+            if new_cfg is None:
+                return {"ok": False, "problems": problems}
+            try:
+                await asyncio.to_thread(new_cfg.save, config_path)
+            except OSError as e:                            # noqa: BLE001
+                return {"ok": False, "problems": [f"could not persist config: {e}"]}
+            cfg = new_cfg
+            await asyncio.to_thread(_rebuild_broker, new_cfg)
+            await asyncio.to_thread(sync_app, app, new_cfg)
+            return {"ok": True, "paper_trading": cfg.paper_trading,
+                    "note": "Virtual fills only; no signed orders are sent to Binance."}
+
+        @api.get("/api/paper_trading")
+        def get_paper_trading():
+            return {"ok": True, "paper_trading": bool(cfg.paper_trading)}
+
+        @api.post("/api/runner/start")
+        async def runner_start():
+            if app is None:
+                return {"ok": False, "reason": "no_app", "note": "Start GUI with --online and a wired broker/app."}
+            try:
+                startup = await asyncio.to_thread(app.startup_checks)
+            except Exception as e:  # noqa: BLE001
+                return {"ok": False, "reason": "startup_check_error", "note": str(e), "started": False}
+            if not startup.get("ok"):
+                return {"ok": False, "reason": "startup_failed", "started": False,
+                        "startup": startup,
+                        "problems": list(startup.get("problems", [])) +
+                                    list(startup.get("reconciliation_issues", [])),
+                        "note": "Runner not started; startup checks failed."}
+            with _runner_lock:
+                t = _runner_thread.get("t")
+                if t is not None and t.is_alive():
+                    return {"ok": True, "already_running": True, "status": _runner_status()}
+            _runner_stop.set()
+            old = _runner_thread.get("t")
+            if old is not None and old.is_alive():
+                old.join(timeout=2.0)
+            with _runner_lock:
+                _runner_stop.clear()
+                runner_state.update({"running": True, "started_ts": time.time(), "errors": [], "symbols": list(getattr(cfg, 'symbols', [])),
+                                     "data_status": {}})
+                t = threading.Thread(target=_runner_loop, daemon=True, name="fta-runner")
+                _runner_thread["t"] = t
+                t.start()
+            return {"ok": True, "started": True, "status": _runner_status()}
+
+        @api.post("/api/runner/stop")
+        async def runner_stop():
+            _runner_stop.set()
+            t = _runner_thread.get("t")
+            if t is not None and t.is_alive():
+                await asyncio.to_thread(t.join, 3.0)
+            with _runner_lock:
+                runner_state["running"] = False
+            status = _runner_status()
+            return {"ok": True, "status": status,
+                    "note": "runner stopped" if not status["thread_alive"] else "stop requested; worker still finishing"}
+
+    def _register_inputs_endpoints() -> None:
+        @api.get("/api/inputs")
+        def inputs_schema_endpoint():
+            from fta.inputs_spec import inputs_schema, public_view, READ_ONLY_FIELDS
+            return {
+                "sections": inputs_schema(cfg),
+                "config": public_view(cfg),
+                "read_only_fields": sorted(READ_ONLY_FIELDS),
+                "config_path": config_path,
+                "agent_enabled": bool(cfg.agent_enabled),
+                "note": "Set everything BEFORE starting the agent. Validated config is applied + persisted; "
+                        "nothing applies unless all checks pass. Fixed safety is read-only. "
+                        "API keys are env vars, never config.",
+            }
+
+        @api.post("/api/inputs")
+        async def apply_inputs(payload: Optional[dict] = None):
+            """Apply submitted values -> new validated Config (+persist). Body: {"values": {...}} or raw map."""
+            from fta.inputs_spec import public_view
+            payload = payload or {}
+            values = payload.get("values", payload) if isinstance(payload, dict) else payload
+            ok, problems, applied = await asyncio.to_thread(_apply_inputs, values)
+            return {"ok": ok, "problems": problems, "config": public_view(cfg), "applied": public_view(applied) if applied else None}
+
+        @api.post("/api/inputs/start")
+        async def apply_inputs_and_start(payload: Optional[dict] = None):
+            """Apply + validate + persist config, then run agent startup checks. Agent cannot start on problems."""
+            payload = payload or {}
+            values = payload.get("values", payload) if isinstance(payload, dict) else payload
+            ok, problems, applied = await asyncio.to_thread(_apply_inputs, values)
+            result = {"ok": ok, "applied": bool(applied), "problems": list(problems),
+                      "started": False, "config_path": config_path}
+            if not ok:
+                result["note"] = ("agent NOT started. See problems. "
+                                  "Configuration is applied only when every check passes.")
+                return result
+            # agent hard lines re-checked at startup; never weakened by this page
+            if app is None:
+                result["note"] = ("configuration saved; no Application/broker wired in this GUI instance, "
+                                  "so the agent runtime itself is not started here. "
+                                  "Start it with fta.startup + fta Runner on a connected broker.")
+                result["started"] = False
+                result["ok"] = True
+                return result
+            try:
+                checks = await asyncio.to_thread(app.startup_checks)  # reconcile + safety verification BEFORE any action
+            except Exception as e:                 # noqa: BLE001
+                result["ok"] = False
+                result["note"] = f"startup checks raised: {e}"
+                return result
+            result["startup"] = checks
+            started = bool(checks.get("ok")) and not problems
+            result["started"] = started
+            result["ok"] = started
+            result["note"] = ("agent started (startup checks passed); risk manager has final veto; "
+                              "exchange-side stops on every entry." if started else
+                              "startup checks failed; agent NOT started. See problems/reconciliation.")
+            if not started:
+                result["problems"] = list(problems) + list(checks.get("problems", [])) + list(checks.get("reconciliation_issues", []))
+            return result
+
+        @api.get("/", response_class=HTMLResponse)
+        def index():
+            return _html("dashboard.html", INDEX_HTML)
+
+        @api.get("/inputs", response_class=HTMLResponse)
+        def inputs_page():
+            return _html("inputs.html", INPUTS_HTML)
+
+    def _register_secrets_endpoints() -> None:
+        @api.post("/api/secrets")
+        def set_secrets(payload: Optional[dict] = None):
+            """Save Binance keys for testnet AND/OR live to a LOCAL gitignored file (chmod 600).
+
+            Separate from `fta_config.json` / `Config`. Never returned, logged, or sent to the
+            agent. Accepts `binance_testnet_api_key/_secret`, `binance_live_api_key/_secret`,
+            and the legacy `binance_api_key/_secret` fallback pair.
+            """
+            from fta.secrets import save_secrets, status, secrets_path
+            payload = payload or {}
+            values = {}
+            for k, v in payload.items():
+                canon = _secret_alias_map().get(k)
+                if canon and isinstance(v, str) and v.strip():
+                    values[canon] = v
+            if not values:
+                return {"ok": False, "problems": ["no recognized secret keys provided"],
+                        "status": status(key_env=cfg.api_key_env, sec_env=cfg.api_secret_env,
+                                         testnet=cfg.testnet)}
+            stored = save_secrets(values, secrets_path())
+            _refresh_broker_credentials()
+            return {"ok": True, "stored": stored, "path": secrets_path(),
+                    "note": "saved locally, gitignored, chmod 600; testnet and live keys are stored "
+                            "separately; never returned/logged/sent to agent; not in fta_config.json.",
+                    "status": status(key_env=cfg.api_key_env, sec_env=cfg.api_secret_env,
+                                     testnet=cfg.testnet)}
+
+        @api.get("/api/secrets/status")
+        def secrets_status():
+            """Presence ONLY — never reveal key material."""
+            from fta.secrets import status
+            return status(key_env=cfg.api_key_env, sec_env=cfg.api_secret_env, testnet=cfg.testnet)
+
+        @api.post("/api/secrets/clear")
+        def clear_secrets(payload: Optional[dict] = None):
+            from fta.secrets import clear_secret, SECRET_KEYS, MODE_SECRETS
+            key = (payload or {}).get("key")
+            canon = _secret_alias_map().get(key, key)
+            if canon is not None and canon not in SECRET_KEYS:
+                return {"ok": False, "reason": "unknown_key"}
+            remaining = clear_secret(canon)
+            if canon is None:                                   # clear all
+                for mode_pair in MODE_SECRETS.values():
+                    for env_name in mode_pair:
+                        os.environ.pop(env_name, None)
+                os.environ.pop(cfg.api_key_env, None)
+                os.environ.pop(cfg.api_secret_env, None)
+            elif canon in ("BINANCE_API_KEY", "BINANCE_API_SECRET"):
+                env_names = (cfg.api_key_env,) if canon == "BINANCE_API_KEY" else (cfg.api_secret_env,)
+                for env_name in env_names:
+                    os.environ.pop(env_name, None)
+            else:
+                os.environ.pop(canon, None)
+            _refresh_broker_credentials()
+            return {"ok": True, "remaining": remaining}
+
     def _secret_alias_map():
         from fta.secrets import MODE_SECRETS, SECRET_KEYS
         m = {"binance_api_key": "BINANCE_API_KEY", "BINANCE_API_KEY": "BINANCE_API_KEY",
              "binance_api_secret": "BINANCE_API_SECRET", "BINANCE_API_SECRET": "BINANCE_API_SECRET",
              "api_key": "BINANCE_API_KEY", "api_secret": "BINANCE_API_SECRET"}
         for mode, (key_name, sec_name) in MODE_SECRETS.items():
-            pairs = ((key_name, (f"binance_{mode}_api_key", f"{mode}_api_key",
-                                 key_name.lower(), key_name)),
-                     (sec_name, (f"binance_{mode}_api_secret", f"{mode}_api_secret",
-                                 sec_name.lower(), sec_name)))
+            pairs = ((key_name, (f"binance_{mode}_api_key", f"{mode}_api_key", key_name.lower(), key_name)),
+                     (sec_name, (f"binance_{mode}_api_secret", f"{mode}_api_secret", sec_name.lower(), sec_name)))
             for canon, aliases in pairs:
                 for alias in aliases:
                     m[alias] = canon
@@ -715,299 +798,223 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
         if callable(refresher):
             refresher()
 
-    @api.post("/api/secrets")
-    def set_secrets(payload: Optional[dict] = None):
-        """Save Binance keys for testnet AND/OR live to a LOCAL gitignored file (chmod 600).
+    def _register_display_endpoints() -> None:
+        @api.get("/health")
+        def health():
+            return {"ok": True, "connected": app is not None, "mode": "LIVE" if not cfg.testnet else "TESTNET",
+                    "paper_trading": bool(cfg.paper_trading)}
 
-        Separate from `fta_config.json` / `Config`. Never returned, logged, or sent to the
-        agent. Accepts `binance_testnet_api_key/_secret`, `binance_live_api_key/_secret`,
-        and the legacy `binance_api_key/_secret` fallback pair.
-        """
-        from fta.secrets import save_secrets, status, secrets_path
-        payload = payload or {}
-        values = {}
-        for k, v in payload.items():
-            canon = _secret_alias_map().get(k)
-            if canon and isinstance(v, str) and v.strip():
-                values[canon] = v
-        if not values:
-            return {"ok": False, "problems": ["no recognized secret keys provided"],
-                    "status": status(key_env=cfg.api_key_env, sec_env=cfg.api_secret_env,
-                                     testnet=cfg.testnet)}
-        stored = save_secrets(values, secrets_path())
-        _refresh_broker_credentials()
-        return {"ok": True, "stored": stored, "path": secrets_path(),
-                "note": "saved locally, gitignored, chmod 600; testnet and live keys are stored "
-                        "separately; never returned/logged/sent to agent; not in fta_config.json.",
-                "status": status(key_env=cfg.api_key_env, sec_env=cfg.api_secret_env,
-                                 testnet=cfg.testnet)}
+        @api.get("/api/status")
+        def status():
+            probs = validate_inputs(cfg)
+            s = app.risk.state if app is not None else None
+            return {"account": {"leverage": cfg.leverage, "margin_mode": cfg.margin_mode},
+                    "fixed_safety": {"position_mode": "one_way",
+                                     "testnet_default": True, "reject_not_clamp": True, "fta_prefix_own_orders_only": True,
+                                     "every_entry_has_exchange_side_mark_price_reduce_only_stop": True,
+                                     "daily_loss_limit_pct": cfg.daily_loss_limit_pct, "kill_switch": "available"},
+                    "config": _jsonable(dataclasses.asdict(cfg)), "stoploss_preview": dataclasses.asdict(stoploss_preview(cfg)),
+                    "validation_problems": probs, "api_key_safety": api_key_safety(cfg),
+                    "note": "Offline-capable. No network/keys unless an Application/broker was provided.",
+                    "live": (not cfg.testnet),
+                    "mode": "LIVE" if not cfg.testnet else "TESTNET",
+                    "paper_trading": bool(cfg.paper_trading),
+                    "connected": app is not None,
+                    "pipeline": {"data": "on", "situation": "on", "skill": "on", "rules": "on",
+                                 "agent": "idle", "risk": "on", "exec": "on", "monitor": "on"},
+                    "kill_switch": bool(s.kill_switch) if s else False,
+                    "risk": {"margin": 0.0, "marginMax": cfg.max_margin_fraction * cfg.total_capital,
+                             "streak": s.consecutive_losses if s else 0,
+                             "audit": "all protected" if app is not None else "n/a", "auditAge": 0},
+                    "stats": {"trades": mem.trade_count(), "win": 0.0},
+                    "capital": cfg.total_capital, "daily_loss_limit": cfg.daily_loss_limit_pct * cfg.total_capital,
+                    "max_positions": cfg.max_positions,
+                    "margin_fraction": cfg.max_margin_fraction}
 
-    @api.get("/api/secrets/status")
-    def secrets_status():
-        """Presence ONLY — never reveal key material."""
-        from fta.secrets import status
-        return status(key_env=cfg.api_key_env, sec_env=cfg.api_secret_env, testnet=cfg.testnet)
+        @api.get("/api/config")
+        def config():
+            return _jsonable(dataclasses.asdict(cfg))
 
-    @api.post("/api/secrets/clear")
-    def clear_secrets(payload: Optional[dict] = None):
-        from fta.secrets import clear_secret, SECRET_KEYS, MODE_SECRETS
-        key = (payload or {}).get("key")
-        canon = _secret_alias_map().get(key, key)
-        if canon is not None and canon not in SECRET_KEYS:
-            return {"ok": False, "reason": "unknown_key"}
-        remaining = clear_secret(canon)
-        if canon is None:                                   # clear all
-            for mode_pair in MODE_SECRETS.values():
-                for env_name in mode_pair:
-                    os.environ.pop(env_name, None)
-            os.environ.pop(cfg.api_key_env, None)
-            os.environ.pop(cfg.api_secret_env, None)
-        elif canon in ("BINANCE_API_KEY", "BINANCE_API_SECRET"):
-            env_names = (cfg.api_key_env,) if canon == "BINANCE_API_KEY" else (cfg.api_secret_env,)
-            for env_name in env_names:
-                os.environ.pop(env_name, None)
-        else:
-            os.environ.pop(canon, None)
-        _refresh_broker_credentials()
-        return {"ok": True, "remaining": remaining}
+        @api.get("/api/stoploss")
+        def stoploss():
+            return dataclasses.asdict(stoploss_preview(cfg))
 
-    # ---------- display ----------
-    @api.get("/health")
-    def health():
-        return {"ok": True, "connected": app is not None, "mode": "LIVE" if not cfg.testnet else "TESTNET",
-                "paper_trading": bool(cfg.paper_trading)}
+        @api.get("/api/validate")
+        def validate():
+            problems = validate_inputs(cfg)
+            try:
+                cfg.validate_consistency()
+            except Exception as e:                                # noqa: BLE001
+                problems.append(str(e))
+            return {"ok": not problems, "problems": problems}
 
-    @api.get("/api/status")
-    def status():
-        probs = validate_inputs(cfg)
-        s = app.risk.state if app is not None else None
-        return {"account": {"leverage": cfg.leverage, "margin_mode": cfg.margin_mode},
-                "fixed_safety": {"position_mode": "one_way",
-                                 "testnet_default": True, "reject_not_clamp": True, "fta_prefix_own_orders_only": True,
-                                 "every_entry_has_exchange_side_mark_price_reduce_only_stop": True,
-                                 "daily_loss_limit_pct": cfg.daily_loss_limit_pct, "kill_switch": "available"},
-                "config": _jsonable(dataclasses.asdict(cfg)), "stoploss_preview": dataclasses.asdict(stoploss_preview(cfg)),
-                "validation_problems": probs, "api_key_safety": api_key_safety(cfg),
-                "note": "Offline-capable. No network/keys unless an Application/broker was provided.",
-                "live": (not cfg.testnet),
-                "mode": "LIVE" if not cfg.testnet else "TESTNET",
-                "paper_trading": bool(cfg.paper_trading),
-                "connected": app is not None,
-                "pipeline": {"data": "on", "situation": "on", "skill": "on", "rules": "on",
-                             "agent": "idle", "risk": "on", "exec": "on", "monitor": "on"},
-                "kill_switch": bool(s.kill_switch) if s else False,
-                "risk": {"margin": 0.0, "marginMax": cfg.max_margin_fraction * cfg.total_capital,
-                         "streak": s.consecutive_losses if s else 0,
-                         "audit": "all protected" if app is not None else "n/a", "auditAge": 0},
-                "stats": {"trades": mem.trade_count(), "win": 0.0},
-                "capital": cfg.total_capital, "daily_loss_limit": cfg.daily_loss_limit_pct * cfg.total_capital,
-                "max_positions": cfg.max_positions,
-                "margin_fraction": cfg.max_margin_fraction}
+        @api.get("/api/positions")
+        def positions():
+            if app is None:
+                return []
+            return app.risk.state.positions
 
-    @api.get("/api/config")
-    def config():
-        return _jsonable(dataclasses.asdict(cfg))
+        @api.get("/api/pnl")
+        def pnl():
+            if app is None:
+                return {"realized_pnl_today": 0.0, "open_positions": 0, "kill_switch": False, "note": "offline; no app"}
+            s = app.risk.state
+            return {"realized_pnl_today": s.realized_pnl_today, "open_positions": len(s.positions),
+                    "kill_switch": s.kill_switch, "consecutive_losses": s.consecutive_losses}
 
-    @api.get("/api/stoploss")
-    def stoploss():
-        return dataclasses.asdict(stoploss_preview(cfg))
+        @api.get("/api/pnl_day")
+        def pnl_day(assumed_change_pct: float = 0.004):
+            """P&L of running trades in a day + ASSUMED estimated change `assumed_change_pct` (default 0.4%%) per trade."""
+            from fta.pnl import day_pnl
+            if app is None:
+                return day_pnl([], 0.0, total_capital=cfg.total_capital, assumed_change_pct=assumed_change_pct).to_dict()
+            st = app.risk.state
+            pos = list(st.positions.values()) if isinstance(st.positions, dict) else list(st.positions)
+            return day_pnl(pos, st.realized_pnl_today, total_capital=app.cfg.total_capital, assumed_change_pct=assumed_change_pct).to_dict()
 
-    @api.get("/api/validate")
-    def validate():
-        problems = validate_inputs(cfg)
-        try:
-            cfg.validate_consistency()
-        except Exception as e:                                # noqa: BLE001
-            problems.append(str(e))
-        return {"ok": not problems, "problems": problems}
+        @api.get("/api/cost")
+        def cost():
+            spent = app.budget.spent_today_usd if app is not None else 0.0
+            realized = app.risk.state.realized_pnl_today if app is not None else 0.0
+            panel = cost_vs_pnl_panel(spent, realized)
+            panel["spent_usd"] = panel["llm_spend_usd"]; panel["pnl"] = panel["realized_net_pnl_usd"]
+            panel["spent"] = spent; panel["realized_net_pnl_usd"] = panel["pnl"]
+            return panel
 
-    @api.get("/api/positions")
-    def positions():
-        if app is None:
-            return []
-        return app.risk.state.positions
+        @api.get("/api/skills")
+        def skills():
+            reg = _skills_app_registry()
+            out = []
+            for sk in reg.active_skills():
+                for v in reg.versions(sk.id):
+                    s = reg.get(sk.id, v)
+                    out.append({"id": s.id, "version": s.version, "status": s.status, "parent": s.parent_version,
+                                "author": s.author, "timeframe": s.timeframe, "metrics": dataclasses.asdict(s.metrics),
+                                "n_trades": s.metrics.trades, "exp": s.metrics.expectancy_after_costs,
+                                "content_hash": s.content_hash})
+            return out
 
-    @api.get("/api/pnl")
-    def pnl():
-        if app is None:
-            return {"realized_pnl_today": 0.0, "open_positions": 0, "kill_switch": False, "note": "offline; no app"}
-        s = app.risk.state
-        return {"realized_pnl_today": s.realized_pnl_today, "open_positions": len(s.positions),
-                "kill_switch": s.kill_switch, "consecutive_losses": s.consecutive_losses}
+        @api.get("/api/memory")
+        def memory():
+            return {"trade_count": mem.trade_count(), "open_trades": mem.open_trades(),
+                    "open_own_symbols": mem.open_own_symbols(),
+                    "cost_vs_pnl": cost_vs_pnl_panel(mem.total_llm_cost_today(0.0), mem.realized_pnl_since(0.0))}
 
-    @api.get("/api/pnl_day")
-    def pnl_day(assumed_change_pct: float = 0.004):
-        """P&L of running trades in a day + ASSUMED estimated change `assumed_change_pct` (default 0.4%%) per trade."""
-        from fta.pnl import day_pnl
-        if app is None:
-            return day_pnl([], 0.0, total_capital=cfg.total_capital, assumed_change_pct=assumed_change_pct).to_dict()
-        st = app.risk.state
-        pos = list(st.positions.values()) if isinstance(st.positions, dict) else list(st.positions)
-        return day_pnl(pos, st.realized_pnl_today, total_capital=app.cfg.total_capital, assumed_change_pct=assumed_change_pct).to_dict()
+        @api.get("/api/equity")
+        def equity():
+            """Cumulative realised-after-costs equity curve [[ts_ms, cum],...]; offline -> []"""
+            if app is None:
+                return []
+            pts = []; cum = 0.0
+            # memory trades if available
+            try:
+                trades = mem.trades_since(0.0)
+            except Exception:                                       # noqa: BLE001
+                trades = []
+            for t in sorted(trades, key=lambda r: (r.get("ts_close") or 0)):
+                cum += (t.get("pnl_usd") or 0.0)
+                pts.append([int((t.get("ts_close") or 0) * 1000), round(cum, 4)])
+            return pts
 
-    @api.get("/api/cost")
-    def cost():
-        spent = app.budget.spent_today_usd if app is not None else 0.0
-        realized = app.risk.state.realized_pnl_today if app is not None else 0.0
-        panel = cost_vs_pnl_panel(spent, realized)
-        panel["spent_usd"] = panel["llm_spend_usd"]; panel["pnl"] = panel["realized_net_pnl_usd"]
-        panel["spent"] = spent; panel["realized_net_pnl_usd"] = panel["realized_net_pnl_usd"]
-        return panel
+        @api.get("/api/decisions")
+        def decisions():
+            """Recent agent/risk events for the feed; offline -> []"""
+            if app is None and mem is None:
+                return []
+            try:
+                vs = mem.vetoes_since(0.0)
+            except Exception:                                       # noqa: BLE001
+                vs = []
+            out = [{"t": int((v.get("ts") or 0) * 1000), "kind": "veto", "text": v.get("reason") or "", "skill": ""} for v in vs]
+            out.extend({"t": int((a.get("t") or 0)), "kind": a.get("kind", ""), "text": a.get("message", ""), "skill": ""} for a in alerts)
+            return out[-60:]
 
-    @api.get("/api/skills")
-    def skills():
-        reg = _skills_app_registry()
-        out = []
-        for sk in reg.active_skills():
-            for v in reg.versions(sk.id):
-                s = reg.get(sk.id, v)
-                out.append({"id": s.id, "version": s.version, "status": s.status, "parent": s.parent_version,
-                            "author": s.author, "timeframe": s.timeframe, "metrics": dataclasses.asdict(s.metrics),
-                            "n_trades": s.metrics.trades, "exp": s.metrics.expectancy_after_costs,
-                            "content_hash": s.content_hash})
-        return out
+        @api.get("/api/status_full")
+        def status_full():
+            """Dashboard status: live + pipeline + risk + stats + capital + daily limit + max positions + fixed safety."""
+            s = app.risk.state if app is not None else None
+            npos = len(s.positions) if s else 0
+            return {"live": (not cfg.testnet), "mode": "LIVE" if not cfg.testnet else "TESTNET",
+                    "paper_trading": bool(cfg.paper_trading),
+                    "connected": app is not None,
+                    "note": "connected" if app is not None else "offline; no app",
+                    "kill_switch": bool(s.kill_switch) if s else False,
+                    "pipeline": {"data": "on", "situation": "on", "skill": "on", "rules": "on",
+                                 "agent": "idle", "risk": "on", "exec": "on", "monitor": "on"},
+                    "risk": {"margin": s.realized_pnl_today if s else 0.0, "marginMax": cfg.max_margin_fraction * cfg.total_capital,
+                             "streak": s.consecutive_losses if s else 0,
+                             "audit": "all protected" if app is not None else "n/a", "auditAge": 0},
+                    "stats": {"trades": mem.trade_count() if mem is not None else 0, "win": 0.0},
+                    "capital": cfg.total_capital, "daily_loss_limit": cfg.daily_loss_limit_pct * cfg.total_capital,
+                    "max_positions": cfg.max_positions, "open_positions": npos,
+                    "account": {"leverage": cfg.leverage, "margin_mode": cfg.margin_mode},
+                    "fixed_safety": {"position_mode": "one_way",
+                                     "testnet_default": True, "fta_prefix_own_orders_only": True}}
 
-    @api.get("/api/memory")
-    def memory():
-        return {"trade_count": mem.trade_count(), "open_trades": mem.open_trades(),
-                "open_own_symbols": mem.open_own_symbols(),
-                "cost_vs_pnl": cost_vs_pnl_panel(mem.total_llm_cost_today(0.0), mem.realized_pnl_since(0.0))}
+        @api.get("/api/alerts")
+        def get_alerts():
+            return alerts
 
-    @api.get("/api/equity")
-    def equity():
-        """Cumulative realised-after-costs equity curve [[ts_ms, cum],...]; offline -> []"""
-        if app is None:
-            return []
-        pts = []; cum = 0.0
-        # memory trades if available
-        try:
-            trades = mem.trades_since(0.0)
-        except Exception:                                       # noqa: BLE001
-            trades = []
-        for t in sorted(trades, key=lambda r: (r.get("ts_close") or 0)):
-            cum += (t.get("pnl_usd") or 0.0)
-            pts.append([int((t.get("ts_close") or 0) * 1000), round(cum, 4)])
-        return pts
+    def _register_manage_endpoints() -> None:
+        @api.post("/api/kill_switch")
+        async def kill():
+            if app is not None:
+                await asyncio.to_thread(app.kill_switch)
+            if kill_cb:
+                kill_cb()
+            alerts.append({"kind": "kill_switch", "message": "kill switch activated"})
+            return {"ok": True, "kill_switch": True, "note": "CANCEL ALL OWN + FLATTEN + halt; loud"}
 
-    @api.get("/api/decisions")
-    def decisions():
-        """Recent agent/risk events for the feed; offline -> []"""
-        if app is None and mem is None:
-            return []
-        try:
-            vs = mem.vetoes_since(0.0)
-        except Exception:                                       # noqa: BLE001
-            vs = []
-        out = [{"t": int((v.get("ts") or 0) * 1000), "kind": "veto", "text": v.get("reason") or "", "skill": ""} for v in vs]
-        out.extend({"t": int((a.get("t") or 0)), "kind": a.get("kind", ""), "text": a.get("message", ""), "skill": ""} for a in alerts)
-        return out[-60:]
+        @api.post("/api/kill_switch/reset")
+        def kill_reset():
+            if app is not None:
+                app.risk.state.kill_switch = False
+                app.risk.state.halted = False
+            alerts.append({"kind": "kill_switch_reset", "message": "kill switch reset by human"})
+            return {"ok": True, "kill_switch": False, "halted": False, "note": "Runtime kill/halt cleared. Daily loss/cooldown counters were not reset."}
 
-    @api.get("/api/status_full")
-    def status_full():
-        """Dashboard status: live + pipeline + risk + stats + capital + daily limit + max positions + fixed safety."""
-        s = app.risk.state if app is not None else None
-        npos = len(s.positions) if s else 0
-        return {"live": (not cfg.testnet), "mode": "LIVE" if not cfg.testnet else "TESTNET",
-                "paper_trading": bool(cfg.paper_trading),
-                "connected": app is not None,
-                "note": "connected" if app is not None else "offline; no app",
-                "kill_switch": bool(s.kill_switch) if s else False,
-                "pipeline": {"data": "on", "situation": "on", "skill": "on", "rules": "on",
-                             "agent": "idle", "risk": "on", "exec": "on", "monitor": "on"},
-                "risk": {"margin": s.realized_pnl_today if s else 0.0, "marginMax": cfg.max_margin_fraction * cfg.total_capital,
-                         "streak": s.consecutive_losses if s else 0,
-                         "audit": "all protected" if app is not None else "n/a", "auditAge": 0},
-                "stats": {"trades": mem.trade_count() if mem is not None else 0, "win": 0.0},
-                "capital": cfg.total_capital, "daily_loss_limit": cfg.daily_loss_limit_pct * cfg.total_capital,
-                "max_positions": cfg.max_positions, "open_positions": npos,
-                "account": {"leverage": cfg.leverage, "margin_mode": cfg.margin_mode},
-                "fixed_safety": {"position_mode": "one_way",
-                                 "testnet_default": True, "fta_prefix_own_orders_only": True}}
+        @api.post("/api/reconcile")
+        async def reconcile():
+            if app is None:
+                return {"ok": False, "note": "no app/broker; offline"}
+            return await asyncio.to_thread(app.startup_checks)
 
-    @api.get("/api/alerts")
-    def get_alerts():
-        return alerts
+        @api.get("/api/startup")
+        async def startup():
+            if app is None:
+                return {"ok": False, "note": "no app/broker; offline"}
+            return await asyncio.to_thread(app.startup_checks)
 
-    # ---------- manage (safe actions only; cannot weaken risk) ----------
-    @api.post("/api/kill_switch")
-    async def kill():
-        if app is not None:
-            await asyncio.to_thread(app.kill_switch)
-        if kill_cb:
-            kill_cb()
-        alerts.append({"kind": "kill_switch", "message": "kill switch activated"})
-        return {"ok": True, "kill_switch": True, "note": "CANCEL ALL OWN + FLATTEN + halt; loud"}
+        @api.post("/api/skills/{skill_id}/promote")
+        def promote(skill_id: str, version: int, human_confirmed: bool = True):
+            reg = _skills_app_registry()
+            try:
+                reg.promote(skill_id, version)                    # code gates; human confirm
+            except Exception as e:                                # noqa: BLE001
+                return {"ok": False, "error": str(e)}
+            if promote_cb:
+                promote_cb(skill_id, version, human_confirmed)
+            return {"ok": True, "note": "promotion routed through review gates"}
 
-    @api.post("/api/kill_switch/reset")
-    def kill_reset():
-        if app is not None:
-            app.risk.state.kill_switch = False
-            app.risk.state.halted = False
-        alerts.append({"kind": "kill_switch_reset", "message": "kill switch reset by human"})
-        return {"ok": True, "kill_switch": False, "halted": False, "note": "Runtime kill/halt cleared. Daily loss/cooldown counters were not reset."}
+        @api.post("/api/skills/{skill_id}/rollback")
+        def rollback(skill_id: str):
+            reg = _skills_app_registry()
+            sk = reg.rollback(skill_id)
+            if rollback_cb:
+                rollback_cb(skill_id)
+            return {"ok": sk is not None, "active": None if sk is None else {"id": sk.id, "version": sk.version}}
 
-    @api.post("/api/reconcile")
-    async def reconcile():
-        if app is None:
-            return {"ok": False, "note": "no app/broker; offline"}
-        return await asyncio.to_thread(app.startup_checks)
+        @api.post("/api/notes")
+        def add_note(text: str, kind: str = "note"):
+            path = mem.note(text, kind=kind)
+            return {"ok": True, "note_path": path}
 
-    @api.get("/api/startup")
-    async def startup():
-        if app is None:
-            return {"ok": False, "note": "no app/broker; offline"}
-        return await asyncio.to_thread(app.startup_checks)
-
-    @api.post("/api/skills/{skill_id}/promote")
-    def promote(skill_id: str, version: int, human_confirmed: bool = True):
-        reg = _skills_app_registry()
-        try:
-            reg.promote(skill_id, version)                    # code gates; human confirm
-        except Exception as e:                                # noqa: BLE001
-            return {"ok": False, "error": str(e)}
-        if promote_cb:
-            promote_cb(skill_id, version, human_confirmed)
-        return {"ok": True, "note": "promotion routed through review gates"}
-
-    @api.post("/api/skills/{skill_id}/rollback")
-    def rollback(skill_id: str):
-        reg = _skills_app_registry()
-        sk = reg.rollback(skill_id)
-        if rollback_cb:
-            rollback_cb(skill_id)
-        return {"ok": sk is not None, "active": None if sk is None else {"id": sk.id, "version": sk.version}}
-
-    @api.post("/api/notes")
-    def add_note(text: str, kind: str = "note"):
-        path = mem.note(text, kind=kind)
-        return {"ok": True, "note_path": path}
-
+    _register_runner_endpoints()
+    _register_inputs_endpoints()
+    _register_secrets_endpoints()
+    _register_display_endpoints()
+    _register_manage_endpoints()
     return api
-
-
-DEFAULT_CONFIG_PATH = "fta_config.json"   # Inputs page persists re-validated human config here
-
-
-def _load_persisted_config(path: str) -> Optional[Config]:
-    """Reload a config previously saved through the Inputs page; invalid/missing -> None (use Config())."""
-    try:
-        if os.path.exists(path):
-            return Config.from_file(path)
-    except Exception as e:                                        # noqa: BLE001
-        from fta.log import warn
-        warn(f"ignoring invalid persisted config {path}: {e}")
-    return None
-
-
-_HERE = os.path.dirname(os.path.abspath(__file__))
-try:
-    INDEX_HTML = open(os.path.join(_HERE, "dashboard.html"), encoding="utf-8").read()   # fta_dashboard.html style
-except OSError:
-    INDEX_HTML = "<!doctype html><title>Futures Trading Agent</title><h1>Futures Trading Agent</h1>"
-try:
-    INPUTS_HTML = open(os.path.join(_HERE, "inputs.html"), encoding="utf-8").read()
-except OSError:
-    INPUTS_HTML = "<!doctype html><title>FTA Inputs</title><h1>Inputs</h1><p>inputs.html missing</p>"
 
 
 def main():

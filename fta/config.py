@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field, asdict
-from typing import Optional
 
 # Design doc section 4: timeframes resampled from the 1m base.
 TIMEFRAMES = ("1w", "1d", "4h", "1h", "30m", "15m", "5m", "1m")

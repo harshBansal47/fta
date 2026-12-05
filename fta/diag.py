@@ -3,7 +3,7 @@ Answers "why does every request fail?" with the real HTTP status / Binance error
 from __future__ import annotations
 
 import json, os, socket, time, urllib.error, urllib.parse, urllib.request
-from typing import List, Optional
+from typing import List
 
 LIVE, TESTNET = "https://fapi.binance.com", "https://testnet.binancefuture.com"
 HINTS = {
