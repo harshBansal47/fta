@@ -329,6 +329,8 @@ def build_history_from_bulk_then_rest(broker, store: CandleStore, symbol: str, *
     if cached.get("history_ready") and int(cached.get("end_ms", 0)) >= end_ms:
         missing_now = store.missing_minutes(symbol, start_ms, end_ms, include_filled=False)
         if not missing_now and store.duplicates(symbol) == 0:
+            for t in store.pending_history_tasks(symbol):
+                store.complete_history_task(symbol, int(t["start"]), int(t["end"]))
             stats = dict(cached)
             stats.update({"skipped": True, "bulk_files": 0, "bulk_rows": 0, "rest": {"skipped": True},
                           "errors": [], "missing_after": 0, "history_ready": True})
@@ -411,10 +413,28 @@ def build_history_from_bulk_then_rest(broker, store: CandleStore, symbol: str, *
     # --- REST repair, only when the shared circuit allows it ---
     missing = store.missing_minutes(symbol, start_ms, end_ms, include_filled=False)
     runs = store._contiguous_runs(missing)
+    # Reconcile persisted tasks with what is ACTUALLY still missing. Old tasks whose
+    # minutes have since been filled must never be downloaded again.
+    pruned = 0
+    for task in store.pending_history_tasks(symbol):
+        a, b = int(task["start"]), int(task["end"])
+        overlap = [(max(a, x), min(b, y)) for x, y in runs if max(a, x) < min(b, y)]
+        if not overlap:
+            store.complete_history_task(symbol, a, b)       # stale: range is covered now
+            pruned += 1
+            continue
+        na, nb = min(x for x, _ in overlap), max(y for _, y in overlap)
+        if (na, nb) != (a, b):                              # clip to the still-missing part
+            store.delete_history_task(symbol, a, b)
+            store.upsert_history_task(symbol, na, nb, status=task["status"],
+                                      attempts=int(task.get("attempts", 0)),
+                                      last_error=task.get("last_error", ""))
     for a, b in runs:
-        store.upsert_history_task(symbol, a, b, status="pending")
+        if store.get_history_task(symbol, a, b) is None:
+            store.upsert_history_task(symbol, a, b, status="pending")
     tasks = store.pending_history_tasks(symbol)
     stats["gap_rest"] = []
+    stats["tasks_pruned"] = pruned
     stats["retry_count"] = sum(int(t.get("attempts", 0)) for t in tasks)
     stats["missing_ranges"] = [[a, b] for a, b in runs]
     stats["missing_candles"] = len(missing)
@@ -422,17 +442,22 @@ def build_history_from_bulk_then_rest(broker, store: CandleStore, symbol: str, *
     if tasks:
         if connectivity.preflight(broker, symbol):
             stats["source"] = "bulk+rest"
-            for task in tasks:
+            for a, b in runs:
                 if stop is not None and stop.is_set():
                     stats["stopped"] = True
                     break
-                a, b = int(task["start"]), int(task["end"])
+                task = store.get_history_task(symbol, a, b) or {"attempts": 0, "last_error": ""}
+                # re-check: another worker may have filled this range since we listed it
+                still = store.missing_minutes(symbol, a, b, include_filled=False)
+                if not still:
+                    store.complete_history_task(symbol, a, b)
+                    continue
                 store.upsert_history_task(symbol, a, b, status="pending",
                                           attempts=int(task.get("attempts", 0)) + 1)
                 try:
                     res = rest_fetch_range_resumable(
                         broker, store, symbol, a, b, pause_s=0.0, progress=progress,
-                        resume_existing=False, connectivity=connectivity, limiter=limiter,
+                        resume_existing=True, connectivity=connectivity, limiter=limiter,
                         preflight=False, stop=stop)
                     stats["rest"] = res
                     stats["gap_rest"].append(res)
@@ -454,6 +479,11 @@ def build_history_from_bulk_then_rest(broker, store: CandleStore, symbol: str, *
             stats["rest"] = {"skipped": True, "connectivity": connectivity.status()}
             stats["last_error"] = connectivity.status().get("last_error", "")
             warn(f"{symbol}: REST unavailable; {len(tasks)} range(s) persisted for later repair")
+
+    # any task whose minutes are now all present is finished (covers clipped/stale tasks)
+    for t in store.pending_history_tasks(symbol):
+        if not store.missing_minutes(symbol, int(t["start"]), int(t["end"]), include_filled=False):
+            store.complete_history_task(symbol, int(t["start"]), int(t["end"]))
 
     # small forward-fill only when exchange has no data at all
     gap_fill = store.fill_small_gaps(symbol, start_ms, end_ms, max_fill=9)

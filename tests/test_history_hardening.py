@@ -299,3 +299,58 @@ def test_stop_runner_actually_stops_thread_and_build(tmp_path, monkeypatch):
     assert r.json()["status"]["thread_alive"] is False
     assert c.get("/api/runner/status").json()["running"] is False
     assert seen["stopped"] is True                     # build observed the stop signal
+
+
+def test_stale_task_is_not_refetched(tmp_path):
+    src = _source(days=2)
+    store = CandleStore(path=str(tmp_path / "c.db"))
+    conn = RestConnectivity()
+    try:
+        b = Broker(src)
+        first = build_history_from_bulk_then_rest(b, store, SYM, days=2, now_ms=NOW,
+                                                  fetch_bytes=_bulk_fetcher({}), connectivity=conn)
+        assert first["history_ready"] is True
+        start = first["start_ms"]
+        # a stale failed task for an already-covered range
+        store.upsert_history_task(SYM, start, start + 60 * BASE_MS, status="failed", attempts=3)
+        calls_before = b.calls
+        second = build_history_from_bulk_then_rest(b, store, SYM, days=2, now_ms=NOW,
+                                                   fetch_bytes=_bulk_fetcher({}), connectivity=conn)
+        assert second.get("skipped") is True or second["history_ready"] is True
+        assert b.calls == calls_before                  # no REST request for covered minutes
+        assert store.get_history_task(SYM, start, start + 60 * BASE_MS)["status"] == "done"
+        assert store.duplicates(SYM) == 0
+    finally:
+        store.close()
+
+
+def test_partially_covered_task_fetches_only_missing_minutes(tmp_path):
+    start = NOW - 2 * 24 * 60 * BASE_MS
+    store = CandleStore(path=str(tmp_path / "c.db"))
+    conn = RestConnectivity()
+    try:
+        # half of the task range is already stored, the rest is missing
+        covered = [_candle(start + i * BASE_MS) for i in range(1000)]
+        store.write_many(covered, SYM, source="rest_bulk")
+        task_end = start + 2000 * BASE_MS
+        store.upsert_history_task(SYM, start, task_end, status="failed", attempts=1)
+        seen = []
+
+        class Recording(Broker):
+            def rest_klines(self, symbol, interval="1m", start=None, end=None, limit=1000, timeout=None):
+                seen.append((start, end))
+                return super().rest_klines(symbol, interval=interval, start=start, end=end,
+                                           limit=limit, timeout=timeout)
+
+        src = {(NOW - i * BASE_MS) // 1000: _candle(NOW - i * BASE_MS) for i in range(1, 2881)}
+        b = Recording(src)
+        stats = build_history_from_bulk_then_rest(b, store, SYM, days=2, now_ms=NOW,
+                                                  fetch_bytes=_bulk_fetcher({}), connectivity=conn)
+        assert stats["history_ready"] is True
+        pages = [(a, b) for a, b in seen if a is not None]
+        assert pages, "expected one REST page"
+        assert pages[0][0] * 1000 >= start + 1000 * BASE_MS     # skipped the covered prefix
+        assert store.duplicates(SYM) == 0
+        assert not store.pending_history_tasks(SYM)
+    finally:
+        store.close()

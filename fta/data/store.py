@@ -410,6 +410,25 @@ class CandleStore:
         finally:
             conn.close()
 
+    def get_history_task(self, symbol: str, start_ms: int, end_ms: int) -> Optional[dict]:
+        conn = self._connect_meta()
+        try:
+            row = conn.execute("""SELECT status,attempts,last_error FROM history_tasks
+                WHERE symbol=? AND interval='1m' AND start=? AND end=?""",
+                (symbol, int(start_ms), int(end_ms))).fetchone()
+            return {"status": row[0], "attempts": int(row[1]), "last_error": row[2]} if row else None
+        finally:
+            conn.close()
+
+    def delete_history_task(self, symbol: str, start_ms: int, end_ms: int) -> None:
+        conn = self._connect_meta()
+        try:
+            conn.execute("DELETE FROM history_tasks WHERE symbol=? AND interval='1m' AND start=? AND end=?",
+                         (symbol, int(start_ms), int(end_ms)))
+        finally:
+            conn.close()
+
+
     # ---------------- gaps/conflicts (SQLite metadata) ----------------
     def record_gap(self, symbol: str, start_ms: int, end_ms: int, interval: str = "1m", status: str = "open") -> None:
         conn = self._connect_meta()
