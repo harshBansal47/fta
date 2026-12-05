@@ -28,9 +28,21 @@ class HistoryManager:
                     val = self._build(sym, **kw)
                 new = ("done", val)
             except Exception as e:  # noqa: BLE001
+                from fta.log import exception
+                exception(f"history build failed for {sym}")
                 new = ("error", e)
             with self._lock:
                 st.update(status=new[0], value=new[1], at=self._clock())
+            from fta.log import info, warn
+            if new[0] == "done":
+                val = new[1] or {}
+                complete = bool(val.get("history_ready"))
+                (info if complete else warn)(
+                    f"history {sym}: build {'complete' if complete else 'incomplete'} "
+                    f"({val.get('history_candles', 0)}/{val.get('history_target_candles', 0)} candles, "
+                    f"missing={val.get('missing_after', '?')}, errors={len(val.get('errors', []))})")
+            else:
+                warn(f"history {sym}: attempt failed; will retry in {self._retry:.0f}s")
 
         threading.Thread(target=work, name=f"fta-history-{sym}", daemon=True).start()
 

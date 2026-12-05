@@ -342,9 +342,9 @@ def cmd_data(args) -> int:
                 max_concurrency=2) if len(symbols) > 1 else [build_history_from_bulk_then_rest(broker, store, symbols[0], days=days)]
             for sym, stats in zip(symbols, builds):
                 out["symbols"][sym] = stats
-                # post-build audit summary for symbol
-                now_ms = int(time.time()*1000)
-                start_ms = now_ms - int(getattr(args, "days", 365))*24*60*60*1000
+                # post-build audit summary for symbol (use the build's own window, not "now")
+                now_ms = int(stats.get("end_ms") or time.time()*1000)
+                start_ms = int(stats.get("start_ms") or (now_ms - days*24*60*60*1000))
                 rows = store.fetch_range(sym, start_ms, now_ms, "1m")
                 out["symbols"][sym]["rows_total"] = len(rows)
                 out["symbols"][sym]["date_range"] = ([time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(rows[0].t)) , time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(rows[-1].t))] if rows else None)

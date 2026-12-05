@@ -68,19 +68,40 @@ def _prefetch_ordered(items, fn, workers: int = 3):
 
 
 def _fetch_page(broker, symbol: str, a_ms: int, b_ms: int, page: int, *, timeout: Optional[float],
-                max_retries: int) -> list:
-    """One REST page with retries on rate-limit/transient errors. Every failure is logged."""
+                max_retries: int, retry_budget_s: Optional[float] = None, limiter=None,
+                weight: Optional[float] = None) -> list:
+    """One REST page, paced by the shared rate limiter and retried on transient errors.
+
+    Pacing: limit=1000 costs weight 5; the limiter keeps us at ~50% of Binance's
+    2,400 weight/min (250 ms between request starts). Retries are bounded by
+    `retry_budget_s` and by three consecutive failures so a dead endpoint cannot
+    stall a build. Every failure is logged.
+    """
     from fta.log import debug, warn, exception
-    kwargs = {"interval": "1m", "start": a_ms // 1000, "end": b_ms // 1000 - 1, "limit": page}
+    from fta.data.rate_limit import default_limiter
+    limiter = limiter or default_limiter()
+    # Binance klines weight: limit<=100 -> 2; <=500 -> 5; <=1000 -> 5; <=2000 -> 10; <=5000 -> 50.
+    if weight is None:
+        weight = 2.0 if page <= 100 else 5.0 if page <= 1000 else 10.0 if page <= 2000 else 50.0
+    kwargs = {"interval": "1m", "start": a_ms // 1000, "end": b_ms // 1000 - 1, "limit": min(page, 1000)}
     if timeout is not None and _supports_timeout(broker.rest_klines):
         kwargs["timeout"] = timeout
+    deadline = (time.time() + float(retry_budget_s)) if retry_budget_s else None
+    consecutive = 0
     for attempt in range(max(1, max_retries)):
+        waited = limiter.acquire(weight=weight)
+        if waited > 1.0:
+            debug(f"REST klines {symbol}: rate limiter waited {waited:.2f}s")
         t0 = time.time()
         try:
             batch = broker.rest_klines(symbol, **kwargs)
         except Exception as e:  # noqa: BLE001
-            if _is_transient(e) and attempt < max_retries - 1:
+            consecutive += 1
+            if _is_transient(e) and attempt < max_retries - 1 and consecutive < 3:
                 delay = min(120.0, max(float(2 ** attempt) + 1.0, float(getattr(broker, "ban_remaining", lambda: 0.0)())))
+                if deadline is not None and time.time() + delay > deadline:
+                    warn(f"REST klines {symbol} failed ({type(e).__name__}: {e}); retry budget exhausted")
+                    raise
                 warn(f"REST klines {symbol} failed ({type(e).__name__}: {e}); "
                      f"retry {attempt + 1}/{max_retries - 1} in {delay:.0f}s")
                 time.sleep(delay)
@@ -88,6 +109,7 @@ def _fetch_page(broker, symbol: str, a_ms: int, b_ms: int, page: int, *, timeout
             exception(f"REST klines {symbol} [{a_ms // 1000}..{b_ms // 1000}) failed permanently")
             raise
         else:
+            consecutive = 0
             # logging is best-effort and OUTSIDE the request try: a broken console must not look like a fetch error
             debug(f"REST klines {symbol} [{a_ms // 1000}..{b_ms // 1000}) rows={len(batch or [])} "
                   f"in {time.time() - t0:.2f}s")
@@ -95,72 +117,92 @@ def _fetch_page(broker, symbol: str, a_ms: int, b_ms: int, page: int, *, timeout
     return []
 
 
-def rest_fetch_range_resumable(broker, store: CandleStore, symbol: str, start_ms: int, end_ms: int, *,
-                                page: int = 1000, pause_s: float = 0.2, max_retries: int = 8,
-                                progress: Optional[Callable[[dict], None]] = None,
-                                resume_existing: bool = True, timeout: Optional[float] = 30.0,
-                                max_concurrency: int = 3) -> dict:
-    """Chunked REST fetch of closed 1m candles.
-
-    Resumable: skips minutes already present. Retries rate-limits AND network timeouts with
-    backoff (logged). When the remaining range spans several pages they are fetched
-    concurrently (bounded) and written in order, so history backfill is much faster.
-    """
+async def rest_fetch_range_async(broker, store: CandleStore, symbol: str, start_ms: int, end_ms: int, *,
+                                 page: int = 1000, pause_s: float = 0.0, max_retries: int = 8,
+                                 progress: Optional[Callable[[dict], None]] = None,
+                                 resume_existing: bool = True, timeout: Optional[float] = 30.0,
+                                 max_concurrency: int = 3, retry_budget_s: Optional[float] = None,
+                                 limiter=None) -> dict:
+    """Async chunked REST fetch: paced by the shared limiter, writes off the event loop."""
+    import asyncio
+    from fta.async_utils import gather_blocking
+    from fta.data.rate_limit import default_limiter
     from fta.log import info, warn
     start_ms = (int(start_ms) // BASE_MS) * BASE_MS
     end_ms = (int(end_ms) // BASE_MS) * BASE_MS
     cursor = start_ms
     fetched = 0
     requests = 0
-    # resume from last stored candle if inside range
     if resume_existing:
         last = store.last_open_time(symbol, "1m")
         if last is not None and start_ms <= last < end_ms:
             cursor = last + BASE_MS
+    if retry_budget_s is None:
+        try:
+            import os
+            retry_budget_s = float(os.environ.get("FTA_REST_RETRY_BUDGET_S", "90"))
+        except ValueError:
+            retry_budget_s = 90.0
     info(f"REST history {symbol}: fetching {cursor // 1000}..{end_ms // 1000} "
          f"(resume={resume_existing}, concurrency={max(1, int(max_concurrency))})")
     while cursor < end_ms:
-        # skip already-present contiguous prefix
         while resume_existing and cursor < end_ms and store.has_open_time(symbol, cursor, "1m"):
             cursor += BASE_MS
         if cursor >= end_ms:
             break
         n_pages = max(1, min(int(max_concurrency), (end_ms - cursor + page * BASE_MS - 1) // (page * BASE_MS)))
         starts = [cursor + i * page * BASE_MS for i in range(n_pages)]
-        calls = [(_fetch_page, (broker, symbol, s, min(s + page * BASE_MS, end_ms), page),
-                  {"timeout": timeout, "max_retries": max_retries}) for s in starts]
-        if n_pages > 1:
-            from fta.async_utils import run_concurrently
-            results = run_concurrently(calls, max_concurrency=n_pages)
-        else:
-            fn, args, kw = calls[0]
-            results = [fn(*args, **kw)]
+        calls = [(_fetch_page, (broker, symbol, st, min(st + page * BASE_MS, end_ms), page),
+                  {"timeout": timeout, "max_retries": max_retries,
+                   "retry_budget_s": retry_budget_s, "limiter": limiter,
+                   "weight": 2.0 if page <= 100 else 5.0 if page <= 1000 else 10.0}) for st in starts]
+        results = await gather_blocking(calls, max_concurrency=n_pages)
         requests += len(calls)
-        stop = False
-        stop_all = False
-        for s, batch in zip(starts, results):
+        stop = stop_all = False
+        for st, batch in zip(starts, results):
             if stop:
                 break
-            closed = [c for c in (batch or []) if s <= int(c.t) * 1000 < min(s + page * BASE_MS, end_ms)]
+            closed = [c for c in (batch or []) if st <= int(c.t) * 1000 < min(st + page * BASE_MS, end_ms)]
             if not closed:
-                warn(f"REST history {symbol}: no candles returned from {s // 1000}; stopping this pass")
+                warn(f"REST history {symbol}: no candles returned from {st // 1000}; stopping this pass")
                 stop = True
-                stop_all = (s == starts[0])              # nothing at the cursor: avoid an infinite loop
+                stop_all = (st == starts[0])
                 break
-            store.write_many(closed, symbol, interval="1m", source="rest")
+            # parquet write is blocking -> keep it off the event loop
+            await asyncio.to_thread(store.write_many, closed, symbol, "1m", "rest")
             fetched += len(closed)
             nxt = (int(closed[-1].t) + 60) * 1000
             cursor = nxt if nxt > cursor else cursor + BASE_MS
-            if nxt < min(s + page * BASE_MS, end_ms):
-                stop = True                                  # short page: exchange gap -> refetch from here
+            if nxt < min(st + page * BASE_MS, end_ms):
+                stop = True
             if progress:
                 progress({"phase": "rest", "requests": requests, "fetched": fetched,
                           "cursor_ms": cursor, "start_ms": start_ms, "end_ms": end_ms})
         if stop_all:
             break
-        time.sleep(pause_s)
-    info(f"REST history {symbol}: done, fetched={fetched} requests={requests}")
+        if pause_s:
+            await asyncio.sleep(pause_s)
+    try:
+        stats = (limiter or default_limiter()).stats()
+        info(f"REST history {symbol}: done, fetched={fetched} requests={requests} "
+             f"limiter={stats}")
+    except Exception:  # noqa: BLE001
+        info(f"REST history {symbol}: done, fetched={fetched} requests={requests}")
     return {"fetched": fetched, "requests": requests, "start_ms": start_ms, "end_ms": end_ms}
+
+
+def rest_fetch_range_resumable(broker, store: CandleStore, symbol: str, start_ms: int, end_ms: int, **kw) -> dict:
+    """Sync wrapper for `rest_fetch_range_async` (safe from worker threads and inside a loop)."""
+    import asyncio
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(rest_fetch_range_async(broker, store, symbol, start_ms, end_ms, **kw))
+    # already inside an event loop -> run in a fresh thread with its own loop
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=1) as ex:
+        return ex.submit(lambda: asyncio.run(
+            rest_fetch_range_async(broker, store, symbol, start_ms, end_ms, **kw))).result()
 
 
 def _parse_binance_kline_csv(data: bytes, symbol: str) -> List[Candle]:
@@ -285,9 +327,15 @@ def build_history_from_bulk_then_rest(broker, store: CandleStore, symbol: str, *
             report("bulk_error", file=date_str, period="daily", error=str(e))
         report("bulk", file=date_str, period="daily", bulk_files=stats["bulk_files"])
 
-    # REST for recent/residual
-    stats["rest"] = rest_fetch_range_resumable(
-        broker, store, symbol, start_ms, end_ms, pause_s=pause_s, progress=progress)
+    # REST for recent/residual (bulk history is already stored; a dead REST endpoint must not discard the report)
+    try:
+        stats["rest"] = rest_fetch_range_resumable(
+            broker, store, symbol, start_ms, end_ms, pause_s=0.0, progress=progress)
+    except Exception as e:  # noqa: BLE001
+        from fta.log import exception
+        exception(f"{symbol}: REST phase failed; continuing with stored bulk history and audit")
+        stats["rest"] = {"error": str(e)}
+        stats["errors"].append(f"rest:{e}")
 
     # gap handling after build
     missing = store.missing_minutes(symbol, start_ms, end_ms, include_filled=False)
@@ -298,7 +346,7 @@ def build_history_from_bulk_then_rest(broker, store: CandleStore, symbol: str, *
         try:
             stats["gap_rest"].append(
                 rest_fetch_range_resumable(
-                    broker, store, symbol, a, b, pause_s=pause_s, progress=progress,
+                    broker, store, symbol, a, b, pause_s=0.0, progress=progress,
                     resume_existing=False))
         except Exception as e:  # noqa: BLE001
             from fta.log import exception
