@@ -141,6 +141,21 @@ def test_gap_fill_small_and_block_large(tmp_path):
         store.close()
 
 
+def test_mark_gaps_filled_closes_open_gaps_in_window(tmp_path):
+    store = CandleStore(path=str(tmp_path/"c.db"))
+    try:
+        start = NOW - 41*BASE_MS; end = NOW
+        store.record_gap(SYM, start - BASE_MS, start, "1m", status="open")      # before window: untouched
+        store.record_gap(SYM, start, start + 12*BASE_MS, "1m", status="open")   # 12 min -> blocking
+        store.record_gap(SYM, end - 2*BASE_MS, end, "1m", status="open")        # 2 min
+        assert store.has_blocking_gaps(SYM, start, end)
+        closed = store.mark_gaps_filled(SYM, start, end, "1m")
+        assert closed == 2                       # both overlapping gaps closed; pre-window gap kept
+        assert not store.has_blocking_gaps(SYM, start, end)
+    finally:
+        store.close()
+
+
 def test_resampling_complete_buckets_only(tmp_path):
     store = CandleStore(path=str(tmp_path/"c.db"))
     try:

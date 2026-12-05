@@ -48,6 +48,7 @@ class KlineWS:
             return
         base = getattr(self.broker, "ws_base", "wss://fstream.binance.com")
         url = f"{base}/ws/{self.symbol}@kline_{self.interval}"
+        attempt = 0
         while not self._stop.is_set():
             try:
                 ws = websocket.create_connection(url, timeout=30)
@@ -62,9 +63,11 @@ class KlineWS:
                     pass
             except Exception as e:                # noqa: BLE001
                 self.connected = False
+                attempt += 1
+                delay = min(2.0 * (2 ** min(attempt, 5)), 60.0)   # backoff: 2,4,8,16,32,60s
                 log_every(("ws_connect", self.symbol),
                           f"kline WS {self.symbol}: {type(e).__name__}: {e}; reconnecting", "warn", every_s=30)
-                self._stop.wait(2)
+                self._stop.wait(delay)
                 if not conn.available():
                     log_every(("ws_circuit", self.symbol),
                               f"kline WS {self.symbol}: REST circuit open ({conn.cooldown_remaining():.0f}s); "

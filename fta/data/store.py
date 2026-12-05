@@ -446,6 +446,27 @@ class CandleStore:
         finally:
             conn.close()
 
+    def mark_gaps_filled(self, symbol: str, start_ms: int, end_ms: int, interval: str = "1m") -> int:
+        """Close open gaps overlapping [start_ms, end_ms) — caller ensures the data is now present
+        (e.g. a history task range that was successfully fetched). Returns how many were closed."""
+        conn = self._connect_meta()
+        try:
+            rows = conn.execute(
+                "SELECT start,end FROM gaps WHERE symbol=? AND interval=? AND status='open'",
+                (symbol, interval)).fetchall()
+            closed = 0
+            for a, b in rows:
+                a, b = int(a), int(b)
+                if b <= start_ms or a >= end_ms:
+                    continue
+                conn.execute(
+                    "UPDATE gaps SET status='filled', filled_at=? WHERE symbol=? AND interval=? AND start=? AND end=?",
+                    (_now_ms(), symbol, interval, a, b))
+                closed += 1
+            return closed
+        finally:
+            conn.close()
+
     def open_gaps(self, symbol: str, interval: str = "1m") -> List[tuple]:
         conn = self._connect_meta()
         try:
