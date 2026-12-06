@@ -621,6 +621,7 @@ class CandleBook:
         self.confirmed_holes: set = set()
         self._history_frame_cache = {}
         self._tf_series_cache: Dict[str, tuple] = {}        # tf -> (m1_epoch, strict series); exact-equivalent to _derive_strict
+        self._frame_cache: Dict[str, tuple] = {}             # tf -> (series, tf_warmup, Frame); recompute only when series changed
         self._m1_epoch = 0                                  # bumped on every in-memory 1m mutation
 
     def hydrate(self, end_ms: Optional[int] = None) -> None:
@@ -773,7 +774,14 @@ class CandleBook:
                 series = self._derive_strict_cached(m1, tf)
             if len(series) < tf_warmup + 5:
                 continue            # cannot warm up from this much history; do not waste time deriving it
-            fr = compute_frame(series, swing_lookback=10, warmup=tf_warmup)
+            # ---- per-tf gating + Frame memoization (exact): recompute ONLY when this tf's closed series changed ----
+            cached_frame = self._frame_cache.get(tf)
+            if cached_frame is not None and cached_frame[0] == series and cached_frame[1] == tf_warmup:
+                fr = cached_frame[2]                                    # series unchanged -> compute_frame would return same Frame
+            else:
+                fr = compute_frame(series, swing_lookback=10, warmup=tf_warmup)
+                if fr is not None:
+                    self._frame_cache[tf] = (list(series), tf_warmup, fr)
             if fr is not None:
                 frames[tf] = fr
                 last_open_ms = int(series[-1].t) * 1000

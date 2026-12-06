@@ -76,3 +76,30 @@ def test_gap_hole_fill_is_reflected(tmp_path):
     # fill the hole -> bucket can become complete again
     book.merge_closed([_mk(start + 65*BASE_MS, 101.0, v=2.0)], end_ms=start + 131*BASE_MS)
     _assert_equiv(book, "5m"); _assert_equiv(book, "1m")
+
+
+def test_frame_memoization_exact_and_invalidates_on_change(tmp_path, monkeypatch):
+    book, start, n = _book(tmp_path)
+    import fta.data.store as store_mod
+    calls = {"n": 0}
+    orig = store_mod.compute_frame
+    def counting(series, swing_lookback=10, warmup=100):
+        calls["n"] += 1
+        return orig(series, swing_lookback=swing_lookback, warmup=warmup)
+    monkeypatch.setattr(store_mod, "compute_frame", counting)
+    f1, _ = book.frames_with_status(warmup=100, history_start_ms=start, history_end_ms=start + n*BASE_MS)
+    c1 = calls["n"]
+    # second call, no _m1 change -> NOT recomputed (memoized); output identical
+    f2, _ = book.frames_with_status(warmup=100, history_start_ms=start, history_end_ms=start + n*BASE_MS)
+    assert calls["n"] == c1
+    assert set(f1) == set(f2)
+    for tf in f1:
+        assert (f1[tf].close, f1[tf].ema20, f1[tf].ema50, f1[tf].rsi, f1[tf].hist, f1[tf].adx) == \
+               (f2[tf].close, f2[tf].ema20, f2[tf].ema50, f2[tf].rsi, f2[tf].hist, f2[tf].adx)
+    # latest closed data still used: new closed 1m -> recomputed, newest data reflected
+    last = start + n*BASE_MS
+    book.on_closed_1m(_mk(last, 999.0, v=9.0), end_ms=last + BASE_MS)
+    f3, _ = book.frames_with_status(warmup=100, history_start_ms=start, history_end_ms=last + BASE_MS)
+    assert calls["n"] > c1                                                # invalidated + recomputed
+    assert f3["1m"].close == 999.1   # _mk sets c=px+0.1*step; latest closed used                                        # latest closed candle used for trading analysis
+    assert "1m" in f3 and calls["n"] > c1   # recomputed with latest; closed-only strict re-derivation
