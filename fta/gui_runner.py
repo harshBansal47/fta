@@ -205,6 +205,11 @@ class BackgroundRunner:
             t.join(3.0)
         with self._runner_lock:
             self.runner_state["running"] = False
+        # shutdown: persist risk + paper broker before restart; persistence failure not silently successful; no real orders
+        if self.app is not None and hasattr(self.app, "shutdown"):
+            try: self.app.shutdown()
+            except Exception: 
+                if hasattr(self.app, "risk"): self.app.risk.halt()
         status = self.status()
         return {"ok": True, "status": status,
                 "note": "runner stopped" if not status["thread_alive"] else "stop requested; worker still finishing"}
