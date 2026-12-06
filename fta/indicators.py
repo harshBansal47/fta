@@ -107,6 +107,36 @@ def vwap(cs) -> List[float]:
 WARMUP = 100  # drop first ~100 candles (design doc 4)
 
 
+def compute_frame_series(tbl, sec: int, warmup: int = WARMUP, swing_lookback: int = 10):
+    """Per-timeframe indicator series computed ONCE (O(n)). Returns [(closed_ts, Frame|None)].
+    Shared by backtest precompute and any full-series consumer (parity with CandleBook frame values)."""
+    if not tbl:
+        return []
+    h = [x.h for x in tbl]; l = [x.l for x in tbl]; c = [x.c for x in tbl]; v = [x.v for x in tbl]
+    e20 = ema(c, 20); e50 = ema(c, 50); r = rsi(c); a = atr(h, l, c); ad = adx(h, l, c)
+    m = macd(c); rv = rel_volume(v); vw = vwap(tbl)
+    n_swing = swing_lookback; out = []
+    atr_win = warmup if warmup else 100
+    for k in range(len(tbl)):
+        if k + 1 < warmup + 5:
+            out.append((tbl[k].t + sec, None)); continue
+        cur_atr = a[k]
+        denom = sum(a[max(0, k - atr_win + 1):k + 1]) / min(atr_win, k + 1)
+        if denom == 0:
+            atr_ratio = float("inf") if cur_atr > 0 else 1.0
+        else:
+            atr_ratio = cur_atr / denom
+        n = min(n_swing, k + 1)
+        out.append((tbl[k].t + sec, Frame(
+            c[k], h[k], l[k], h[k - 1] if k >= 1 else h[k], l[k - 1] if k >= 1 else l[k],
+            e20[k], e50[k], r[k], r[k - 1] if k >= 1 else r[k],
+            ad[k], cur_atr, atr_ratio, m.hist[k], m.hist[k - 1] if k >= 1 else m.hist[k], rv[k],
+            min(l[k - n + 1:k + 1]), max(h[k - n + 1:k + 1]),
+            macd=m.line[k], macd_signal=m.signal[k], vwap=vw[k],
+            hist_prev2=m.hist[k - 2] if k >= 2 else m.hist[k], rsi_prev2=r[k - 2] if k >= 2 else r[k])))
+    return out
+
+
 def compute_frame(cs, swing_lookback: int = 10, warmup: int = WARMUP) -> Optional[Frame]:
     """cs must contain CLOSED candles only. Returns None until warmed up (~100 candles)."""
     if len(cs) < warmup + 5:

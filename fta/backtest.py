@@ -83,32 +83,9 @@ def _precompute(candles_1m: List[Candle], cfg: Config) -> dict:
 
 def _frames_for_table(tbl, sec: int, warmup: int):
     """REQ1: compute per-timeframe indicator series ONCE (O(n)). Returns [(closed_ts, Frame)]. Closed-only."""
-    from fta.indicators import ema, rsi, atr, adx, macd, rel_volume, vwap, Frame, WARMUP
-    if not tbl:
-        return []
-    h = [x.h for x in tbl]; l = [x.l for x in tbl]; c = [x.c for x in tbl]; v = [x.v for x in tbl]
-    e20 = ema(c, 20); e50 = ema(c, 50); r = rsi(c); a = atr(h, l, c); ad = adx(h, l, c)
-    m = macd(c); rv = rel_volume(v); vw = vwap(tbl)
-    warm = max(warmup, WARMUP); n_swing = 10; out = []; w = warmup
-    atr_win = warm if warm else 100
-    for k in range(len(tbl)):
-        if k + 1 < warm + 5:
-            out.append((tbl[k].t + sec, None)); continue
-        cur_atr = a[k]
-        denom = sum(a[max(0, k - atr_win + 1):k + 1]) / min(atr_win, k + 1)
-        if denom == 0:
-            atr_ratio = float("inf") if cur_atr > 0 else 1.0
-        else:
-            atr_ratio = cur_atr / denom
-        n = min(n_swing, k + 1)
-        out.append((tbl[k].t + sec, Frame(
-            c[k], h[k], l[k], h[k - 1] if k >= 1 else h[k], l[k - 1] if k >= 1 else l[k],
-            e20[k], e50[k], r[k], r[k - 1] if k >= 1 else r[k],
-            ad[k], cur_atr, atr_ratio, m.hist[k], m.hist[k - 1] if k >= 1 else m.hist[k], rv[k],
-            min(l[k - n + 1:k + 1]), max(h[k - n + 1:k + 1]),
-            macd=m.line[k], macd_signal=m.signal[k], vwap=vw[k],
-            hist_prev2=m.hist[k - 2] if k >= 2 else m.hist[k], rsi_prev2=r[k - 2] if k >= 2 else r[k])))
-    return out
+    from fta.indicators import compute_frame_series, WARMUP
+    warm = max(warmup, WARMUP)
+    return compute_frame_series(tbl, sec, warmup=warm)
 
 
 def _latest_closed(arr, cur_ts: int):
