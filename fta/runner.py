@@ -101,6 +101,13 @@ class Runner:
                             trigger=trigger, risk_manager=self.risk, allowed_skill_ids=allowed,
                             on_log=lambda r: self._log_decision(r, situation, used_skill))
             decision = rec.raw if rec.ok else None
+            # appended req4: agent picks ONE skill from shortlist (already validated); record + use it
+            if rec.ok and isinstance(rec.raw, dict) and rec.raw.get("skill_id"):
+                _sid = rec.raw["skill_id"]
+                picked = next((s for s in (selection.shortlist if selection else []) if s.id == _sid), None)
+                if picked is not None:
+                    used_skill = picked
+                    size_factor = skill_size_factor(used_skill, situation) * extra_size_factor
             if rec.action == "skip" and not self.advisory:
                 return {"action": "skip", "reason": rec.reason, "situation": situation.to_dict()}
             if rec.action == "exit" and not self.advisory:

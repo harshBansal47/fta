@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import os
 import time
 from typing import Optional
 
@@ -43,6 +44,16 @@ class PaperBroker:
         self._orders: dict[str, dict] = {}
         self._prices: dict[str, float] = {}
         self.realized_pnl_usd = 0.0
+        # ---- virtual accounting (paper): fees + realized + unrealized + equity + available + margin ----
+        self.total_fees_usd = 0.0
+        self.total_funding_usd = 0.0
+        self.total_slippage_usd = 0.0
+        self._taker_fee = float(getattr(cfg, "taker_fee", 0.0005) or 0.0)
+        self._slippage_pct = float(getattr(cfg, "slippage_pct", 0.0003) or 0.0)
+        self._starting_capital = float(getattr(cfg, "total_capital", 0.0) or 0.0)
+        self.persist_path: Optional[str] = None
+        # no double counting: track closed trades already accounted
+        self._closed_keys: set = set()
 
     # ------------------------------------------------------------------ helpers
     def _id(self, tag: str) -> str:
@@ -172,14 +183,22 @@ class PaperBroker:
         if px <= 0 or qty <= 0:
             return {}
         margin = px * qty / max(1.0, float(self.cfg.leverage))
+        notional = px * qty
+        fee_open = notional * self._taker_fee
+        slippage_open = notional * self._slippage_pct        # estimated adverse slippage (accounting; not applied to price)
         pos = Position(symbol=symbol, side=side, entry=px, stop=px, target=px, qty=qty,
                        margin=margin, opened_ts=time.time(),
                        initial_stop_distance=max(px * float(self.cfg.ui_stop_pct), 1e-9))
         pos.stop_path = []
         self._positions[symbol] = pos
-        self._entry_meta[symbol] = {"entry_id": client_id, "margin": margin}
+        self._entry_meta[symbol] = {"entry_id": client_id, "margin": margin, "fee_open": fee_open,
+                                    "slippage_open": slippage_open, "notional_open": notional, "entry": px, "qty": qty, "side": side}
         self._orders[client_id] = {"symbol": symbol, "clientOrderId": client_id, "orderId": client_id,
                                     "type": "MARKET", "status": "FILLED", "executedQty": qty}
+        self.total_fees_usd += fee_open
+        self.total_slippage_usd += slippage_open
+        self.realized_pnl_usd -= fee_open
+        self._persist()
         return {"qty": qty, "order_id": client_id, "raw": {"status": "FILLED"}}
 
     def place_stop(self, symbol: str, side: str, stop_price: float, client_id: str) -> bool:
@@ -270,13 +289,99 @@ class PaperBroker:
                 self._orders.pop(cid, None)
         self.cancel_all_algo_orders(symbol)
 
-    def flatten(self, symbol: str) -> None:
-        self._positions.pop(symbol, None)
-        self._entry_meta.pop(symbol, None)
+    def flatten(self, symbol: str, exit_price: Optional[float] = None) -> None:
+        pos = self._positions.pop(symbol, None)
+        meta = self._entry_meta.pop(symbol, None)
         self.cancel_all_orders(symbol)
+        if pos is not None and meta is not None:
+            self._account_close(symbol, pos, meta, exit_price)
+        self._persist()
+
+    def _account_close(self, symbol: str, pos, meta, exit_price: Optional[float]) -> None:
+        """Virtual close accounting: gross - close fee - (open fee already booked) - slippage estimate; no double count."""
+        key = (symbol, int(getattr(pos, "opened_ts", 0) * 1000))
+        if key in self._closed_keys:                     # repeated executions cannot double-count
+            return
+        px = float(exit_price if exit_price is not None else self.mark_price(symbol) or pos.entry)
+        sgn = 1 if pos.side == "long" else -1
+        qty = float(pos.qty); notional_close = px * qty
+        gross = (px - float(pos.entry)) * sgn * qty
+        fee_close = notional_close * self._taker_fee
+        slippage_close = notional_close * self._slippage_pct
+        self.total_fees_usd += fee_close
+        self.total_slippage_usd += slippage_close
+        # open fee already booked on entry; realized net-of-fees here = gross - close fee; slippage tracked separately
+        self.realized_pnl_usd += gross - fee_close
+        self._closed_keys.add(key)
+
+    def accounting(self) -> dict:
+        cash = self._starting_capital + self.realized_pnl_usd
+        margin_used = sum(float(p.margin) for p in self._positions.values())
+        unrealized = self.unrealized_pnl()
+        equity = cash + unrealized
+        available = equity - margin_used
+        return {"starting_capital_usd": self._starting_capital, "cash_usd": round(cash, 8),
+                "margin_used_usd": round(margin_used, 8), "available_usd": round(available, 8),
+                "equity_usd": round(equity, 8), "realized_pnl_usd": round(self.realized_pnl_usd, 8),
+                "unrealized_pnl_usd": round(unrealized, 8), "total_fees_usd": round(self.total_fees_usd, 8),
+                "total_funding_usd": round(self.total_funding_usd, 8), "total_slippage_usd": round(self.total_slippage_usd, 8),
+                "open_positions": len(self._positions)}
+
+    def unrealized_pnl(self) -> float:
+        total = 0.0
+        for sym, p in self._positions.items():
+            sgn = 1 if p.side == "long" else -1
+            total += (self.mark_price(sym) - p.entry) * sgn * p.qty
+        return total
+
+    def _persist(self) -> None:
+        if not self.persist_path:
+            return
+        try:
+            import json
+            data = {"realized_pnl_usd": self.realized_pnl_usd, "total_fees_usd": self.total_fees_usd,
+                    "total_funding_usd": self.total_funding_usd, "total_slippage_usd": self.total_slippage_usd,
+                    "positions": {sym: dict(p.__dict__) for sym, p in self._positions.items()},
+                    "entry_meta": self._entry_meta, "orders": self._orders, "algo": self._algo,
+                    "prices": self._prices, "seq": self._seq, "closed_keys": sorted([list(k) for k in self._closed_keys])}
+            os.makedirs(os.path.dirname(os.path.abspath(self.persist_path)) or ".", exist_ok=True)
+            tmp = self.persist_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f: json.dump(data, f, default=str)
+            os.replace(tmp, self.persist_path)
+        except Exception as e:                               # noqa: BLE001
+            from fta.log import warn; warn(f"paper persist failed: {e}")
+
+    def restore(self, persist_path: Optional[str] = None) -> None:
+        """Restart recovery: reload in-memory paper state from a persisted snapshot (no double counting)."""
+        path = persist_path or self.persist_path
+        if not path or not os.path.exists(path):
+            return
+        try:
+            import json
+            data = json.load(open(path, encoding="utf-8"))
+            self.realized_pnl_usd = float(data.get("realized_pnl_usd", 0.0))
+            self.total_fees_usd = float(data.get("total_fees_usd", 0.0))
+            self.total_funding_usd = float(data.get("total_funding_usd", 0.0))
+            self.total_slippage_usd = float(data.get("total_slippage_usd", 0.0))
+            self._entry_meta = data.get("entry_meta", {})
+            self._orders = data.get("orders", {})
+            self._algo = data.get("algo", {})
+            self._prices = data.get("prices", {})
+            self._seq = int(data.get("seq", 0))
+            self._closed_keys = {tuple(k) for k in data.get("closed_keys", [])}
+            self._positions = {}
+            for sym, pd in (data.get("positions") or {}).items():
+                pos = Position(symbol=pd["symbol"], side=pd["side"], entry=float(pd["entry"]), stop=float(pd["stop"]),
+                               target=float(pd["target"]), qty=float(pd["qty"]), margin=float(pd.get("margin", 0.0)),
+                               opened_ts=float(pd.get("opened_ts", 0.0)), initial_stop_distance=float(pd.get("initial_stop_distance", 0.0)))
+                pos.stop_path = pd.get("stop_path", []); pos.stop_at_breakeven = bool(pd.get("stop_at_breakeven", False))
+                pos.skill_id = pd.get("skill_id"); pos.skill_version = pd.get("skill_version", "0.1.0")
+                self._positions[sym] = pos
+        except Exception as e:                               # noqa: BLE001
+            from fta.log import warn; warn(f"paper restore failed: {e}")
 
     def balances(self) -> dict:
-        return {"USDT": float(self.cfg.total_capital) + self.realized_pnl_usd}
+        return {"USDT": round(self._starting_capital + self.realized_pnl_usd, 8)}
 
     def on_position_closed(self, symbol: str) -> None:
         self.cancel_own_orders(symbol)
