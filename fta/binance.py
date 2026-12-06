@@ -746,13 +746,11 @@ class BinanceBroker:
 
     # ---------------- funding / spread / depth (doc 4) ----------------
     def funding(self, symbol: str) -> dict:
-        try:
-            d = self._public("/fapi/v1/premiumIndex", {"symbol": symbol})
-            return {"funding_rate": float(d.get("lastFundingRate", 0)),
-                    "next_funding_time_ms": int(d.get("nextFundingTime", 0)),
-                    "mark_price": float(d.get("markPrice", 0))}
-        except Exception:
-            return {"funding_rate": 0.0, "next_funding_time_ms": 0, "mark_price": 0.0}
+        # Do NOT swallow errors into fabricated zeros; caller (_build_ctx) validates + fails closed.
+        d = self._public("/fapi/v1/premiumIndex", {"symbol": symbol})
+        return {"funding_rate": float(d.get("lastFundingRate", 0)),
+                "next_funding_time_ms": int(d.get("nextFundingTime", 0)),
+                "mark_price": float(d.get("markPrice", 0))}
 
     def book_ticker(self, symbol: str) -> dict:
         d = self._public("/fapi/v1/ticker/bookTicker", {"symbol": symbol})
@@ -763,13 +761,11 @@ class BinanceBroker:
                 "bid_qty": float(d.get("bidQty", 0)), "ask_qty": float(d.get("askQty", 0))}
 
     def order_book_depth_usd(self, symbol: str, levels: int = 5) -> float:
-        try:
-            d = self._public("/fapi/v1/depth", {"symbol": symbol, "limit": levels})
-            bid_usd = sum(float(p) * float(q) for p, q in d.get("bids", [])[:levels])
-            ask_usd = sum(float(p) * float(q) for p, q in d.get("asks", [])[:levels])
-            return min(bid_usd, ask_usd)
-        except Exception:
-            return 0.0
+        # Do NOT swallow errors into a fabricated 0.0; caller validates + fails closed. Empty book -> 0.0.
+        d = self._public("/fapi/v1/depth", {"symbol": symbol, "limit": levels})
+        bid_usd = sum(float(p) * float(q) for p, q in d.get("bids", [])[:levels])
+        ask_usd = sum(float(p) * float(q) for p, q in d.get("asks", [])[:levels])
+        return min(bid_usd, ask_usd)
 
     # ---------------- historical klines (REST gap fill; doc 4) ----------------
     def rest_klines(self, symbol: str, interval: str = "1m", start: Optional[int] = None,

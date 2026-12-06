@@ -32,12 +32,20 @@ def _build_ctx(broker, symbol, cfg, *, ws_healthy: bool, no_gaps: bool, last_can
     from fta.async_utils import run_concurrently
     from fta.log import warn as _warn
 
-    def _capture(fn, *args, **kwargs):
-        try:
-            return True, fn(*args, **kwargs)
-        except Exception as e:  # noqa: BLE001
-            _warn(f"{symbol}: {getattr(fn, '__name__', 'call')} failed: {e}")
-            return False, e
+    def _capture(fn, *args, attempts: int = 2, **kwargs):
+        """Transient retry (do NOT retry explicit rate-limit bans); still returns False to fail closed."""
+        last = None
+        for i in range(max(1, attempts)):
+            try:
+                return True, fn(*args, **kwargs)
+            except Exception as e:  # noqa: BLE001
+                last = e
+                if type(e).__name__ == "BinanceBanned" or "429/418" in str(e):
+                    break
+                if i + 1 < attempts:
+                    time.sleep(min(0.25 * (2 ** i), 1.0))
+        _warn(f"{symbol}: {getattr(fn, '__name__', 'call')} failed after {attempts} attempt(s): {type(last).__name__}: {last}")
+        return False, last
 
     # three independent public REST reads -> run concurrently instead of sequentially
     (bt_ok, bt), (fr_ok, fr), (depth_ok, depth) = run_concurrently([
