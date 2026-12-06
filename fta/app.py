@@ -114,10 +114,11 @@ class Application:
                     "exposure_rebuilt": None, "persist_ok": None}
         # (1) broker restoration status (PaperBroker restores at build; corrupted -> halted/restore_failed)
         broker = getattr(self.execution, "b", None)
-        broker_ok = not (bool(getattr(broker, "halted", False)) or bool(getattr(broker, "restore_failed", False)))
+        broker_ok = not (bool(getattr(broker, "halted", False)) or bool(getattr(broker, "restore_failed", False))
+                         or bool(getattr(broker, "_persist_failed", False)))
         recovery["broker_restored"] = bool(broker_ok)
         if not broker_ok:
-            self.risk.halt()                                 # broker restoration failed -> safe halt
+            self.risk.halt()                                 # broker restoration/persistence failed -> safe halt; not silently successful
         # (2) restore RiskManager BEFORE reconciliation + any trading decision
         if self.risk_state_path:
             try:
