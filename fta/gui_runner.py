@@ -443,12 +443,32 @@ class BackgroundRunner:
                                                                          funding_time_ms=nft, mark_price=float(fr.get("mark_price", 0.0) or 0.0) or None)
                                     except Exception:  # noqa: BLE001
                                         pass
+                                # 1) paper stop/TP exits first -> _close; closed positions not re-processed
                                 for pos, exit_px, why in broker.check_exits():
                                     try:
                                         _rlog(("paper_exit", sym, why), f"{sym}: PAPER close {why} @ {exit_px}", "ok")
                                         runner._close(pos, exit_px, why)
                                     except Exception as e:  # noqa: BLE001
                                         self.runner_state["errors"] = (self.runner_state["errors"] + [f"paper_close:{e}"])[-10:]
+                                        # a monitoring/exit failure must not silently make an unprotected position look healthy
+                                        if not runner.execution._has_stop(sym, getattr(pos, "side", "long")):
+                                            try: runner.execution.flatten(sym); _rlog(("protect", sym), f"{sym}: protective flatten after exit error", "warn")
+                                            except Exception: pass
+                                # 2) monitor STILL-OPEN paper positions (breakeven/trail/time/invalidation/emergency; tighten-only; no dup)
+                                open_pos = broker._positions.get(sym) if hasattr(broker, "_positions") else None
+                                if open_pos is not None:
+                                    try:
+                                        runner.monitor_position(open_pos, broker.mark_price(sym), frames.get("5m"), ctx, time.time())
+                                        # if monitor closed it, don't re-process; if still open, ensure protection
+                                        if broker._positions.get(sym) is open_pos and not runner.execution._has_stop(sym, open_pos.side):
+                                            _rlog(("protect", sym), f"{sym}: position lacks protective stop after monitor; flattening", "warn")
+                                            runner.execution.flatten(sym)
+                                    except Exception as e:  # noqa: BLE001
+                                        self.runner_state["errors"] = (self.runner_state["errors"] + [f"monitor:{e}"])[-10:]
+                                        # monitoring failure must not silently make an unprotected position look healthy
+                                        if broker._positions.get(sym) is not None and not runner.execution._has_stop(sym, open_pos.side):
+                                            try: runner.execution.flatten(sym); _rlog(("protect", sym), f"{sym}: protective flatten after monitor error", "warn")
+                                            except Exception: pass
                             res = runner.tick(sym, frames, ctx)
                             if bool(getattr(self.cfg, "paper_trading", False)) and hasattr(broker, "tag_position"):
                                 cand = res.get("candidate")
