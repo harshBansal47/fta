@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import math
 import os
 import time
 from typing import Optional
@@ -48,6 +49,7 @@ class PaperBroker:
         self.total_fees_usd = 0.0
         self.total_funding_usd = 0.0
         self.total_slippage_usd = 0.0
+        self.last_trade_result = None
         self._taker_fee = float(getattr(cfg, "taker_fee", 0.0005) or 0.0)
         self._slippage_pct = float(getattr(cfg, "slippage_pct", 0.0003) or 0.0)
         self._starting_capital = float(getattr(cfg, "total_capital", 0.0) or 0.0)
@@ -179,13 +181,14 @@ class PaperBroker:
     # ------------------------------------------------------------------ simulated trading
     def place_entry(self, symbol: str, side: str, qty: float, client_id: str, price=None) -> dict:
         qty = abs(float(qty))
-        px = float(price) if price else self.mark_price(symbol)
-        if px <= 0 or qty <= 0:
+        base_px = float(price) if price else self.mark_price(symbol)
+        if base_px <= 0 or qty <= 0:
             return {}
+        px = base_px                                          # paper entry at provided mark (slippage tracked, not applied to price)
         margin = px * qty / max(1.0, float(self.cfg.leverage))
         notional = px * qty
         fee_open = notional * self._taker_fee
-        slippage_open = notional * self._slippage_pct        # estimated adverse slippage (accounting; not applied to price)
+        slippage_open = notional * self._slippage_pct        # tracked estimate; not applied to paper price; not double counted
         pos = Position(symbol=symbol, side=side, entry=px, stop=px, target=px, qty=qty,
                        margin=margin, opened_ts=time.time(),
                        initial_stop_distance=max(px * float(self.cfg.ui_stop_pct), 1e-9))
@@ -197,7 +200,6 @@ class PaperBroker:
                                     "type": "MARKET", "status": "FILLED", "executedQty": qty}
         self.total_fees_usd += fee_open
         self.total_slippage_usd += slippage_open
-        self.realized_pnl_usd -= fee_open
         self._persist()
         return {"qty": qty, "order_id": client_id, "raw": {"status": "FILLED"}}
 
@@ -293,26 +295,31 @@ class PaperBroker:
         pos = self._positions.pop(symbol, None)
         meta = self._entry_meta.pop(symbol, None)
         self.cancel_all_orders(symbol)
+        result = None
         if pos is not None and meta is not None:
             self._account_close(symbol, pos, meta, exit_price)
+            result = self.last_trade_result
         self._persist()
+        return result
 
     def _account_close(self, symbol: str, pos, meta, exit_price: Optional[float]) -> None:
-        """Virtual close accounting: gross - close fee - (open fee already booked) - slippage estimate; no double count."""
+        """Virtual close accounting via shared `fta.accounting.compute_close`; no double count."""
         key = (symbol, int(getattr(pos, "opened_ts", 0) * 1000))
         if key in self._closed_keys:                     # repeated executions cannot double-count
             return
-        px = float(exit_price if exit_price is not None else self.mark_price(symbol) or pos.entry)
-        sgn = 1 if pos.side == "long" else -1
-        qty = float(pos.qty); notional_close = px * qty
-        gross = (px - float(pos.entry)) * sgn * qty
-        fee_close = notional_close * self._taker_fee
-        slippage_close = notional_close * self._slippage_pct
-        self.total_fees_usd += fee_close
-        self.total_slippage_usd += slippage_close
-        # open fee already booked on entry; realized net-of-fees here = gross - close fee; slippage tracked separately
-        self.realized_pnl_usd += gross - fee_close
+        from fta.accounting import compute_close
+        raw_px = float(exit_price if exit_price is not None else self.mark_price(symbol) or pos.entry)
+        funding_usd = float(meta.get("funding_usd", 0.0) or 0.0)
+        r = compute_close(float(pos.entry), raw_px, float(pos.qty), pos.side, taker_fee=self._taker_fee,
+                          slippage_pct=self._slippage_pct, funding_usd=funding_usd, fee_open_usd=float(meta.get("fee_open", 0.0) or 0.0),
+                          apply_slippage=False, slippage_open_usd=float(meta.get("slippage_open", 0.0) or 0.0))
+        # total_fees counts open+close once; realized += pnl_net once; slippage tracked separately (not double counted)
+        self.total_fees_usd += r.fee_close_usd
+        self.total_funding_usd += funding_usd
+        self.total_slippage_usd += r.slippage_usd
+        self.realized_pnl_usd += r.pnl_net                    # pnl_net = gross - fee_open - fee_close - funding (once)
         self._closed_keys.add(key)
+        self.last_trade_result = r
 
     def accounting(self) -> dict:
         cash = self._starting_capital + self.realized_pnl_usd
@@ -333,6 +340,22 @@ class PaperBroker:
             sgn = 1 if p.side == "long" else -1
             total += (self.mark_price(sym) - p.entry) * sgn * p.qty
         return total
+
+    def accrue_funding(self, symbol: str, funding_rate: float, elapsed_s: float, interval_s: float = 28800.0, mark_price: Optional[float] = None) -> float:
+        """Accrue funding only when reliable rate + interval + price are known; signed; no fabricated funding."""
+        pos = self._positions.get(symbol)
+        if pos is None or not (isinstance(funding_rate, (int, float)) and math.isfinite(funding_rate)) or interval_s <= 0 or elapsed_s <= 0:
+            return 0.0
+        px = float(mark_price if mark_price is not None else self.mark_price(symbol) or pos.entry)
+        sgn = 1 if pos.side == "long" else -1
+        notional = px * pos.qty
+        # funding cost to position (positive funding -> longs pay); accrued fractionally over elapsed time
+        funding_usd = notional * float(funding_rate) * sgn * (elapsed_s / interval_s) * -1.0
+        if not math.isfinite(funding_usd):
+            return 0.0
+        meta = self._entry_meta.setdefault(symbol, {})
+        meta["funding_usd"] = float(meta.get("funding_usd", 0.0) or 0.0) + funding_usd
+        return funding_usd
 
     def _persist(self) -> None:
         if not self.persist_path:

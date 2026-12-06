@@ -525,6 +525,20 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
                     "fixed_safety": {"position_mode": "one_way",
                                      "testnet_default": True, "fta_prefix_own_orders_only": True}}
 
+        @api.get("/api/paper_accounting")
+        def paper_accounting():
+            """Authoritative paper virtual account (single source; matches PaperBroker.accounting exactly)."""
+            broker = getattr(getattr(app, "execution", None), "b", None) if app is not None else None
+            acc_fn = getattr(broker, "accounting", None)
+            acc = acc_fn() if callable(acc_fn) else None
+            s = app.risk.state if app is not None else None
+            rstat = runner.status()
+            return {"paper_trading": bool(cfg.paper_trading), "accounting": acc,
+                    "daily_net_pnl": (s.realized_pnl_today if s else 0.0),
+                    "kill_switch": bool(s.kill_switch) if s else False,
+                    "last_trading_decision": {"action": rstat.get("last_action"), "reason": rstat.get("last_reason")},
+                    "data_healthy": rstat.get("data_healthy"), "ws_connected": rstat.get("ws_connected")}
+
         @api.get("/api/alerts")
         def get_alerts():
             return alerts

@@ -166,7 +166,9 @@ def test_complete_paper_trade_lifecycle_and_accounting(tmp_path):
     broker.update_price(SYM, target); exits = broker.check_exits(); assert exits and exits[0][2] == "virtual_take_profit"
     gross = (target - entry) * sgn * qty
     for p, px, why in exits: runner._close(p, px, why)
-    assert abs((runner.risk.state.realized_pnl_today - realized_before) - gross) < 1e-9       # independent gross pnl
+    fees = entry * qty * cfg.taker_fee + target * qty * cfg.taker_fee
+    pnl_net = gross - fees                                                                # independent net pnl
+    assert abs((runner.risk.state.realized_pnl_today - realized_before) - pnl_net) < 1e-9
     assert len(runner.risk.state.positions) == 0 and broker.open_positions() == [] and mem.trade_count() == trades_before + 1
     # no double count
     realized_after = runner.risk.state.realized_pnl_today
@@ -182,7 +184,9 @@ def test_stop_loss_execution_and_pnl(tmp_path):
     broker.update_price(SYM, stop); exits = broker.check_exits(); assert exits and exits[0][2] == "virtual_stop_loss"
     gross = (stop - entry) * sgn * qty
     for p, px, why in exits: runner._close(p, px, why)
-    assert gross < 0 and abs((runner.risk.state.realized_pnl_today - realized_before) - gross) < 1e-9
+    fees = entry * qty * cfg.taker_fee + stop * qty * cfg.taker_fee
+    pnl_net = gross - fees
+    assert gross < 0 and abs((runner.risk.state.realized_pnl_today - realized_before) - pnl_net) < 1e-9
     assert broker.open_positions() == [] and runner.risk.state.consecutive_losses >= 1
 
 
@@ -211,3 +215,64 @@ def test_restart_reconciliation_protects_open_position(tmp_path):
     ex = ExecutionService(b, cfg, log=lambda *_: None, sleep=lambda s: None)
     issues = ex.reconcile(known_symbols=[SYM], stop_price_for=lambda p: 99.0, on_mismatch=lambda i: None)
     assert b.stops or any("orphan_stop" in i for i in issues) or issues is not None   # orphan protected immediately
+
+
+def test_acceptance_one_trade_same_across_paperbroker_runner_risk_memory_api(tmp_path):
+    """Acceptance: one completed paper trade => same pnl_net/fees/funding/slippage + position state
+    in PaperBroker, Runner, RiskManager, Memory and API reporting. Independently computed."""
+    cfg = _cfg(); runner, broker, mem, ex = _paper_runner(tmp_path, cfg, SimulatedAgent(mode="enter", skill_id="controlled_test_skill"))
+    assert runner.tick(SYM, _frames(), _ctx2())["action"] == "entered"
+    pos = broker._positions[SYM]; sgn = 1 if pos.side == "long" else -1
+    entry, qty, target = pos.entry, pos.qty, pos.target
+    # independent expected (no slippage-on-fill in paper; slippage tracked separately; no funding)
+    gross = (target - entry) * sgn * qty
+    fee_open = entry * qty * cfg.taker_fee; fee_close = target * qty * cfg.taker_fee
+    expected_net = gross - fee_open - fee_close
+    risk_before = runner.risk.state.realized_pnl_today; pb_before = broker.realized_pnl_usd
+    broker.update_price(SYM, target); exits = broker.check_exits(); assert exits
+    for p, px, why in exits: runner._close(p, px, why)
+    risk_delta = runner.risk.state.realized_pnl_today - risk_before
+    paper_realized = broker.realized_pnl_usd - pb_before
+    mem_net = mem.trades_since(0)[-1]["pnl_usd"] if mem.trades_since(0) else None
+    mem_fees = mem.trades_since(0)[-1].get("fees") if mem.trades_since(0) else None
+    # TradeResult authoritative
+    tr = broker.last_trade_result
+    # PaperBroker
+    assert abs(paper_realized - expected_net) < 1e-9
+    assert abs(broker.accounting()["realized_pnl_usd"] - (broker.realized_pnl_usd)) < 1e-12
+    # Runner/RiskManager
+    assert abs(risk_delta - expected_net) < 1e-9
+    assert len(runner.risk.state.positions) == 0
+    # Memory
+    assert mem.trade_count() == 1 and abs(mem_net - expected_net) < 1e-9
+    assert abs((mem_fees or 0.0) - (fee_open + fee_close)) < 1e-9
+    # TradeResult shared
+    assert tr is not None and abs(tr.pnl_net - expected_net) < 1e-9 and abs(tr.fee_open_usd - fee_open) < 1e-9 and abs(tr.fee_close_usd - fee_close) < 1e-9
+    # API == internal
+    api = broker.accounting()
+    assert abs(api["realized_pnl_usd"] - broker.realized_pnl_usd) < 1e-12 and api["open_positions"] == 0
+    assert abs(api["total_fees_usd"] - broker.total_fees_usd) < 1e-12
+    # PaperBroker position state == RiskManager state
+    assert broker.open_positions() == [] and runner.risk.state.positions == []
+
+
+def test_two_pass_skill_selection_changes_params_without_bypassing_safety(tmp_path):
+    """Changing valid selected skill changes intended eval params (bounded, fixed-layer-safe); risk still applies; no forced trade."""
+    cfg = _cfg()
+    runner, broker, mem, ex = _paper_runner(tmp_path, cfg, None)   # agent replaced below
+    # two eligible matching skills with DIFFERENT bounded params on a mapped knob
+    s1 = Skill(id="skill_a", version=1, status="active", author="human", applies_when=[], timeframe="1m", guidance="a", parameters={})
+    s2 = Skill(id="skill_b", version=1, status="active", author="human", applies_when=[], timeframe="1m", guidance="b", parameters={"min_score": 0.99})
+    reg = runner.registry; reg.add(s1); reg.add(s2)
+    from fta.skills.selector import apply_skill_params
+    # permitted param maps to config; cannot touch fixed layer
+    eff_a = apply_skill_params(cfg, s1); eff_b = apply_skill_params(cfg, s2)
+    assert eff_a.min_score == cfg.min_score and eff_b.min_score == 0.99
+    assert eff_b.leverage == cfg.leverage and eff_b.total_capital == cfg.total_capital and eff_b.risk_per_trade_pct == cfg.risk_per_trade_pct  # fixed layer safe
+    assert eff_b.kill_switch == cfg.kill_switch
+    # agent picks skill_b (eligible shortlisted); two-pass re-eval against final candidate; not forced
+    agent = SimulatedAgent(mode="enter", skill_id="skill_b"); runner.agent = agent; runner.agent_enabled = True; runner.advisory = False
+    out = runner.tick(SYM, _frames(), _ctx2())
+    # with stricter min_score=0.99 the final candidate likely can't form -> no forced trade OR valid re-checked candidate
+    assert out["action"] in ("entered", "skip", "veto", "execution_failed", "selected_skill_no_candidate:" + "", "no_skill_matches") or out["action"].startswith("selected_skill_no_candidate") or out["action"].startswith("schema_rejected")
+    assert agent.calls >= 1

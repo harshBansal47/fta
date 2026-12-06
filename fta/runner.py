@@ -101,13 +101,25 @@ class Runner:
                             trigger=trigger, risk_manager=self.risk, allowed_skill_ids=allowed,
                             on_log=lambda r: self._log_decision(r, situation, used_skill))
             decision = rec.raw if rec.ok else None
-            # appended req4: agent picks ONE skill from shortlist (already validated); record + use it
+            # appended req4 + two-pass: agent picks ONE eligible shortlisted skill (validated);
+            # apply its permitted params, re-evaluate, re-validate vs FINAL candidate, re-check risk; never bypass safety.
             if rec.ok and isinstance(rec.raw, dict) and rec.raw.get("skill_id"):
                 _sid = rec.raw["skill_id"]
                 picked = next((s for s in (selection.shortlist if selection else []) if s.id == _sid), None)
-                if picked is not None:
+                if picked is not None and picked.id != (used_skill.id if used_skill else None):
                     used_skill = picked
                     size_factor = skill_size_factor(used_skill, situation) * extra_size_factor
+                    eff_cfg = apply_skill_params(self.cfg, used_skill)                 # cannot touch fixed layer
+                    cand2 = evaluate(symbol, frames, ctx, state, eff_cfg, filters=filters, rules_only=rules_only)
+                    if not isinstance(cand2, Candidate):
+                        return {"action": "skip", "reason": "selected_skill_no_candidate:" + str(cand2), "situation": situation.to_dict()}
+                    from fta.decision import validate_decision as _vd
+                    ok2, reason2 = _vd(rec.raw, proposal=cand2, allowed_skill_ids=shortlist_ids)
+                    if not ok2:
+                        return {"action": "skip", "reason": "schema_rejected_on_final:" + reason2, "situation": situation.to_dict()}
+                    if self.risk.check_agent_decision(rec.raw, cand2, sizing=cand2.sizing, now=ctx.now):
+                        return {"action": "skip", "reason": "risk_veto_on_final", "situation": situation.to_dict()}
+                    cand = cand2                                                     # final candidate for risk + execution
             if rec.action == "skip" and not self.advisory:
                 return {"action": "skip", "reason": rec.reason, "situation": situation.to_dict()}
             if rec.action == "exit" and not self.advisory:
@@ -173,14 +185,22 @@ class Runner:
     def _close(self, pos: Position, price: float, reason: str):
         now_ts = __import__("time").time
         sgn = 1 if pos.side == "long" else -1
-        pnl = (price - pos.entry) * sgn * pos.qty
-        self.risk.on_close(pnl, symbol=pos.symbol)
-        self.execution.flatten(pos.symbol)
+        # ---- single authoritative close accounting (shared fta.accounting); no independent double counting ----
+        result = self.execution.flatten(pos.symbol, exit_price=price)
+        if result is not None and hasattr(result, "pnl_net"):
+            pnl_net = result.pnl_net; fee_open = result.fee_open_usd; fee_close = result.fee_close_usd
+            funding = result.funding_usd; slippage = result.slippage_usd; pnl_gross = result.pnl_gross
+            exit_px = result.exit_fill; entry_px = result.entry_fill
+        else:
+            pnl_gross = (price - pos.entry) * sgn * pos.qty                                   # non-paper fallback: gross
+            fee_open = fee_close = funding = slippage = 0.0; pnl_net = pnl_gross; exit_px = price; entry_px = pos.entry
+        self.risk.on_close(pnl_net, symbol=pos.symbol)                                        # daily loss uses NET pnl
         if self.memory is not None:
             self.memory.record_trade(ts_open=pos.opened_ts, ts_close=now_ts(), symbol=pos.symbol, side=pos.side,
-                                     entry=pos.entry, exit=price, qty=pos.qty, notional=pos.entry * pos.qty,
-                                     margin=pos.margin, stop=pos.stop, target=pos.target, pnl_usd=pnl, fees=0, funding=0,
-                                     slippage=0, reason=reason, skill_version=pos.skill_version, stop_path=[pos.stop],
+                                     entry=entry_px, exit=exit_px, qty=pos.qty, notional=pos.entry * pos.qty,
+                                     margin=pos.margin, stop=pos.stop, target=pos.target, pnl_usd=pnl_net,
+                                     fees=fee_open + fee_close, funding=funding, slippage=slippage, reason=reason,
+                                     skill_version=pos.skill_version, stop_path=[pos.stop],
                                      skill_id=getattr(pos, "skill_id", None), situation_tags=[], packet_hash=None, cost_usd=0)
 
     def _veto(self, symbol, action, reason):

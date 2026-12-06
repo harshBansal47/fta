@@ -27,6 +27,10 @@ class TradeRecord:
     symbol: str; side: str; entry: float; exit: float; qty: float
     pnl_usd: float; fees_usd: float; funding_usd: float; slippage_usd: float
     reason: str; opened_ts: float; closed_ts: float; stop_path: list = field(default_factory=list)
+    # complete attribution (all consistent USD; pnl_usd=NET; pnl_gross pre-cost; not silently grouped if missing)
+    skill_id: Optional[str] = None; regime: Optional[str] = None; skill_version: Optional[str] = None
+    entry_reason: Optional[str] = None; exit_reason: Optional[str] = None; strategy_config_version: Optional[str] = None
+    pnl_gross: float = 0.0; fee_open_usd: float = 0.0; fee_close_usd: float = 0.0; direction: str = ""
 
 
 @dataclass
@@ -248,7 +252,11 @@ def _close(symbol, pos: Position, exit_price: float, reason: str, ts: float, cfg
     r = compute_close(pos.entry, exit_price, pos.qty, pos.side, taker_fee=cfg.taker_fee, slippage_pct=slip,
                       funding_usd=funding, fee_open_usd=fee_in, apply_slippage=True)     # single authoritative close accounting
     return TradeRecord(symbol, pos.side, pos.entry, r.exit_fill, pos.qty, r.pnl_net,
-                       r.fee_open_usd + r.fee_close_usd, r.funding_usd, r.slippage_usd, reason, pos.opened_ts, ts, list(pos.stop_path))
+                       r.fee_open_usd + r.fee_close_usd, r.funding_usd, r.slippage_usd, reason, pos.opened_ts, ts, list(pos.stop_path),
+                       skill_id=getattr(pos, 'skill_id', None), regime=getattr(pos, 'regime', None),
+                       skill_version=getattr(pos, 'skill_version', None), entry_reason=getattr(pos, 'entry_reason', None),
+                       exit_reason=reason, strategy_config_version=getattr(pos, 'strategy_config_version', None),
+                       pnl_gross=r.pnl_gross, fee_open_usd=r.fee_open_usd, fee_close_usd=r.fee_close_usd, direction=pos.side)
 
 
 def compute_metrics(trades: List[TradeRecord], candidates: int, span_days: float, starting_equity: float) -> BacktestMetrics:
@@ -294,7 +302,7 @@ def compute_metrics(trades: List[TradeRecord], candidates: int, span_days: float
             b["win_rate"] = b["wins"] / b["n"] if b["n"] else 0.0; b["pnl"] = round(b["pnl"], 8)
         return out
     m.by_skill = _bucket(trades, lambda t: getattr(t, 'skill_id', None) or 'unknown')
-    m.by_regime = _bucket(trades, lambda t: 'regime_unknown')      # regime not on TradeRecord; placeholder bucket
+    m.by_regime = _bucket(trades, lambda t: getattr(t, 'regime', None) or 'unknown')   # 'unknown' explicit, never silently misleading
     # minimum sample-size warning
     MIN_TRADES = 100
     m.min_trades_warning = ("" if m.n_trades >= MIN_TRADES else

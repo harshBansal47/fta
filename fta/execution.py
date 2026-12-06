@@ -305,11 +305,16 @@ class ExecutionService:
         # NOTE: on_position_closed runs ONLY on failure->flatten, never on a successful tighten (would kill new stop)
         return True
 
-    def flatten(self, symbol: str):
+    def flatten(self, symbol: str, exit_price=None):
         """Close first (cancels can't block); then cancel leftover **bot-owned** orders only (req3/4).
-        cancel_all_* NOT used; manual orders untouched. `emergency_flatten_all`/`kill_switch` use cancel_all_* loudly."""
-        self.b.flatten(symbol)
+        cancel_all_* NOT used; manual orders untouched. `emergency_flatten_all`/`kill_switch` use cancel_all_* loudly.
+        Returns authoritative `TradeResult` (PaperBroker) or None; caller does not re-add accounting."""
+        try:
+            result = self.b.flatten(symbol, exit_price=exit_price)
+        except TypeError:
+            result = self.b.flatten(symbol)
         self.on_position_closed(symbol)
+        return result
 
     def audit_protection(self, symbols=None, stop_price_for=None, now=None) -> list:
         """PERIODIC PROTECTION AUDIT (ask1): every N seconds verify each open position STILL has a protected stop.
