@@ -40,13 +40,13 @@ class HistoryManager:
                     val = self._build(sym, **kw)
                 new = ("stopped" if self.stopped() else "done", val)
             except Exception as e:  # noqa: BLE001
-                from fta.log import exception
+                from fta_data.log import exception
                 if not isinstance(e, InterruptedError):
                     exception(f"history build failed for {sym}")
                 new = ("stopped" if self.stopped() else "error", e)
             with self._lock:
                 st.update(status=new[0], value=new[1], at=self._clock())
-            from fta.log import info, warn
+            from fta_data.log import info, warn
             if new[0] == "done":
                 val = new[1] or {}
                 complete = bool(val.get("history_ready"))

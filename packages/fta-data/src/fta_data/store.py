@@ -19,7 +19,12 @@ from typing import Dict, Iterable, List, Optional
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from fta.indicators import Candle, compute_frame, WARMUP
+from fta_data.models import Candle, WARMUP
+
+def compute_frame(*a, **k):
+    """Lazy wrapper (keeps module-level name for monkeypatch compat; avoids hard import at module load)."""
+    from fta.indicators import compute_frame as _cf
+    return _cf(*a, **k)
 
 BASE_MS = 60_000
 BASE_S = 60
@@ -259,20 +264,20 @@ class CandleStore:
                     self._flush(buf)
                     buf.clear(); last = now
                 except Exception:                      # noqa: BLE001
-                    from fta.log import exception
+                    from fta_data.log import exception
                     exception("candle store: flush failed; keeping rows buffered for retry")
                     last = now
         if buf:
             try:
                 self._flush(buf)
             except Exception:                          # noqa: BLE001
-                from fta.log import exception
+                from fta_data.log import exception
                 exception("candle store: final flush failed")
 
     def _flush(self, rows: List[dict]) -> None:
         if not rows:
             return
-        from fta.log import debug
+        from fta_data.log import debug
         debug(f"candle store: flushing {len(rows)} rows")
         by_part: Dict[str, List[dict]] = {}
         for r in rows:
@@ -308,7 +313,7 @@ class CandleStore:
                     meta.execute("INSERT OR REPLACE INTO gaps(symbol,interval,start,end,detected_at,filled_at,attempts,status) VALUES(?,?,?,?,?,?,?,?)",
                                  (sym, rows[0]["interval"], 0, 0, _now_ms(), None, 0, "open"))
                 except Exception as e:                  # noqa: BLE001
-                    from fta.log import warn
+                    from fta_data.log import warn
                     warn(f"candle store: could not record gap for {sym}: {e}")
         for row in rows:
             ot = int(row["open_time"])
@@ -342,7 +347,7 @@ class CandleStore:
             iv = out[0]["interval"] if out else (rows[0]["interval"] if rows else "1m")
             update_partition_in_manifest(self.base_dir, self.meta_path, sym, iv, path)
         except Exception as e:  # noqa: BLE001
-            from fta.log import warn; warn(f"candle store: manifest update failed for {path}: {e}")
+            from fta_data.log import warn; warn(f"candle store: manifest update failed for {path}: {e}")
 
     def _assert_writable(self) -> None:
         if self.readonly:
@@ -389,7 +394,7 @@ class CandleStore:
             try:
                 table = pq.read_table(p)
             except Exception as e:                      # noqa: BLE001
-                from fta.log import warn
+                from fta_data.log import warn
                 warn(f"candle store: skipping unreadable partition {p}: {e}")
                 continue
             for r in table.to_pylist():
@@ -410,7 +415,7 @@ class CandleStore:
                 table = pq.read_table(p)
                 rows.extend([_normalize_row(r) for r in table.to_pylist()])
             except Exception as e:                      # noqa: BLE001
-                from fta.log import warn
+                from fta_data.log import warn
                 warn(f"candle store: skipping unreadable partition {p}: {e}")
                 continue
             if len(rows) >= n * 2:
@@ -619,7 +624,7 @@ class CandleStore:
                     t = pq.read_table(p, columns=["open_time"]).column("open_time").to_pylist()
                     dup += len(t) - len(set(t))
                 except Exception as e:                  # noqa: BLE001
-                    from fta.log import warn
+                    from fta_data.log import warn
                     warn(f"candle store: duplicate check skipped {p}: {e}")
         return dup
 
@@ -945,7 +950,7 @@ def load_parquet_candles(path_or_root: str, symbol: Optional[str] = None, start_
         try:
             table = pq.read_table(f)
         except Exception as e:                          # noqa: BLE001
-            from fta.log import warn
+            from fta_data.log import warn
             warn(f"candle store: skipping unreadable parquet {f}: {e}")
             continue
         d = table.to_pydict()
@@ -980,7 +985,7 @@ def sync_closed_1m(broker, store: CandleStore, book: CandleBook, symbol: str,
     connectivity = connectivity or default_connectivity()
     fetched, runs = 0, 0
     if not connectivity.available():
-        from fta.log import log_every
+        from fta_data.log import log_every
         log_every(("sync_circuit", symbol),
                   f"REST {symbol}: circuit open ({connectivity.cooldown_remaining():.0f}s); skipping per-minute sync",
                   "warn", every_s=60)
@@ -1016,7 +1021,7 @@ def backfill_range(broker, store: CandleStore, book: CandleBook, symbol: str, st
         if cursor >= end_ms or (stop is not None and stop.is_set()):
             break
         if connectivity is not None and not connectivity.available():
-            from fta.log import log_every
+            from fta_data.log import log_every
             log_every(("backfill_circuit", symbol),
                       f"REST {symbol}: circuit open; skipping gap backfill from {cursor // 1000}",
                       "warn", every_s=60)

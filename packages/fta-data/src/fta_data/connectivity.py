@@ -10,7 +10,7 @@ import threading
 import time
 from typing import Optional
 
-from fta.log import info, warn
+from fta_data.log import info, warn
 
 
 class RestConnectivity:

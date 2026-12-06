@@ -89,7 +89,7 @@ def _fetch_page(broker, symbol: str, a_ms: int, b_ms: int, page: int, *, timeout
                 weight: Optional[float] = None, connectivity=None) -> list:
     """Fetch one page with pacing, bounded retries and logged failures."""
     from fta.data.rate_limit import default_limiter
-    from fta.log import debug, exception, warn
+    from fta_data.log import debug, exception, warn
 
     limiter = limiter or default_limiter()
     weight = weight if weight is not None else _klines_weight(page)
@@ -148,7 +148,7 @@ class _Progress:
         self.last_log = 0.0
 
     def emit(self, *, cursor_ms: int, start_ms: int, end_ms: int, requests: int, fetched: int) -> None:
-        from fta.log import info
+        from fta_data.log import info
         done = max(1, (cursor_ms - start_ms) // BASE_MS)
         pct = min(100.0, 100.0 * done / self.total)
         if self.callback:
@@ -176,7 +176,7 @@ async def rest_fetch_range_async(broker, store: CandleStore, symbol: str, start_
     from fta.async_utils import gather_blocking
     from fta.data.connectivity import default_connectivity
     from fta.data.rate_limit import default_limiter
-    from fta.log import info, warn
+    from fta_data.log import info, warn
 
     limiter = limiter or default_limiter()
     connectivity = connectivity or default_connectivity()

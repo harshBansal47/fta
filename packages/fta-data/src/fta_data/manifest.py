@@ -501,7 +501,7 @@ def reconcile_at_start(mem, store_base_dir: str, meta_path: str, symbol: str, in
     WARN log (partition, old hash, new hash, row_count before/after), append bounded repair_log in manifest
     (timestamp,partition,old,new,row_count before/after), Memory.note. Never regenerate quietly. Refresh known_gaps/
     conflicts at runner start. Returns (manifest, changes). `dataset_repaired` flag."""
-    from fta.log import warn as _warn
+    from fta_data.log import warn as _warn
     mp = manifest_path(store_base_dir, symbol, interval)
     prev = None; old_cache = {}
     if os.path.exists(mp):
@@ -579,7 +579,7 @@ def record_manifest_at_runner_start(mem, store_base_dir: str, meta_path: str, sy
                 changes = []
                 dataset_unpinned = True
                 try:
-                    from fta.log import error as _err; _err(f"dataset provenance FAILED; dataset_unpinned; NOT stopping runner: symbol={sym} interval={interval} err={e}")
+                    from fta_data.log import error as _err; _err(f"dataset provenance FAILED; dataset_unpinned; NOT stopping runner: symbol={sym} interval={interval} err={e}")
                 except Exception: pass
                 try: log(f"[runner] dataset provenance FAILED dataset_unpinned symbol={sym} interval={interval} err={e}", "error")
                 except Exception: pass
@@ -593,7 +593,7 @@ def record_manifest_at_runner_start(mem, store_base_dir: str, meta_path: str, sy
             try: log(f"[runner] {line}", "info")
             except Exception: pass
             try:
-                from fta.log import info as _info; _info(line)
+                from fta_data.log import info as _info; _info(line)
             except Exception: pass
             if h is None: dataset_unpinned = True
             if mem is not None and hasattr(mem, "note"):

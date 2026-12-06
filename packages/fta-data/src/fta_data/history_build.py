@@ -13,7 +13,7 @@ from fta.data.connectivity import default_connectivity
 from fta.data.fetch import RestUnavailable, rest_fetch_range_resumable
 from fta.data.rate_limit import default_limiter
 from fta.data.store import CandleStore, BASE_MS, _now_ms
-from fta.log import warn
+from fta_data.log import warn
 
 
 class _HistoryBuild:
@@ -40,7 +40,7 @@ class _HistoryBuild:
         if self.progress:
             self.progress(detail)
         else:
-            from fta.log import log
+            from fta_data.log import log
             log(f"{self.symbol} history {phase} {details}",
                 "warn" if "error" in phase else "info")
         return detail
@@ -144,7 +144,7 @@ class _HistoryBuild:
                     raise RestUnavailable(res.get("error") or "skipped")
                 self.store.complete_history_task(self.symbol, a, b)
             except Exception as e:  # noqa: BLE001
-                from fta.log import exception
+                from fta_data.log import exception
                 exception(f"{self.symbol}: REST repair failed for {a // 1000}..{b // 1000}")
                 self.stats["errors"].append(f"rest_gap:{a}:{b}:{e}")
                 self.stats["last_error"] = str(e)[:500]
