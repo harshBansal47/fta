@@ -323,3 +323,43 @@ def test_funding_short_position_and_opened_between(tmp_path):
     # no reliable rate -> no fabricated funding
     import math
     assert b.process_funding_event(SYM, "x", float("nan"), int(pos.opened_ts * 1000) + 2000, mark_price=100.0) == 0.0
+
+
+def test_cooldown_uses_real_time(tmp_path):
+    """Artifact finding 2: loss-streak cooldown must use real time (on_close now=), not epoch 0."""
+    cfg = _cfg(); runner, broker, mem, ex = _paper_runner(tmp_path, cfg, SimulatedAgent(mode="enter", skill_id="controlled_test_skill"))
+    from fta.risk import can_open
+    # simulate 3 losses at a known now
+    st = runner.risk.state
+    now = 1_000_000.0
+    for _ in range(cfg.max_consecutive_losses):
+        runner.risk.on_close(-0.001, symbol=SYM, now=now)   # losses but not daily-loss-kill
+    # cooldown_until uses REAL time (not epoch 0); blocked during window (kill or cooldown)
+    assert st.cooldown_until == now + cfg.cooldown_after_losses_min * 60
+    assert st.symbols_in_cooldown.get(SYM) == now + cfg.cooldown_after_losses_min * 60
+    assert can_open(st, "long", 0.5, cfg, symbol=SYM, now=now + 1) is not None
+    # after cooldown window -> not stuck forever on cooldown
+    after = can_open(st, "long", 0.5, cfg, symbol=SYM, now=now + cfg.cooldown_after_losses_min * 60 + 1)
+    assert "cooldown" not in (after or "")
+
+
+def test_same_symbol_conflict_and_no_overwrite(tmp_path):
+    """Artifact finding 4: opposite-side entry on an open symbol rejected; no silent overwrite."""
+    cfg = _cfg(); runner, broker, mem, ex = _paper_runner(tmp_path, cfg, SimulatedAgent(mode="enter", skill_id="controlled_test_skill"))
+    assert runner.tick(SYM, _frames(), _ctx2())["action"] == "entered"
+    from fta.risk import can_open
+    assert can_open(runner.risk.state, "short", 0.5, cfg, symbol=SYM) == "symbol_already_open"
+    assert can_open(runner.risk.state, "long", 0.5, cfg, symbol=SYM) == "symbol_already_open"
+    # no silent overwrite
+    n = len(broker.open_positions()); before = broker.realized_pnl_usd
+    assert broker.place_entry(SYM, "short", 5.0, "fta_x", price=100.0) == {}
+    assert len(broker.open_positions()) == n and broker.realized_pnl_usd == before
+
+
+def test_daily_reset_new_day():
+    """Artifact finding 3: daily loss + kill + streak reset at UTC day boundary."""
+    from fta.risk import RiskManager
+    cfg = _cfg(); r = RiskManager(cfg); r.on_close(-1000.0, symbol=SYM, now=1.0)
+    assert r.state.kill_switch or r.state.realized_pnl_today < 0
+    r.new_day()
+    assert not r.state.kill_switch and r.state.realized_pnl_today == 0.0 and r.state.consecutive_losses == 0

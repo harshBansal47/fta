@@ -179,6 +179,9 @@ def can_open(state: RiskState, side: str, margin: float, cfg: Config, symbol: Op
         until = state.symbols_in_cooldown.get(symbol)
         if until is not None and (now is None or now < until):
             return "symbol_cooldown"
+        # same-symbol conflict: already have an open position on this symbol -> reject (one-way; no silent overwrite/netting)
+        if any(p.get("symbol") == symbol for p in state.positions):
+            return "symbol_already_open"
     if len(state.positions) >= cfg.max_positions:
         return "max_positions"
     same_side_margin = sum(p["margin"] for p in state.positions if p["side"] == side)

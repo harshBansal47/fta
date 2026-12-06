@@ -194,7 +194,7 @@ class Runner:
         else:
             pnl_gross = (price - pos.entry) * sgn * pos.qty                                   # non-paper fallback: gross
             fee_open = fee_close = funding = slippage = 0.0; pnl_net = pnl_gross; exit_px = price; entry_px = pos.entry
-        self.risk.on_close(pnl_net, symbol=pos.symbol)                                        # daily loss uses NET pnl
+        self.risk.on_close(pnl_net, symbol=pos.symbol, now=now_ts())                         # daily loss uses NET pnl; cooldown uses real time
         if self.memory is not None:
             self.memory.record_trade(ts_open=pos.opened_ts, ts_close=now_ts(), symbol=pos.symbol, side=pos.side,
                                      entry=entry_px, exit=exit_px, qty=pos.qty, notional=pos.entry * pos.qty,

@@ -89,12 +89,13 @@ def _osym(o: dict):
 
 
 class ExecutionService:
-    def __init__(self, broker: Broker, cfg, log=None, sleep: Callable[[float], None] = lambda s: None, memory=None):
+    def __init__(self, broker: Broker, cfg, log=None, sleep: Optional[Callable[[float], None]] = None, memory=None):
         if log is None:
             from fta.log import log as _clog
             log = lambda msg: _clog(msg, "warn" if any(w in str(msg).lower() for w in
                                                          ("fail", "abort", "!!!", "error", "refus", "exhaust")) else "info")
-        self.b, self.cfg, self.log, self.sleep = broker, cfg, log, sleep
+        self.b, self.cfg, self.log = broker, cfg, log
+        self.sleep = sleep if sleep is not None else time.sleep   # real backoff by default; injectable for tests
         self.memory = memory                       # persistent SQLite trade log -> known own across restart (req1)
         self._last_stop_placed: dict = {}          # symbol -> ts, for sweep grace period
 

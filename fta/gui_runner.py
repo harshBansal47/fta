@@ -296,11 +296,18 @@ class BackgroundRunner:
             from fta.log import log as _clog
             _clog(f"[runner] {msg}", level)
 
+        self._cur_day = None                                 # UTC day for daily-loss reset (RiskManager.new_day)
         _rlog("lifecycle", f"started (env={'TESTNET' if self.cfg.testnet else 'LIVE'} paper={bool(self.cfg.paper_trading)} "
                             f"symbols={','.join(getattr(self.cfg, 'symbols', ()) or ())})", "ok")
         try:
             while not self._runner_stop.is_set():
                 try:
+                    _day = int(time.time() // 86400)
+                    if getattr(self, "_cur_day", None) is not None and _day != self._cur_day:
+                        self._runner_stop                     # noop
+                        if runner is not None:
+                            runner.risk.new_day()             # daily reset: kill + daily loss + streak + cooldown
+                    self._cur_day = _day
                     syms = list(getattr(self.cfg, "symbols", []) or [])
                     broker = getattr(self.app.execution, "b", None) or getattr(self.app.execution, "broker", None)
                     if broker is None or self.app is None:

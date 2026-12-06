@@ -17,12 +17,19 @@ from typing import Optional
 from fta.monitor import Position
 
 
-def build_broker(cfg):
-    """Single broker factory: real Binance adapter, or virtual fills on the same live data."""
+def build_broker(cfg, persist_path=None):
+    """Single broker factory: real Binance adapter, or virtual fills on the same live data.
+    PaperBroker persist_path set -> persisted restart recovery (restore called by app/runner)."""
     from fta.binance import BinanceBroker
     real = BinanceBroker(cfg)
     if bool(getattr(cfg, "paper_trading", False)):
-        return PaperBroker(cfg, delegate=real)
+        b = PaperBroker(cfg, delegate=real)
+        if persist_path:
+            b.persist_path = persist_path
+            try: b.restore(persist_path)
+            except Exception as e:  # noqa: BLE001
+                from fta.log import warn; warn(f"paper restore on startup: {e}")
+        return b
     return real
 
 
@@ -187,6 +194,8 @@ class PaperBroker:
     def place_entry(self, symbol: str, side: str, qty: float, client_id: str, price=None) -> dict:
         if self.halted or self.restore_failed:
             return {}                                        # fail closed: never trade with unknown exposure
+        if symbol in self._positions:
+            return {}                                        # no silent overwrite of an existing open position
         qty = abs(float(qty))
         base_px = float(price) if price else self.mark_price(symbol)
         if base_px <= 0 or qty <= 0:
