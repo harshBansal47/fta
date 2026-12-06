@@ -43,6 +43,20 @@ class BacktestMetrics:
     longest_losing_streak: int = 0
     total_fees: float = 0.0
     total_funding: float = 0.0
+    total_slippage: float = 0.0
+    total_pnl_gross: float = 0.0                            # before costs; net = gross - fees - funding - slippage
+    gross_profit: float = 0.0                               # sum of winning pnl_net
+    gross_loss: float = 0.0                                 # abs sum of losing pnl_net
+    profit_factor: float = 0.0                              # gross_profit / gross_loss (inf if no losses)
+    sharpe_ratio: float = 0.0                               # per-trade (n/a if n<2 or zero variance)
+    sharpe_meaningful: bool = False                         # honest: requires n_trades >= 2 & variance > 0
+    avg_holding_duration_s: float = 0.0
+    long_pnl: float = 0.0; short_pnl: float = 0.0
+    long_trades: int = 0; short_trades: int = 0
+    long_win_rate: float = 0.0; short_win_rate: float = 0.0
+    by_skill: dict = field(default_factory=dict)            # skill_id -> {n, pnl, win_rate, fees, ...}
+    by_regime: dict = field(default_factory=dict)           # regime tag -> {n, pnl, win_rate, ...}
+    min_trades_warning: str = ""                            # statistical-insufficiency warning
     positive_after_cost_expectancy: bool = False
     exits_by_reason: dict = field(default_factory=dict)      # req7: exits by reason
     invalidation_exits: int = 0                              # req7
@@ -228,16 +242,13 @@ def _simulate_symbol(symbol: str, candles: List[Candle], *, end: int, cfg: Confi
 
 
 def _close(symbol, pos: Position, exit_price: float, reason: str, ts: float, cfg: Config, slip: float) -> TradeRecord:
-    sgn = 1 if pos.side == "long" else -1
+    from fta.accounting import compute_close
     fee_in = getattr(pos, "_entry_fee", 0.0)
     funding = getattr(pos, "_funding", 0.0)
-    exit_fill = exit_price * (1 - sgn * slip)                      # slippage against us
-    fee_out = exit_fill * pos.qty * cfg.taker_fee
-    slippage_usd = abs(exit_fill - exit_price) * pos.qty
-    gross = (exit_fill - pos.entry) * sgn * pos.qty
-    pnl = gross - fee_in - fee_out - funding
-    return TradeRecord(symbol, pos.side, pos.entry, exit_fill, pos.qty, pnl,
-                       fee_in + fee_out, funding, slippage_usd, reason, pos.opened_ts, ts, list(pos.stop_path))
+    r = compute_close(pos.entry, exit_price, pos.qty, pos.side, taker_fee=cfg.taker_fee, slippage_pct=slip,
+                      funding_usd=funding, fee_open_usd=fee_in, apply_slippage=True)     # single authoritative close accounting
+    return TradeRecord(symbol, pos.side, pos.entry, r.exit_fill, pos.qty, r.pnl_net,
+                       r.fee_open_usd + r.fee_close_usd, r.funding_usd, r.slippage_usd, reason, pos.opened_ts, ts, list(pos.stop_path))
 
 
 def compute_metrics(trades: List[TradeRecord], candidates: int, span_days: float, starting_equity: float) -> BacktestMetrics:
@@ -253,7 +264,41 @@ def compute_metrics(trades: List[TradeRecord], candidates: int, span_days: float
     m.total_pnl = sum(pnls)
     m.total_fees = sum(t.fees_usd for t in trades)
     m.total_funding = sum(t.funding_usd for t in trades)
+    m.total_slippage = sum(getattr(t, 'slippage_usd', 0.0) or 0.0 for t in trades)
+    m.total_pnl_gross = m.total_pnl + m.total_fees + m.total_funding                  # net + costs = gross
+    m.gross_profit = sum(p for p in pnls if p > 0); m.gross_loss = -sum(p for p in pnls if p < 0)
+    m.profit_factor = (m.gross_profit / m.gross_loss) if m.gross_loss > 0 else (float('inf') if m.gross_profit > 0 else 0.0)
     m.positive_after_cost_expectancy = m.expectancy_after_costs > 0 and m.n_trades > 0
+    # Sharpe (per-trade; NOT annualized; honest meaningful flag)
+    if len(pnls) >= 2:
+        mu = sum(pnls) / len(pnls); var = sum((p - mu) ** 2 for p in pnls) / (len(pnls) - 1)
+        m.sharpe_ratio = (mu / (var ** 0.5)) if var > 0 else 0.0
+        m.sharpe_meaningful = var > 0
+    else:
+        m.sharpe_ratio = 0.0; m.sharpe_meaningful = False
+    holds = [max(0.0, t.closed_ts - t.opened_ts) for t in trades]
+    m.avg_holding_duration_s = (sum(holds) / len(holds)) if holds else 0.0
+    longs = [t for t in trades if t.side == "long"]; shorts = [t for t in trades if t.side == "short"]
+    m.long_trades = len(longs); m.short_trades = len(shorts)
+    m.long_pnl = sum(t.pnl_usd for t in longs); m.short_pnl = sum(t.pnl_usd for t in shorts)
+    m.long_win_rate = (sum(1 for t in longs if t.pnl_usd > 0) / len(longs)) if longs else 0.0
+    m.short_win_rate = (sum(1 for t in shorts if t.pnl_usd > 0) / len(shorts)) if shorts else 0.0
+    def _bucket(items, key):
+        out = {}
+        for t in items:
+            k = key(t) or "unknown"
+            b = out.setdefault(k, {"n": 0, "pnl": 0.0, "wins": 0, "fees": 0.0, "funding": 0.0, "slippage": 0.0})
+            b["n"] += 1; b["pnl"] += t.pnl_usd; b["wins"] += 1 if t.pnl_usd > 0 else 0
+            b["fees"] += t.fees_usd; b["funding"] += t.funding_usd; b["slippage"] += getattr(t, 'slippage_usd', 0.0) or 0.0
+        for b in out.values():
+            b["win_rate"] = b["wins"] / b["n"] if b["n"] else 0.0; b["pnl"] = round(b["pnl"], 8)
+        return out
+    m.by_skill = _bucket(trades, lambda t: getattr(t, 'skill_id', None) or 'unknown')
+    m.by_regime = _bucket(trades, lambda t: 'regime_unknown')      # regime not on TradeRecord; placeholder bucket
+    # minimum sample-size warning
+    MIN_TRADES = 100
+    m.min_trades_warning = ("" if m.n_trades >= MIN_TRADES else
+                            f"insufficient sample: n_trades={m.n_trades} < {MIN_TRADES}; metrics not statistically reliable; not profitability evidence")
     # max drawdown on equity curve
     eq = starting_equity; peak = eq; max_dd = 0.0
     for p in pnls:
