@@ -789,7 +789,10 @@ class BinanceBroker:
         out = []
         for k in data:
             out.append(Candle(t=int(k[0]) // 1000, o=float(k[1]), h=float(k[2]), l=float(k[3]),
-                              c=float(k[4]), v=float(k[5])))
+                              c=float(k[4]), v=float(k[5] or 0.0),
+                              quote_volume=float(k[7] or 0.0) if len(k) > 7 else 0.0,
+                              trades=int(float(k[8] or 0)) if len(k) > 8 else 0,
+                              taker_buy_base=float(k[9] or 0.0) if len(k) > 9 else 0.0))
         return out
 
 

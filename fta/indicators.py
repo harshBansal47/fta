@@ -13,6 +13,7 @@ from typing import List, Optional
 @dataclass
 class Candle:
     t: int; o: float; h: float; l: float; c: float; v: float
+    quote_volume: float = 0.0; trades: int = 0; taker_buy_base: float = 0.0
 
 
 # ---------- moving averages ----------
