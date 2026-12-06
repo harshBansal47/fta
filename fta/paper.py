@@ -57,6 +57,10 @@ class PaperBroker:
         # no double counting: track closed trades already accounted
         self._closed_keys: set = set()
         self._funding_events: set = set()
+        self.halted: bool = False
+        self.restore_failed: bool = False
+        self.restore_ok: bool = True
+        self.restore_issues: list = []
 
     # ------------------------------------------------------------------ helpers
     def _id(self, tag: str) -> str:
@@ -181,6 +185,8 @@ class PaperBroker:
 
     # ------------------------------------------------------------------ simulated trading
     def place_entry(self, symbol: str, side: str, qty: float, client_id: str, price=None) -> dict:
+        if self.halted or self.restore_failed:
+            return {}                                        # fail closed: never trade with unknown exposure
         qty = abs(float(qty))
         base_px = float(price) if price else self.mark_price(symbol)
         if base_px <= 0 or qty <= 0:
@@ -404,38 +410,150 @@ class PaperBroker:
         except Exception as e:                               # noqa: BLE001
             from fta.log import warn; warn(f"paper persist failed: {e}")
 
-    def restore(self, persist_path: Optional[str] = None) -> None:
-        """Restart recovery: reload in-memory paper state from a persisted snapshot (no double counting)."""
+    def restore(self, persist_path: Optional[str] = None) -> dict:
+        """Restart recovery; FAIL CLOSED on corrupted critical state. Returns RestoreResult dict.
+
+        HALT (halted=True, ok=False): invalid JSON/serialization; truncated; invalid/missing CRITICAL account
+        (realized_pnl_usd/total_fees/total_funding/total_slippage not finite); corrupted/missing open-position
+        records (bad side/qty/entry/stop/target/margin); inconsistent quantities; duplicate position ids;
+        invalid protective-order state; inconsistent realized pnl; conflicting persisted state.
+        Never silently resets virtual equity; never discards an open position; never resumes with unknown exposure.
+        Missing file -> safe fresh start (no prior account; nothing silently reset; equity=starting).
+        Missing OPTIONAL fields (e.g. stop_path/stop_at_breakeven/skill_id/skill_version/is_filled; empty orders/algo;
+        empty closed_keys/funding_events; missing optional `regime`; absent optional `prices`) -> recover safely.
+        """
         path = persist_path or self.persist_path
         if not path or not os.path.exists(path):
-            return
+            return {"ok": True, "halted": False, "fresh_start": True, "restored_optional": [], "issues": []}
+        import json
+        issues = []; restored_optional = []
+        self.restore_issues = []
         try:
-            import json
-            data = json.load(open(path, encoding="utf-8"))
-            self.realized_pnl_usd = float(data.get("realized_pnl_usd", 0.0))
-            self.total_fees_usd = float(data.get("total_fees_usd", 0.0))
-            self.total_funding_usd = float(data.get("total_funding_usd", 0.0))
-            self.total_slippage_usd = float(data.get("total_slippage_usd", 0.0))
-            self._entry_meta = data.get("entry_meta", {})
-            self._orders = data.get("orders", {})
-            self._algo = data.get("algo", {})
-            self._prices = data.get("prices", {})
-            self._seq = int(data.get("seq", 0))
-            self._closed_keys = {tuple(k) for k in data.get("closed_keys", [])}
-            self._funding_events = set(data.get("funding_events", []))
-            self._positions = {}
-            for sym, pd in (data.get("positions") or {}).items():
-                pos = Position(symbol=pd["symbol"], side=pd["side"], entry=float(pd["entry"]), stop=float(pd["stop"]),
-                               target=float(pd["target"]), qty=float(pd["qty"]), margin=float(pd.get("margin", 0.0)),
-                               opened_ts=float(pd.get("opened_ts", 0.0)), initial_stop_distance=float(pd.get("initial_stop_distance", 0.0)))
-                pos.stop_path = pd.get("stop_path", []); pos.stop_at_breakeven = bool(pd.get("stop_at_breakeven", False))
+            raw = open(path, encoding="utf-8").read()
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("persisted root is not a JSON object")
+        except Exception as e:                               # truncated / invalid JSON / serialization
+            return self._restore_halt(f"invalid JSON / serialization / truncated persisted state: {e}", issues)
+        try:
+            # ---- CRITICAL accounting fields (never silently reset) ----
+            realized = _finite_num(data, "realized_pnl_usd", default=None, critical=True)
+            total_fees = _finite_num(data, "total_fees_usd", default=None, critical=True)
+            total_funding = _finite_num(data, "total_funding_usd", default=None, critical=True)
+            total_slippage = _finite_num(data, "total_slippage_usd", default=None, critical=True)
+            # ---- positions (critical; never silently discard) ----
+            raw_positions = data.get("positions", {})
+            if raw_positions is None: raw_positions = {}
+            if not isinstance(raw_positions, dict):
+                return self._restore_halt("positions is not a mapping; corrupted open-position state", issues)
+            seen_ids = set(); new_positions = {}
+            for sym, pd in raw_positions.items():
+                if not isinstance(pd, dict):
+                    return self._restore_halt(f"corrupted open-position record for {sym}", issues)
+                psym = pd.get("symbol", sym)
+                if psym in seen_ids or sym in seen_ids:
+                    return self._restore_halt(f"duplicate position identifier {psym}", issues)
+                seen_ids.add(psym); seen_ids.add(sym)
+                side = pd.get("side")
+                if side not in ("long", "short"):
+                    return self._restore_halt(f"invalid protective position side {side!r} for {sym}", issues)
+                qty = _req_finite(pd, "qty", sym); entry = _req_finite(pd, "entry", sym); stop = _req_finite(pd, "stop", sym)
+                target = _req_finite(pd, "target", sym); margin = _finite_or_zero(pd, "margin")
+                if qty <= 0 or entry <= 0 or margin < 0:
+                    return self._restore_halt(f"inconsistent quantities for {sym} (qty/entry/margin)", issues)
+                # invalid protective-order state: stop/target on wrong side of entry for a long/short is unknown exposure
+                if (side == "long" and stop > entry) or (side == "short" and stop < entry):
+                    return self._restore_halt(f"invalid protective stop side for {sym}", issues)
+                pos = Position(symbol=psym, side=side, entry=entry, stop=stop, target=target, qty=qty, margin=margin,
+                               opened_ts=_finite_or_zero(pd, "opened_ts"), initial_stop_distance=_finite_or_zero(pd, "initial_stop_distance"))
+                pos.stop_path = list(pd.get("stop_path", [])) if isinstance(pd.get("stop_path", []), list) else []   # optional
+                pos.stop_at_breakeven = bool(pd.get("stop_at_breakeven", False))
                 pos.skill_id = pd.get("skill_id"); pos.skill_version = pd.get("skill_version", "0.1.0")
-                self._positions[sym] = pos
-        except Exception as e:                               # noqa: BLE001
-            from fta.log import warn; warn(f"paper restore failed: {e}")
+                new_positions[psym] = pos
+                if any(k in pd for k in ("stop_path","stop_at_breakeven","skill_id","skill_version")): restored_optional.append(sym + ".attrs")
+            # ---- protective orders (_algo) critical consistency; missing empty OK ----
+            algo = data.get("algo", {}) or {}; orders = data.get("orders", {}) or {}
+            if not isinstance(algo, dict) or not isinstance(orders, dict):
+                return self._restore_halt("invalid protective-order / order persisted state", issues)
+            # validate protective stops reference known positions or are bot-owned closePosition; invalid -> halt
+            for cid, o in algo.items():
+                if not isinstance(o, dict):
+                    return self._restore_halt(f"invalid protective-order record {cid}", issues)
+                st = str(o.get("algoStatus", "")).upper()
+                if st in ("CANCELED","CANCELLED","EXPIRED","FILLED","REJECTED"): continue   # not protective
+                sym = o.get("symbol")
+                if sym is not None and sym not in new_positions and not o.get("closePosition"):
+                    issues.append(f"protective order {cid} references unknown position {sym}")
+            if issues:
+                return self._restore_halt("invalid protective-order state; unknown exposure", issues)
+            # ---- closed keys / funding events (critical for no-double; empty OK; invalid -> halt) ----
+            try:
+                closed_keys = {tuple(k) for k in data.get("closed_keys", [])}
+                funding_events = {str(x) for x in data.get("funding_events", [])}
+            except Exception as e:
+                return self._restore_halt(f"corrupted closed_keys/funding_events: {e}", issues)
+            # ---- inconsistent realized pnl vs persisted equity hint, if provided ----
+            if "equity_usd" in data and isinstance(data.get("equity_usd"), (int,float)) and math.isfinite(float(data["equity_usd"])):
+                implied = self._starting_capital + realized
+                if abs(float(data["equity_usd"]) - implied) > 1e-6 and not new_positions:
+                    return self._restore_halt("inconsistent realized pnl vs persisted equity; refusing silent reset", issues)
+            # ---- commit (no silent reset) ----
+            self.realized_pnl_usd = float(realized); self.total_fees_usd = float(total_fees)
+            self.total_funding_usd = float(total_funding); self.total_slippage_usd = float(total_slippage)
+            self._entry_meta = data.get("entry_meta", {}) if isinstance(data.get("entry_meta", {}), dict) else {}
+            self._orders = orders; self._algo = algo
+            self._prices = data.get("prices", {}) if isinstance(data.get("prices", {}), dict) else {}   # optional
+            if self._prices: restored_optional.append("prices")
+            self._seq = int(data.get("seq", 0) or 0); self._closed_keys = closed_keys; self._funding_events = funding_events
+            self._positions = new_positions; self.halted = False; self.restore_failed = False
+            self.restore_issues = list(issues); self.restore_ok = True
+            if not restored_optional and (self._orders or self._algo): restored_optional.append("orders")
+            return {"ok": True, "halted": False, "restored_optional": restored_optional, "issues": list(issues),
+                    "positions": len(new_positions), "equity_usd": self.accounting()["equity_usd"]}
+        except _RestoreHalt as h:
+            return self._restore_halt(str(h), issues)
+        except Exception as e:                               # any unexpected inconsistency -> fail closed
+            return self._restore_halt(f"restore failed (unknown exposure): {type(e).__name__}: {e}", issues)
+
+    def _restore_halt(self, reason: str, issues=None) -> dict:
+        from fta.log import error
+        msg = f"paper restore FAILED CLOSED; HALT paper execution: {reason}"
+        error(msg); self.halted = True; self.restore_failed = True; self.restore_ok = False
+        self.restore_issues = (issues or []) + [reason]
+        # do NOT silently reset equity or discard positions
+        return {"ok": False, "halted": True, "reason": reason, "issues": self.restore_issues}
 
     def balances(self) -> dict:
         return {"USDT": round(self._starting_capital + self.realized_pnl_usd, 8)}
 
     def on_position_closed(self, symbol: str) -> None:
         self.cancel_own_orders(symbol)
+
+
+class _RestoreHalt(Exception):
+    pass
+
+
+def _finite_num(d: dict, key: str, default=None, critical: bool = False):
+    if key not in d:
+        if critical:
+            raise _RestoreHalt(f"missing critical field {key}; never silently reset equity")
+        return default if default is not None else 0.0
+    v = d.get(key)
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+        raise _RestoreHalt(f"invalid {key}: {v!r}")
+    return float(v)
+
+
+def _req_finite(pd: dict, key: str, sym: str) -> float:
+    if key not in pd or isinstance(pd.get(key), bool) or not isinstance(pd.get(key), (int, float)) or not math.isfinite(float(pd[key])):
+        raise _RestoreHalt(f"inconsistent/corrupted {key} for open position {sym}")
+    return float(pd[key])
+
+
+def _finite_or_zero(pd: dict, key: str) -> float:
+    v = pd.get(key, 0.0)
+    if v is None: return 0.0
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+        raise _RestoreHalt(f"invalid {key}: {v!r}")
+    return float(v)
