@@ -56,6 +56,7 @@ class PaperBroker:
         self.persist_path: Optional[str] = None
         # no double counting: track closed trades already accounted
         self._closed_keys: set = set()
+        self._funding_events: set = set()
 
     # ------------------------------------------------------------------ helpers
     def _id(self, tag: str) -> str:
@@ -184,22 +185,22 @@ class PaperBroker:
         base_px = float(price) if price else self.mark_price(symbol)
         if base_px <= 0 or qty <= 0:
             return {}
-        px = base_px                                          # paper entry at provided mark (slippage tracked, not applied to price)
+        sgn = 1 if side == "long" else -1
+        px = base_px * (1 + sgn * self._slippage_pct)        # adverse entry slippage applied to paper fill
         margin = px * qty / max(1.0, float(self.cfg.leverage))
         notional = px * qty
-        fee_open = notional * self._taker_fee
-        slippage_open = notional * self._slippage_pct        # tracked estimate; not applied to paper price; not double counted
+        fee_open = notional * self._taker_fee                # fee from actual simulated fill
+        slippage_open = abs(px - base_px) * qty              # adverse entry slippage impact
         pos = Position(symbol=symbol, side=side, entry=px, stop=px, target=px, qty=qty,
                        margin=margin, opened_ts=time.time(),
                        initial_stop_distance=max(px * float(self.cfg.ui_stop_pct), 1e-9))
         pos.stop_path = []
         self._positions[symbol] = pos
         self._entry_meta[symbol] = {"entry_id": client_id, "margin": margin, "fee_open": fee_open,
-                                    "slippage_open": slippage_open, "notional_open": notional, "entry": px, "qty": qty, "side": side}
+                                    "slippage_open": slippage_open, "raw_entry": base_px, "raw_entry": base_px, "notional_open": notional, "entry": px, "qty": qty, "side": side}
         self._orders[client_id] = {"symbol": symbol, "clientOrderId": client_id, "orderId": client_id,
                                     "type": "MARKET", "status": "FILLED", "executedQty": qty}
         self.total_fees_usd += fee_open
-        self.total_slippage_usd += slippage_open
         self._persist()
         return {"qty": qty, "order_id": client_id, "raw": {"status": "FILLED"}}
 
@@ -312,7 +313,7 @@ class PaperBroker:
         funding_usd = float(meta.get("funding_usd", 0.0) or 0.0)
         r = compute_close(float(pos.entry), raw_px, float(pos.qty), pos.side, taker_fee=self._taker_fee,
                           slippage_pct=self._slippage_pct, funding_usd=funding_usd, fee_open_usd=float(meta.get("fee_open", 0.0) or 0.0),
-                          apply_slippage=False, slippage_open_usd=float(meta.get("slippage_open", 0.0) or 0.0))
+                          apply_slippage=True, slippage_open_usd=float(meta.get("slippage_open", 0.0) or 0.0))
         # total_fees counts open+close once; realized += pnl_net once; slippage tracked separately (not double counted)
         self.total_fees_usd += r.fee_close_usd
         self.total_funding_usd += funding_usd
@@ -327,11 +328,11 @@ class PaperBroker:
         unrealized = self.unrealized_pnl()
         equity = cash + unrealized
         available = equity - margin_used
-        return {"starting_capital_usd": self._starting_capital, "cash_usd": round(cash, 8),
-                "margin_used_usd": round(margin_used, 8), "available_usd": round(available, 8),
-                "equity_usd": round(equity, 8), "realized_pnl_usd": round(self.realized_pnl_usd, 8),
-                "unrealized_pnl_usd": round(unrealized, 8), "total_fees_usd": round(self.total_fees_usd, 8),
-                "total_funding_usd": round(self.total_funding_usd, 8), "total_slippage_usd": round(self.total_slippage_usd, 8),
+        return {"starting_capital_usd": self._starting_capital, "cash_usd": cash,
+                "margin_used_usd": margin_used, "available_usd": available,
+                "equity_usd": equity, "realized_pnl_usd": self.realized_pnl_usd,
+                "unrealized_pnl_usd": unrealized, "total_fees_usd": self.total_fees_usd,
+                "total_funding_usd": self.total_funding_usd, "total_slippage_usd": self.total_slippage_usd,
                 "open_positions": len(self._positions)}
 
     def unrealized_pnl(self) -> float:
@@ -340,6 +341,35 @@ class PaperBroker:
             sgn = 1 if p.side == "long" else -1
             total += (self.mark_price(sym) - p.entry) * sgn * p.qty
         return total
+
+    def process_funding_event(self, symbol: str, event_id: str, funding_rate: float, funding_time_ms: int,
+                              mark_price: Optional[float] = None) -> float:
+        """Apply one exchange funding event to an open position. Idempotent by event_id (restart-safe); no duplicate;
+        only when reliable rate + price + notional; signed; positions opened after the event are excluded; no fabricated funding."""
+        if event_id in self._funding_events:
+            return 0.0                                       # already applied -> no duplicate accrual
+        pos = self._positions.get(symbol)
+        if pos is None:
+            return 0.0
+        if not (isinstance(funding_rate, (int, float)) and math.isfinite(funding_rate)):
+            return 0.0
+        ft_s = float(funding_time_ms) / 1000.0
+        if float(getattr(pos, "opened_ts", 0.0)) > ft_s:
+            return 0.0                                       # position opened after funding event
+        px = float(mark_price if mark_price is not None else self.mark_price(symbol) or pos.entry)
+        if not (math.isfinite(px) and px > 0):
+            return 0.0
+        sgn = 1 if pos.side == "long" else -1
+        notional = px * pos.qty
+        # funding cost to us: positive funding -> longs pay; negative -> longs receive; short mirror
+        funding_usd = -notional * float(funding_rate) * sgn
+        if not math.isfinite(funding_usd):
+            return 0.0
+        meta = self._entry_meta.setdefault(symbol, {})
+        meta["funding_usd"] = float(meta.get("funding_usd", 0.0) or 0.0) + funding_usd
+        self._funding_events.add(str(event_id))
+        self._persist()
+        return funding_usd
 
     def accrue_funding(self, symbol: str, funding_rate: float, elapsed_s: float, interval_s: float = 28800.0, mark_price: Optional[float] = None) -> float:
         """Accrue funding only when reliable rate + interval + price are known; signed; no fabricated funding."""
@@ -366,7 +396,7 @@ class PaperBroker:
                     "total_funding_usd": self.total_funding_usd, "total_slippage_usd": self.total_slippage_usd,
                     "positions": {sym: dict(p.__dict__) for sym, p in self._positions.items()},
                     "entry_meta": self._entry_meta, "orders": self._orders, "algo": self._algo,
-                    "prices": self._prices, "seq": self._seq, "closed_keys": sorted([list(k) for k in self._closed_keys])}
+                    "prices": self._prices, "seq": self._seq, "closed_keys": sorted([list(k) for k in self._closed_keys]), "funding_events": sorted(self._funding_events)}
             os.makedirs(os.path.dirname(os.path.abspath(self.persist_path)) or ".", exist_ok=True)
             tmp = self.persist_path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f: json.dump(data, f, default=str)
@@ -392,6 +422,7 @@ class PaperBroker:
             self._prices = data.get("prices", {})
             self._seq = int(data.get("seq", 0))
             self._closed_keys = {tuple(k) for k in data.get("closed_keys", [])}
+            self._funding_events = set(data.get("funding_events", []))
             self._positions = {}
             for sym, pd in (data.get("positions") or {}).items():
                 pos = Position(symbol=pd["symbol"], side=pd["side"], entry=float(pd["entry"]), stop=float(pd["stop"]),

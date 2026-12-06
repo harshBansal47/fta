@@ -425,6 +425,17 @@ class BackgroundRunner:
                             # normal _close path (so PnL/streak/skill are recorded), then evaluate.
                             if bool(getattr(self.cfg, "paper_trading", False)) and hasattr(broker, "check_exits"):
                                 broker.refresh_price(sym)
+                                # automatic funding accrual at applicable exchange funding events (idempotent; no fabricated)
+                                if hasattr(broker, "process_funding_event"):
+                                    try:
+                                        fr = broker.funding(sym) or {}
+                                        nft = int(fr.get("next_funding_time_ms", 0) or 0)
+                                        if nft and int(time.time() * 1000) >= nft:
+                                            broker.process_funding_event(sym, event_id=str(nft),
+                                                                         funding_rate=float(fr.get("funding_rate", 0.0) or 0.0),
+                                                                         funding_time_ms=nft, mark_price=float(fr.get("mark_price", 0.0) or 0.0) or None)
+                                    except Exception:  # noqa: BLE001
+                                        pass
                                 for pos, exit_px, why in broker.check_exits():
                                     try:
                                         _rlog(("paper_exit", sym, why), f"{sym}: PAPER close {why} @ {exit_px}", "ok")

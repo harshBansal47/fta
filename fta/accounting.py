@@ -15,7 +15,7 @@ Formulas (per closed trade):
   available      = equity - margin_used
   total_fees     = sum(fee_open + fee_close); total_funding = sum(funding); total_slippage = sum(slippage_usd)
   total_pnl(net) = sum(pnl_net); gross_profit/loss from pnl_net; profit_factor=gp/-gl; expectancy=mean(pnl_net)
-  gross_pnl_total = sum(pnl_gross); net = gross_pnl_total - total_fees - total_funding - total_slippage  (consistency identity)
+  gross_pnl_total = sum(pnl_gross); net = gross_pnl_total - total_fees - total_funding - total_slippage  (consistency identity; total_pnl itself not double counting slippage)
 """
 from __future__ import annotations
 

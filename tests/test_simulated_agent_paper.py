@@ -149,6 +149,15 @@ def test_advisory_mode_does_not_execute(tmp_path):
 
 
 # ---------- complete paper lifecycle + accounting ----------
+def _net(pos, raw_exit, cfg, broker):
+    sgn = 1 if pos.side == "long" else -1
+    slip = broker._slippage_pct; qty = pos.qty
+    exit_fill = raw_exit * (1 - sgn * slip); entry_fill = pos.entry
+    fee_open = entry_fill * qty * cfg.taker_fee; fee_close = exit_fill * qty * cfg.taker_fee
+    gross = (exit_fill - entry_fill) * sgn * qty
+    return gross - fee_open - fee_close
+
+
 def test_complete_paper_trade_lifecycle_and_accounting(tmp_path):
     cfg = _cfg(); agent = SimulatedAgent(mode="enter", skill_id="controlled_test_skill")
     runner, broker, mem, ex = _paper_runner(tmp_path, cfg, agent)
@@ -164,10 +173,8 @@ def test_complete_paper_trade_lifecycle_and_accounting(tmp_path):
     # ---- take profit ----
     realized_before = runner.risk.state.realized_pnl_today; trades_before = mem.trade_count()
     broker.update_price(SYM, target); exits = broker.check_exits(); assert exits and exits[0][2] == "virtual_take_profit"
-    gross = (target - entry) * sgn * qty
     for p, px, why in exits: runner._close(p, px, why)
-    fees = entry * qty * cfg.taker_fee + target * qty * cfg.taker_fee
-    pnl_net = gross - fees                                                                # independent net pnl
+    pnl_net = _net(pos, target, cfg, broker)                                              # independent net pnl (adverse slip-on-fill + fees on actual fills)
     assert abs((runner.risk.state.realized_pnl_today - realized_before) - pnl_net) < 1e-9
     assert len(runner.risk.state.positions) == 0 and broker.open_positions() == [] and mem.trade_count() == trades_before + 1
     # no double count
@@ -182,11 +189,9 @@ def test_stop_loss_execution_and_pnl(tmp_path):
     pos = broker._positions[SYM]; sgn = 1 if pos.side == "long" else -1; entry, qty, stop = pos.entry, pos.qty, pos.stop
     realized_before = runner.risk.state.realized_pnl_today
     broker.update_price(SYM, stop); exits = broker.check_exits(); assert exits and exits[0][2] == "virtual_stop_loss"
-    gross = (stop - entry) * sgn * qty
     for p, px, why in exits: runner._close(p, px, why)
-    fees = entry * qty * cfg.taker_fee + stop * qty * cfg.taker_fee
-    pnl_net = gross - fees
-    assert gross < 0 and abs((runner.risk.state.realized_pnl_today - realized_before) - pnl_net) < 1e-9
+    pnl_net = _net(pos, stop, cfg, broker)
+    assert pnl_net < 0 and abs((runner.risk.state.realized_pnl_today - realized_before) - pnl_net) < 1e-9
     assert broker.open_positions() == [] and runner.risk.state.consecutive_losses >= 1
 
 
@@ -224,10 +229,10 @@ def test_acceptance_one_trade_same_across_paperbroker_runner_risk_memory_api(tmp
     assert runner.tick(SYM, _frames(), _ctx2())["action"] == "entered"
     pos = broker._positions[SYM]; sgn = 1 if pos.side == "long" else -1
     entry, qty, target = pos.entry, pos.qty, pos.target
-    # independent expected (no slippage-on-fill in paper; slippage tracked separately; no funding)
-    gross = (target - entry) * sgn * qty
-    fee_open = entry * qty * cfg.taker_fee; fee_close = target * qty * cfg.taker_fee
-    expected_net = gross - fee_open - fee_close
+    # independent expected: adverse slip-on-fill + fees on actual fills; slippage embedded, not double-subtracted; no funding
+    slip = broker._slippage_pct; exit_fill = target * (1 - sgn * slip)
+    fee_open = entry * qty * cfg.taker_fee; fee_close = exit_fill * qty * cfg.taker_fee
+    gross = (exit_fill - entry) * sgn * qty; expected_net = gross - fee_open - fee_close
     risk_before = runner.risk.state.realized_pnl_today; pb_before = broker.realized_pnl_usd
     broker.update_price(SYM, target); exits = broker.check_exits(); assert exits
     for p, px, why in exits: runner._close(p, px, why)
@@ -276,3 +281,45 @@ def test_two_pass_skill_selection_changes_params_without_bypassing_safety(tmp_pa
     # with stricter min_score=0.99 the final candidate likely can't form -> no forced trade OR valid re-checked candidate
     assert out["action"] in ("entered", "skip", "veto", "execution_failed", "selected_skill_no_candidate:" + "", "no_skill_matches") or out["action"].startswith("selected_skill_no_candidate") or out["action"].startswith("schema_rejected")
     assert agent.calls >= 1
+
+
+def _paper_broker(tmp_path, cfg):
+    return PaperBroker(cfg, delegate=_NoNet(cfg))
+
+
+def test_funding_accrual_signed_idempotent_and_restart(tmp_path):
+    cfg = _cfg(); b = _paper_broker(tmp_path, cfg)
+    # open long qty=0.1 @100
+    b.place_entry(SYM, "long", 0.1, "fta_e", price=100.0)
+    pos = b._positions[SYM]; notional = 100.0 * pos.qty   # funding notional = mark_price * qty
+    t0 = int(pos.opened_ts * 1000)
+    # positive funding -> long PAYS; negative -> long RECEIVES; short mirror
+    f_pos = b.process_funding_event(SYM, "evt1", 0.001, t0 + 1000, mark_price=100.0)
+    assert abs(f_pos - (-notional * 0.001 * 1)) < 1e-12 and f_pos < 0
+    # idempotent: same event id again -> no duplicate
+    assert b.process_funding_event(SYM, "evt1", 0.001, t0 + 1000, mark_price=100.0) == 0.0
+    # multiple intervals accrue
+    f2 = b.process_funding_event(SYM, "evt2", 0.001, t0 + 2_000_000, mark_price=100.0); assert abs(f2 - f_pos) < 1e-12
+    # negative rate -> long receives
+    f3 = b.process_funding_event(SYM, "evt3", -0.001, t0 + 3_000_000, mark_price=100.0); assert abs(f3 - (notional * 0.001)) < 1e-12
+    accrued = b._entry_meta[SYM]["funding_usd"]; assert abs(accrued - (f_pos + f2 + f3)) < 1e-12
+    # persisted / restart idempotent
+    b.persist_path = str(tmp_path / "p.json"); b._persist()
+    b2 = _paper_broker(tmp_path, cfg); b2.persist_path = str(tmp_path / "p.json"); b2.restore()
+    assert b2.process_funding_event(SYM, "evt1", 0.001, t0 + 1000, mark_price=100.0) == 0.0    # already applied
+    # funding applied to close accounting net pnl
+    before = b.realized_pnl_usd; b.flatten(SYM, exit_price=100.0)
+    assert b.last_trade_result is not None and abs(b.last_trade_result.funding_usd - accrued) < 1e-9
+
+
+def test_funding_short_position_and_opened_between(tmp_path):
+    cfg = _cfg(); b = _paper_broker(tmp_path, cfg)
+    b.place_entry(SYM, "short", 0.1, "fta_e", price=100.0); pos = b._positions[SYM]; notional = 100.0 * pos.qty
+    # positive funding -> short RECEIVES
+    f = b.process_funding_event(SYM, "e", 0.001, int(pos.opened_ts * 1000) + 1000, mark_price=100.0)
+    assert abs(f - (notional * 0.001)) < 1e-12 and f > 0
+    # event before position opened -> excluded
+    f0 = b.process_funding_event(SYM, "e0", 0.001, int(pos.opened_ts * 1000) - 1000, mark_price=100.0); assert f0 == 0.0
+    # no reliable rate -> no fabricated funding
+    import math
+    assert b.process_funding_event(SYM, "x", float("nan"), int(pos.opened_ts * 1000) + 2000, mark_price=100.0) == 0.0

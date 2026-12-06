@@ -273,7 +273,7 @@ def compute_metrics(trades: List[TradeRecord], candidates: int, span_days: float
     m.total_fees = sum(t.fees_usd for t in trades)
     m.total_funding = sum(t.funding_usd for t in trades)
     m.total_slippage = sum(getattr(t, 'slippage_usd', 0.0) or 0.0 for t in trades)
-    m.total_pnl_gross = m.total_pnl + m.total_fees + m.total_funding                  # net + costs = gross
+    m.total_pnl_gross = m.total_pnl + m.total_fees + m.total_funding + m.total_slippage   # net + costs = gross
     m.gross_profit = sum(p for p in pnls if p > 0); m.gross_loss = -sum(p for p in pnls if p < 0)
     m.profit_factor = (m.gross_profit / m.gross_loss) if m.gross_loss > 0 else (float('inf') if m.gross_profit > 0 else 0.0)
     m.positive_after_cost_expectancy = m.expectancy_after_costs > 0 and m.n_trades > 0
