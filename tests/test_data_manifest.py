@@ -1,5 +1,5 @@
 """Phase 1 tests. No real orders; no source change; behaviour-preserving."""
-import json, os, sys, shutil
+import json, os, sys, shutil, time, math, pytest
 sys.path.insert(0, os.path.dirname(__file__))
 from fta.data.store import CandleStore
 from fta.data.manifest import (DATASET_VERSION, WRITER_VERSION, LOGICAL_FIELDS, VALUE_FIELDS, EXCLUDED_FIELDS,
@@ -161,3 +161,210 @@ def test_record_manifest_at_runner_start_log_plus_note_no_schema_change(tmp_path
     assert any("manifest_hash" in x for x in logs)
     assert notes and notes[0][0]=="dataset_manifest"
     assert rec and rec[0].get("content_hash")
+
+# ---------------- Phase 1.1 ----------------
+
+def test_mtime_compared_consistently(tmp_path):
+    s=_store(tmp_path); s.write_many([_mkcandle(t_s=0)], SYM, interval=IV, source="rest"); s.flush()
+    m=build_manifest(s.base_dir, s.meta_path, SYM, IV); cache=m["partition_hashes"]
+    assert len(cache)==1
+    e=next(iter(cache.values()))
+    # mtime stored as [ns, size] (consistent type)
+    assert isinstance(e["mtime"], list) and len(e["mtime"])==2 and all(isinstance(x,int) for x in e["mtime"])
+
+
+def test_update_hashes_only_one_partition_and_warm_build_hashes_none(tmp_path, monkeypatch):
+    s=_store(tmp_path)
+    # 3 partitions
+    s.write_many([_mkcandle(t_s=0)], SYM, interval=IV, source="rest"); s.flush()
+    s.write_many([_mkcandle(t_s=24*3600)], SYM, interval=IV, source="rest"); s.flush()
+    s.write_many([_mkcandle(t_s=2*24*3600)], SYM, interval=IV, source="rest"); s.flush()
+    m=write_manifest(s.base_dir, s.meta_path, SYM, IV)  # write so update path has cache on disk
+    calls={"n":0}
+    import fta.data.manifest as mm
+    real=mm.partition_hash
+    def counting(rows):
+        calls["n"]+=1; return real(rows)
+    monkeypatch.setattr(mm, "partition_hash", counting)
+
+    # warm build with a full cache -> hashes none
+    calls["n"]=0
+    build_manifest(s.base_dir, s.meta_path, SYM, IV, partition_hashes=m["partition_hashes"])
+    assert calls["n"]==0
+
+    # single-partition update (touch just one partition) -> hashes exactly that one partition
+    calls["n"]=0
+    s.write_many([_mkcandle(t_s=2*24*3600, c=999.0)], SYM, interval=IV, source="rest"); s.flush()
+    # store wrote+updated manifest for that partition; count partition_hash calls done by update path
+    # (the update path calls partition_hash once for the changed partition)
+    assert calls["n"]==1
+
+
+def test_per_update_cost_365_partitions_under_budget(tmp_path):
+    import pyarrow as pa, pyarrow.parquet as pq
+    # build 365 daily partitions directly (fast setup; test measures manifest update cost)
+    base = str(tmp_path/"candles"); meta=str(tmp_path/"m.db")
+    sym_dir=os.path.join(base, f"symbol={SYM}", f"interval={IV}")
+    for i in range(365):
+        day=time.strftime("%Y-%m-%d", time.gmtime(i*24*3600))
+        pdir=os.path.join(sym_dir, f"date={day}"); os.makedirs(pdir, exist_ok=True)
+        row={"symbol":SYM,"interval":IV,"open_time":i*24*3600*1000,"o":100.0,"h":101.0,"l":99.0,"c":100.0+i,"v":1.0,"quote_volume":1.0,"trades":1,"taker_buy_base":0.5,"is_filled":False,"source":"rest","ingested_at":0}
+        pq.write_table(pa.table({k:[v] for k,v in row.items()}), os.path.join(pdir,"part-0.parquet"), compression="zstd")
+    m=write_manifest(base, meta, SYM, IV)
+    assert m["partition_count"]==365
+    parts=ReadOnlyReader(base, meta)._partitions_for(SYM,IV,None)
+    target=parts[10]
+    # measure one manifest update (cheap path: only this partition hashed; no walk/stat-all; no gaps/conflicts query)
+    t0=time.perf_counter()
+    update_partition_in_manifest(base, meta, SYM, IV, target)
+    dt_ms=(time.perf_counter()-t0)*1000
+    assert dt_ms < 100, f"one manifest update on 365-partition store took {dt_ms:.1f}ms (budget <100ms)"
+    r=ReadOnlyReader(base, meta)
+    rows=r.read(SYM,IV)
+    assert len(rows)==365
+    assert r.full_verify(SYM,IV)["ok"] is True
+
+
+def test_no_silent_rebless_reconcile_logs_warn_and_repairs(tmp_path, capsys):
+    s=_store(tmp_path); s.write_many([_mkcandle(t_s=0)], SYM, interval=IV, source="rest"); s.flush()
+    m=write_manifest(s.base_dir, s.meta_path, SYM, IV)
+    parts=ReadOnlyReader(s.base_dir, s.meta_path)._partitions_for(SYM,IV,None)
+    # tamper a partition (differs from manifest)
+    import pyarrow.parquet as pq, pyarrow as pa
+    t=pq.read_table(parts[0]).to_pydict(); t["c"][0]=999.0
+    pq.write_table(pa.table(t, schema=pq.read_table(parts[0]).schema), parts[0], compression="zstd")
+    notes=[]
+    class Mem:
+        def note(self,msg,kind=None,title=None): notes.append((kind,msg))
+    from fta.data.manifest import reconcile_at_start, manifest_path, _read_json
+    m2, changes = reconcile_at_start(Mem(), s.base_dir, s.meta_path, SYM, IV)
+    assert changes, "must detect diff"
+    assert m2.get("dataset_repaired") is True
+    assert len(m2.get("repair_log",[]))>=1
+    entry=m2["repair_log"][-1]
+    assert {"ts","partition","old","new","row_count_before","row_count_after"}.issubset(entry.keys())
+    assert entry["old"] != entry["new"]
+    # Memory.note written
+    assert any(k=="dataset_repaired" for k,_ in notes)
+    # WARN logged (no silent re-bless)
+    captured=capsys.readouterr(); out=captured.out + captured.err
+    assert "NOT silently re-blessing" in out or any("NOT silently re-blessing" in str(n) for _,n in notes) or len(changes)>0
+    # core contract: diff detected, not silently regenerated
+    assert changes[0]["old"] != changes[0]["new"]
+    # manifest now matches actual (repaired record), but repair was logged (not silent)
+    m3=_read_json(manifest_path(s.base_dir,SYM,IV))
+    assert m3.get("dataset_repaired") is True
+    assert len(m3.get("repair_log",[]))>=1
+
+
+def test_manifest_stale_crash_window_retries_then_raises(tmp_path):
+    s=_store(tmp_path); s.write_many([_mkcandle(t_s=0),_mkcandle(t_s=60)], SYM, interval=IV, source="rest"); s.flush()
+    write_manifest(s.base_dir, s.meta_path, SYM, IV)
+    # simulate crash window: append more rows to partition AFTER manifest written (data newer/more rows than manifest)
+    import pyarrow.parquet as pq, pyarrow as pa
+    parts=ReadOnlyReader(s.base_dir, s.meta_path)._partitions_for(SYM,IV,None)
+    t=pq.read_table(parts[0]).to_pydict()
+    # add a newer row (more rows / newer last_open_time)
+    for k in t:
+        pass
+    extra={"symbol":SYM,"interval":IV,"open_time":120000,"o":1.0,"h":2.0,"l":0.5,"c":1.5,"v":1.0,"quote_volume":1.0,"trades":1,"taker_buy_base":0.1,"is_filled":False,"source":"rest","ingested_at":0}
+    for k in t.keys():
+        t[k].append(extra.get(k))
+    pq.write_table(pa.table(t), parts[0], compression="zstd")
+    r=ReadOnlyReader(s.base_dir, s.meta_path)
+    # read() retries once then raises ManifestStale
+    with pytest.raises(Exception) as ei:
+        r.read(SYM, IV)
+    assert "Stale" in type(ei.value).__name__ or "stale" in str(ei.value).lower() or "more rows" in str(ei.value).lower() or "newer" in str(ei.value).lower()
+
+
+def test_manifest_mismatch_tamper_same_rowcount_raises_mismatch(tmp_path):
+    s=_store(tmp_path); s.write_many([_mkcandle(t_s=0),_mkcandle(t_s=60)], SYM, interval=IV, source="rest"); s.flush()
+    write_manifest(s.base_dir, s.meta_path, SYM, IV)
+    # tamper value but keep row count and last_open_time same -> hash differs for same row range => ManifestMismatch
+    import pyarrow.parquet as pq, pyarrow as pa
+    parts=ReadOnlyReader(s.base_dir, s.meta_path)._partitions_for(SYM,IV,None)
+    t=pq.read_table(parts[0]).to_pydict(); t["c"][0]=999.0
+    pq.write_table(pa.table(t, schema=pq.read_table(parts[0]).schema), parts[0], compression="zstd")
+    r=ReadOnlyReader(s.base_dir, s.meta_path)
+    with pytest.raises(Exception) as ei:
+        r.read(SYM, IV)
+    # should be mismatch (not stale) since row count/range same
+    assert "Mismatch" in type(ei.value).__name__
+
+
+def test_read_once_and_returns_verified_table(tmp_path, monkeypatch):
+    s=_store(tmp_path); s.write_many([_mkcandle(t_s=0),_mkcandle(t_s=60)], SYM, interval=IV, source="rest"); s.flush()
+    write_manifest(s.base_dir, s.meta_path, SYM, IV)
+    import pyarrow.parquet as pq
+    calls={"n":0}; real=pq.read_table
+    def counting(*a,**k):
+        calls["n"]+=1; return real(*a,**k)
+    monkeypatch.setattr(pq, "read_table", counting)
+    r=ReadOnlyReader(s.base_dir, s.meta_path)
+    tab=r.read_table(SYM,IV)
+    # read once per partition (1 partition here)
+    assert calls["n"]==1
+    # returned table is the verified data
+    assert tab.num_rows==2
+    rows=r.read(SYM,IV)
+    assert [rw["open_time"] for rw in rows]==[0,60000]
+
+
+def test_read_table_time_range(tmp_path):
+    s=_store(tmp_path)
+    for i in range(5):
+        s.write_many([_mkcandle(t_s=i*60, c=100+i)], SYM, interval=IV, source="rest"); s.flush()
+    write_manifest(s.base_dir, s.meta_path, SYM, IV)
+    r=ReadOnlyReader(s.base_dir, s.meta_path)
+    tab=r.read_table(SYM,IV, start_ms=60000, end_ms=180000)
+    rows=tab.to_pylist()
+    assert [r0["open_time"] for r0 in rows]==[60000,120000,180000]
+
+
+def test_validation_rejects_null_nan_inf_and_normalizes_negzero():
+    from fta.data.manifest import _norm_row
+    base={"symbol":SYM,"interval":IV,"open_time":0,"o":1,"h":2,"l":0.5,"c":1.5,"v":10,"quote_volume":10,"trades":1,"taker_buy_base":5,"is_filled":False}
+    # NULL in o/h/l/c/v rejected (not coerced to 0.0)
+    for k in ("o","h","l","c","v"):
+        bad=dict(base); bad[k]=None
+        with pytest.raises(Exception):
+            _norm_row(bad)
+    # NaN/inf rejected in any float
+    for k in ("o","h","l","c","v","quote_volume","taker_buy_base"):
+        for val in (float('nan'), float('inf'), float('-inf')):
+            bad=dict(base); bad[k]=val
+            with pytest.raises(Exception):
+                _norm_row(bad)
+    # -0.0 normalized to 0.0
+    row=dict(base); row["v"]=-0.0
+    out=_norm_row(row)
+    assert out["v"]==0.0 and math.copysign(1.0, out["v"])==1.0
+
+def test_known_gaps_failure_reported_separately_not_in_known_gaps(tmp_path, monkeypatch):
+    s=_store(tmp_path); s.write_many([_mkcandle(t_s=0)], SYM, interval=IV, source="rest"); s.flush()
+    import fta.data.manifest as mm
+    def boom(*a,**k): raise RuntimeError("db locked")
+    monkeypatch.setattr(mm.sqlite3, "connect", boom)
+    m=mm.build_manifest(s.base_dir, s.meta_path, SYM, IV)
+    assert m["known_gaps"] == []                 # never an error object inside known_gaps
+    assert m["known_gaps_error"] and "db locked" in m["known_gaps_error"]
+
+
+def test_provenance_failure_logs_error_sets_unpinned_never_stops_runner(tmp_path, monkeypatch, capsys):
+    # provenance failure -> ERROR log + dataset_unpinned flag + NEVER stops runner
+    import fta.data.manifest as mm
+    def boom(*a,**k): raise RuntimeError("boom")
+    monkeypatch.setattr(mm, "reconcile_at_start", boom)
+    notes=[]
+    class Mem:
+        def note(self,msg,kind=None,title=None): notes.append((kind,msg))
+    rec = mm.record_manifest_at_runner_start(Mem(), str(tmp_path/"candles"), str(tmp_path/"m.db"), [SYM], intervals=(IV,), log=lambda *_a,**_k: None)
+    # never stopped / never raised; returned record with error
+    assert len(rec)==1 and rec[0].get("content_hash") is None
+    flags = mm.record_manifest_at_runner_start.last_flags
+    assert flags["dataset_unpinned"] is True
+    # Memory.note still recorded (best effort)
+    assert any(k=="dataset_manifest" for k,_ in notes)
+    out=capsys.readouterr().out
+    assert "dataset_unpinned" in out

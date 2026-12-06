@@ -160,7 +160,7 @@ class BackgroundRunner:
         self.history_days = int(history_days)
         self.runner_state = {"running": False, "started_ts": None, "last_tick_ts": None, "last_action": None,
                               "last_reason": None, "ticks": 0, "errors": [], "symbols": [], "data_healthy": None, "ws_connected": None,
-                              "data_status": {}}
+                              "data_status": {}, "dataset_unpinned": False, "dataset_repaired": False}
         self._runner_stop = threading.Event()
         self._runner_thread: dict = {"t": None}
         self._runner_lock = threading.Lock()
@@ -289,7 +289,11 @@ class BackgroundRunner:
             _mem = self.mem or getattr(self.app, "memory", None)
             record_manifest_at_runner_start(_mem, store.base_dir, store.meta_path,
                                             list(getattr(self.cfg, "symbols", []) or []), intervals=("1m",),
-                                            log=lambda *_a, **_k: None)   # durable recording via fta.log + Memory.note inside
+                                            log=lambda *_a, **_k: None, stop_event=self._runner_stop)   # durable recording via fta.log + Memory.note inside
+            _flags = getattr(record_manifest_at_runner_start, "last_flags", {}) or {}
+            with self._runner_lock:
+                self.runner_state["dataset_unpinned"] = bool(_flags.get("dataset_unpinned", False))
+                self.runner_state["dataset_repaired"] = bool(_flags.get("dataset_repaired", False))
         except Exception as e:  # noqa: BLE001
             from fta.log import warn as _warn; _warn(f"[runner] manifest recording failed: {e}")
         books = {}

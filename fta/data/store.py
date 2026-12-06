@@ -288,6 +288,9 @@ class CandleStore:
         tmp = path + ".tmp"
         pq.write_table(table, tmp, compression="zstd")
         os.replace(tmp, path)                                 # data atomic FIRST...
+        try:
+            from fta.data.manifest import _fsync_dir; _fsync_dir(os.path.dirname(path) or ".")
+        except Exception: pass
         try:                                                  # ...then manifest atomic AFTER data it describes (mid-crash safe)
             from fta.data.manifest import update_partition_in_manifest
             sym = out[0]["symbol"] if out else (rows[0]["symbol"] if rows else "")

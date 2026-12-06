@@ -18,6 +18,7 @@ trades table untouched; memory_db=':memory:' -> log line durable).
 from __future__ import annotations
 
 import hashlib
+import math
 import json
 import os
 import sqlite3
@@ -37,10 +38,16 @@ VALUE_FIELDS = ("o", "h", "l", "c", "v", "quote_volume", "trades", "taker_buy_ba
 EXCLUDED_FIELDS = ("ingested_at", "source")            # excluded from hash: re-ingestion doesn't change it
 
 MANIFEST_NAME = "manifest.json"
+_KNOWN_GAPS_ERROR = {"last": None}
 
 
 class ManifestMismatch(Exception):
-    """content_hash mismatch / missing manifest / missing partition / corrupted dataset. Fail closed."""
+    """content_hash mismatch / missing manifest / missing partition / corrupted dataset. Fail closed. NOT silently fallback."""
+
+
+class ManifestStale(Exception):
+    """Data has MORE or NEWER rows than the manifest describes (retryable; e.g. crash-window: partition replaced,
+    manifest not yet updated). Reader retries a stale read once after a short delay, then raises ManifestStale."""
 
 
 def _i64(x) -> bytes:
@@ -64,12 +71,25 @@ def _now_ms() -> int:
 
 
 def _norm_row(r: dict) -> dict:
+    """Validated raw row. REJECT NULL in o,h,l,c,v; reject NaN/inf in ANY float; do NOT coerce NULL->0.0;
+    normalize -0.0 -> 0.0. is_filled bool. (No silent repair.)"""
     out = dict(r)
-    out.setdefault("is_filled", False)
-    out["open_time"] = int(out["open_time"])
+    if out.get("symbol") is None: raise ValueError("NULL symbol")
+    if out.get("interval") is None: raise ValueError("NULL interval")
+    if out.get("open_time") is None: raise ValueError("NULL open_time")
+    try: out["open_time"] = int(out["open_time"])
+    except Exception as e: raise ValueError(f"invalid open_time {out.get('open_time')!r}") from e
     for k in ("o", "h", "l", "c", "v", "quote_volume", "taker_buy_base"):
-        out[k] = float(out.get(k, 0.0) or 0.0)
-    out["trades"] = int(out.get("trades", 0) or 0)
+        v = out.get(k)
+        if v is None: raise ValueError(f"NULL {k} (not coerced to 0.0)")          # reject NULL
+        try: f = float(v)
+        except Exception as e: raise ValueError(f"non-numeric {k} {v!r}") from e
+        if not math.isfinite(f): raise ValueError(f"NaN/inf {k} {v!r}")           # reject NaN + infinity in any float
+        out[k] = 0.0 if f == 0.0 else f                                            # normalize -0.0 -> 0.0
+    if out.get("trades") is None: raise ValueError("NULL trades")
+    try: out["trades"] = int(out["trades"])
+    except Exception as e: raise ValueError(f"invalid trades {out.get('trades')!r}") from e
+    if out["trades"] < 0: raise ValueError("negative trades")
     out["is_filled"] = bool(out.get("is_filled", False))
     return out
 
@@ -97,7 +117,7 @@ def partition_hash(rows: Iterable[dict]) -> str:
 def partition_hash_from_parquet(path: str) -> str:
     import pyarrow.parquet as pq
     table = pq.read_table(path)
-    return partition_hash(table.to_pylist())
+    return partition_hash([_norm_row(r) for r in table.to_pylist()])
 
 
 def rollup_hash(partition_hashes_in_sorted_order: Iterable[str]) -> str:
@@ -116,12 +136,24 @@ def manifest_path(store_base_dir: str, symbol: str, interval: str) -> str:
     return os.path.join(store_base_dir, f"symbol={symbol}", f"interval={interval}", MANIFEST_NAME)
 
 
+def _fsync_dir(dirpath: str) -> None:
+    """fsync directory after os.replace for crash-durable atomic rename."""
+    try:
+        fd = os.open(dirpath or ".", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _atomic_write_json(path: str, data: dict) -> None:
-    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    d = os.path.dirname(os.path.abspath(path)) or "."; os.makedirs(d, exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, sort_keys=True); f.flush(); os.fsync(f.fileno())
-    os.replace(tmp, path)
+    os.replace(tmp, path); _fsync_dir(d)                 # atomic + durable
 
 
 def _read_json(path: str) -> dict:
@@ -162,7 +194,10 @@ def _known_gaps(meta_path: str, symbol: str, interval: str) -> List[dict]:
         finally:
             conn.close()
     except Exception as e:  # noqa: BLE001
-        return [{"error": f"gaps read failed: {e}"}]   # surface; never hide known_gaps
+        # known_gaps failure -> NOT an element of known_gaps; separate known_gaps_error (raise-or-report)
+        _KNOWN_GAPS_ERROR["last"] = str(e)
+        return []                                          # never insert error object into known_gaps
+    _KNOWN_GAPS_ERROR["last"] = None
     return [{"start": int(r[0]), "end": int(r[1]), "status": r[2], "attempts": int(r[3] or 0), "filled_at": r[4]} for r in rows]
 
 
@@ -195,7 +230,8 @@ def build_manifest(store_base_dir: str, meta_path: str, symbol: str, interval: s
         except OSError:
             pass
         cached = cache.get(rel)
-        if cached and cached.get("mtime") == mtime_ns:
+        mt_list = [int(mtime_ns[0]), int(mtime_ns[1])] if mtime_ns else None
+        if cached and cached.get("mtime") == mt_list:
             ph = cached["partition_hash"]; pc = cached["row_count"]; pf = cached["filled_count"]
             pfirst = cached.get("first_open_time"); plast = cached.get("last_open_time")
         else:
@@ -204,18 +240,19 @@ def build_manifest(store_base_dir: str, meta_path: str, symbol: str, interval: s
             ph = partition_hash(rows); pc = len(rows); pf = sum(1 for r in rows if r["is_filled"])
             pfirst = min((r["open_time"] for r in rows), default=None); plast = max((r["open_time"] for r in rows), default=None)
         new_cache[rel] = {"partition_hash": ph, "row_count": pc, "filled_count": pf,
-                          "first_open_time": pfirst, "last_open_time": plast, "mtime": list(mtime_ns) if mtime_ns else None}
+                          "first_open_time": pfirst, "last_open_time": plast, "mtime": mt_list}
         row_count += pc; filled_count += pf
         if pfirst is not None:
             first = pfirst if first is None else min(first, pfirst)
         if plast is not None:
             last = plast if last is None else max(last, plast)
     content_hash = rollup_hash(v["partition_hash"] for v in new_cache.values()) if new_cache else hashlib.sha256(b"").hexdigest()
+    known_gaps = _known_gaps(meta_path, symbol, interval); kge = _KNOWN_GAPS_ERROR.get("last")
     return {
         "dataset_version": DATASET_VERSION, "schema": SCHEMA_NAME, "writer_version": WRITER_VERSION,
         "symbol": symbol, "interval": interval,
         "first_open_time": first, "last_open_time": last, "row_count": row_count,
-        "content_hash": content_hash, "known_gaps": _known_gaps(meta_path, symbol, interval),
+        "content_hash": content_hash, "known_gaps": known_gaps, "known_gaps_error": kge,
         "filled_count": filled_count, "conflict_count": _conflict_count(meta_path, symbol, interval),
         "created_at": _now_ms(), "partition_count": len(new_cache), "partition_hashes": new_cache,
     }
@@ -247,25 +284,71 @@ def manifest_hash(store_base_dir: str, symbol: str, interval: str) -> Optional[s
 
 def update_partition_in_manifest(store_base_dir: str, meta_path: str, symbol: str, interval: str,
                                  partition_path: str) -> dict:
-    """Incremental: recompute ONLY this partition's hash + merge cache; rewrite manifest atomically (data already
-    written atomically first). No 365-day rehash."""
+    """CHEAP WRITE PATH. Only update THIS partition's cached entry + recompute rolled content_hash from CACHED hashes.
+    Does NOT walk all partitions, NOT stat all, NOT query known_gaps/conflicts. Atomic + dir-fsync. Gaps/conflicts
+    refreshed only at runner start / day rollover / slow timer (write_manifest). No silent re-bless (see reconcile_at_start)."""
     mp = manifest_path(store_base_dir, symbol, interval)
-    prev_cache = {}
+    prev = {}
+    prev_row_count_total = 0; prev_filled_total = 0; first = None; last = None
     if os.path.exists(mp):
         try:
-            prev_cache = _read_json(mp).get("partition_hashes", {}) or {}
+            m0 = _read_json(mp); prev = (m0.get("partition_hashes", {}) or {})
         except Exception:
-            prev_cache = {}
+            prev = {}
     rel = partition_relpath(store_base_dir, partition_path)
-    st = os.stat(partition_path); mtime = (st.st_mtime_ns, st.st_size)
+    st = os.stat(partition_path); mtime = [int(st.st_mtime_ns), int(st.st_size)]
     import pyarrow.parquet as pq
-    rows = [_norm_row(r) for r in pq.read_table(partition_path).to_pylist()]
-    prev_cache[rel] = {"partition_hash": partition_hash(rows), "row_count": len(rows),
-                       "filled_count": sum(1 for r in rows if r["is_filled"]),
-                       "first_open_time": min((r["open_time"] for r in rows), default=None),
-                       "last_open_time": max((r["open_time"] for r in rows), default=None), "mtime": [mtime[0], mtime[1]]}
-    return write_manifest(store_base_dir, meta_path, symbol, interval, partition_hashes=prev_cache)
+    rows = [_norm_row(r) for r in pq.read_table(partition_path).to_pylist()]   # read this partition ONCE
+    ph = partition_hash(rows); pc = len(rows); pf = sum(1 for r in rows if r["is_filled"])
+    pfirst = min((r["open_time"] for r in rows), default=None); plast = max((r["open_time"] for r in rows), default=None)
+    old_entry = prev.get(rel)
+    old_row_count = (old_entry or {}).get("row_count", 0)
+    prev[rel] = {"partition_hash": ph, "row_count": pc, "filled_count": pf,
+                 "first_open_time": pfirst, "last_open_time": plast, "mtime": mtime}
+    # recompute rollup + totals FROM CACHED hashes only; no rescan
+    content_hash = rollup_hash(v["partition_hash"] for v in prev.values())
+    row_count = sum(int(v.get("row_count", 0)) for v in prev.values())
+    filled_count = sum(int(v.get("filled_count", 0)) for v in prev.values())
+    for v in prev.values():
+        f = v.get("first_open_time"); l = v.get("last_open_time")
+        if f is not None: first = f if first is None else min(first, f)
+        if l is not None: last = l if last is None else max(last, l)
+    # retain known_gaps / conflict_count / known_gaps_error from previous manifest (NOT re-queried here)
+    keep = {}
+    if os.path.exists(mp):
+        try:
+            m0 = _read_json(mp)
+            keep = {k: m0.get(k) for k in ("known_gaps", "known_gaps_error", "conflict_count", "created_at", "repair_log", "dataset_repaired") if k in m0}
+        except Exception:
+            keep = {}
+    out = {"dataset_version": DATASET_VERSION, "schema": SCHEMA_NAME, "writer_version": WRITER_VERSION,
+           "symbol": symbol, "interval": interval, "first_open_time": first, "last_open_time": last,
+           "row_count": row_count, "content_hash": content_hash, "filled_count": filled_count,
+           "partition_count": len(prev), "partition_hashes": prev, "created_at": _now_ms()}
+    out.setdefault("known_gaps", []); out.setdefault("known_gaps_error", None); out.setdefault("conflict_count", 0)
+    out.update(keep)
+    _atomic_write_json(mp, out); return out
 
+
+
+_SCHEMA_FIELDS = ("symbol","interval","open_time","o","h","l","c","v","quote_volume","trades","taker_buy_base","is_filled","source","ingested_at")
+
+def _arrow_type(k):
+    import pyarrow as pa
+    if k in ("open_time","trades","ingested_at"): return pa.int64()
+    if k == "is_filled": return pa.bool_()
+    if k in ("symbol","interval","source"): return pa.string()
+    return pa.float64()
+
+def _filter_time(table, start_ms, end_ms):
+    import pyarrow.compute as pc
+    ot = table.column("open_time")
+    mask = None
+    if start_ms is not None:
+        m = pc.greater_equal(ot, start_ms); mask = m if mask is None else pc.and_(mask, m)
+    if end_ms is not None:
+        m = pc.less_equal(ot, end_ms); mask = m if mask is None else pc.and_(mask, m)
+    return table.filter(mask) if mask is not None else table
 
 class ReadOnlyReader:
     """Thin read-only dataset layer. Verifies manifest hash. Clear error on mismatch. NO silent fallback."""
@@ -288,40 +371,66 @@ class ReadOnlyReader:
             return sorted(partitions, key=lambda p: partition_relpath(self.base, p))
         return _partitions_on_disk(self.base, symbol, interval)
 
-    def _verify(self, symbol: str, interval: str, parts: List[str], manifest: dict) -> None:
+    def _read_verified_partition(self, path: str, cache_entry: dict):
+        """Read partition ONCE; hash the in-memory table; return SAME table. ManifestStale vs ManifestMismatch."""
+        import pyarrow.parquet as pq
+        table = pq.read_table(path)                                          # read once
+        rows = [_norm_row(r) for r in table.to_pylist()]
+        actual = partition_hash(rows)
+        ce = cache_entry or {}
+        actual_rc = len(rows)
+        actual_first = min((r["open_time"] for r in rows), default=None)
+        actual_last = max((r["open_time"] for r in rows), default=None)
+        # ManifestStale: data has MORE or NEWER rows than manifest (crash-window; retryable)
+        if ce.get("row_count") is not None and actual_rc > int(ce["row_count"]):
+            raise ManifestStale(f"data has more rows than manifest: {os.path.basename(path)} manifest_row_count={ce['row_count']} actual={actual_rc}")
+        if ce.get("last_open_time") is not None and actual_last is not None and int(actual_last) > int(ce["last_open_time"]):
+            raise ManifestStale(f"data has newer rows than manifest: {os.path.basename(path)} manifest_last={ce['last_open_time']} actual_last={actual_last}")
+        # ManifestMismatch: hash differs for the same row range (corruption; NOT silently fallback)
+        if actual != ce.get("partition_hash"):
+            raise ManifestMismatch(f"partition content_hash mismatch: {os.path.basename(path)} manifest={ce.get('partition_hash')} actual={actual}")
+        return table, rows
+
+    def read_table(self, symbol: str, interval: str, start_ms: Optional[int] = None, end_ms: Optional[int] = None,
+                   partitions: Optional[List[str]] = None):
+        """Return a pyarrow.Table of raw validated candles. Read each partition ONCE; verify manifest hash; return the
+        SAME in-memory table verified. Time-range filter `start_ms<=open_time<=end_ms`. Raises ManifestMismatch/Stale."""
+        import pyarrow as pa
+        manifest = self.read_manifest(symbol, interval)
         cache = manifest.get("partition_hashes", {}) or {}
-        rels = [partition_relpath(self.base, p) for p in parts]
-        # verify ONLY the partitions being read
-        for p, rel in zip(parts, rels):
+        parts = self._partitions_for(symbol, interval, partitions)
+        tables = []
+        for p in parts:
             if not os.path.exists(p):
-                raise ManifestMismatch(f"partition missing: {rel}")
-            actual = partition_hash_from_parquet(p)
+                raise ManifestMismatch(f"partition missing: {p}")
+            rel = partition_relpath(self.base, p)
             if rel not in cache:
                 raise ManifestMismatch(f"partition not in manifest: {rel}")
-            if cache[rel].get("partition_hash") != actual:
-                raise ManifestMismatch(f"partition content_hash mismatch: {rel} (manifest={cache[rel].get('partition_hash')} actual={actual})")
-        if partitions_not_full(parts, self._partitions_for(symbol, interval, None)):
-            # reading a subset: verify subset's rolled hash against recomputed subset, not global; global checked in full_verify
-            pass
-        # recomputed rolled hash over READ partitions must match recomputation; global content_hash checked only for full set
-        read_rollup = rollup_hash(cache[r]["partition_hash"] for r in sorted(rels))
-        # no silent fallback: if reading all partitions, rolled hash must equal manifest.content_hash
+            table, _rows = self._read_verified_partition(p, cache[rel])
+            tables.append(table)
+        # verify global rolled hash when reading the full set (even if no partitions remain -> clear error, no silent fallback)
         all_rels = sorted(partition_relpath(self.base, p) for p in self._partitions_for(symbol, interval, None))
-        if sorted(rels) == all_rels:
-            if read_rollup != manifest.get("content_hash"):
-                raise ManifestMismatch(f"content_hash mismatch for {symbol}/{interval}: manifest={manifest.get('content_hash')} recomputed={read_rollup}")
+        rels = sorted(partition_relpath(self.base, p) for p in parts)
+        if rels == all_rels:
+            rolled = rollup_hash(cache[r]["partition_hash"] for r in sorted(rels) if r in cache)
+            if rolled != manifest.get("content_hash"):
+                raise ManifestMismatch(f"content_hash mismatch {symbol}/{interval}: manifest={manifest.get('content_hash')} recomputed={rolled}")
+        if not tables:
+            return pa.table({k: pa.array([], type=_arrow_type(k)) for k in _SCHEMA_FIELDS})
+        out = pa.concat_tables(tables)
+        if start_ms is not None or end_ms is not None:
+            out = _filter_time(out, start_ms, end_ms)
+        return out
 
     def read(self, symbol: str, interval: str, partitions: Optional[List[str]] = None) -> List[dict]:
-        """Return raw validated candles for verified partitions. Raise ManifestMismatch on any mismatch."""
-        manifest = self.read_manifest(symbol, interval)
-        parts = self._partitions_for(symbol, interval, partitions)
-        self._verify(symbol, interval, parts, manifest)
-        import pyarrow.parquet as pq
-        rows = []
-        for p in parts:
-            rows.extend(_norm_row(r) for r in pq.read_table(p).to_pylist())
-        rows.sort(key=lambda r: r["open_time"])
-        return rows
+        """Thin convenience over read_table(): verified raw candles sorted by open_time. ManifestStale retried once."""
+        def _go():
+            t = self.read_table(symbol, interval, partitions=partitions)
+            rows = [_norm_row(r) for r in t.to_pylist()]; rows.sort(key=lambda r: r["open_time"]); return rows
+        try:
+            return _go()
+        except ManifestStale:
+            time.sleep(0.02); return _go()                                   # retry stale read once; then raise ManifestStale
 
     def full_verify(self, symbol: str, interval: str) -> dict:
         """Separate full-dataset verification (not implied by read()). Recomputes every partition + rolled hash."""
@@ -353,35 +462,120 @@ def reader(store_base_dir: str, meta_path: Optional[str] = None) -> ReadOnlyRead
     return ReadOnlyReader(store_base_dir, meta_path=meta_path)
 
 
+def reconcile_at_start(mem, store_base_dir: str, meta_path: str, symbol: str, interval: str, stop_event=None) -> tuple:
+    """NO SILENT RE-BLESS. At runner start, compare each partition vs EXISTING manifest. For any partition that differs:
+    WARN log (partition, old hash, new hash, row_count before/after), append bounded repair_log in manifest
+    (timestamp,partition,old,new,row_count before/after), Memory.note. Never regenerate quietly. Refresh known_gaps/
+    conflicts at runner start. Returns (manifest, changes). `dataset_repaired` flag."""
+    from fta.log import warn as _warn
+    mp = manifest_path(store_base_dir, symbol, interval)
+    prev = None; old_cache = {}
+    if os.path.exists(mp):
+        try:
+            prev = _read_json(mp); old_cache = (prev.get("partition_hashes", {}) or {})
+        except Exception:
+            prev = None; old_cache = {}
+    parts = _partitions_on_disk(store_base_dir, symbol, interval)
+    changes = []
+    for p in parts:
+        if stop_event is not None and getattr(stop_event, "is_set", lambda: False)():
+            break
+        rel = partition_relpath(store_base_dir, p)
+        old_entry = old_cache.get(rel)
+        old_hash = (old_entry or {}).get("partition_hash"); old_rc = (old_entry or {}).get("row_count")
+        try:
+            st = os.stat(p); mt = [int(st.st_mtime_ns), int(st.st_size)]
+        except Exception:
+            mt = None
+        # cheap compare: unchanged mtime+size vs manifest cache => no diff (no hash). Hash only when different/missing.
+        if old_entry is not None and mt is not None and old_entry.get("mtime") == mt:
+            continue
+        try:
+            table_rows = [_norm_row(r) for r in __import__("pyarrow.parquet", fromlist=["read_table"]).read_table(p).to_pylist()]
+            actual = partition_hash(table_rows); rc = len(table_rows)
+        except Exception as e:  # noqa: BLE001
+            actual = f"ERROR:{e}"; rc = None
+        if old_entry is None or old_hash != actual or old_rc != rc:
+            change = {"ts": _now_ms(), "partition": rel, "old": old_hash, "new": actual,
+                      "row_count_before": old_rc, "row_count_after": rc, "mtime": mt}
+            changes.append(change)
+            _warn(f"dataset partition differs from manifest; NOT silently re-blessing: partition={rel} old_hash={old_hash} new_hash={actual} row_count_before={old_rc} row_count_after={rc}")
+    # partitions in cache no longer on disk
+    on_disk_rels = {partition_relpath(store_base_dir, p) for p in parts}
+    for rel in old_cache:
+        if rel not in on_disk_rels:
+            change = {"ts": _now_ms(), "partition": rel, "old": old_cache[rel].get("partition_hash"), "new": None,
+                      "row_count_before": old_cache[rel].get("row_count"), "row_count_after": 0}
+            changes.append(change); _warn(f"dataset partition missing vs manifest: partition={rel} old_hash={old_cache[rel].get('partition_hash')}")
+    m = write_manifest(store_base_dir, meta_path, symbol, interval)   # refresh gaps/conflicts at runner start
+    # preserve prior repair log
+    prev_log = list((prev or {}).get("repair_log", []))
+    if changes:
+        log = (prev_log + changes)[-50:]                                  # bounded
+        m["repair_log"] = log; m["dataset_repaired"] = True
+        _atomic_write_json(mp, m)
+        if mem is not None and hasattr(mem, "note"):
+            for ch in changes:
+                try: mem.note(f"dataset_repaired partition={ch['partition']} old={ch['old']} new={ch['new']} row_count {ch['row_count_before']}->{ch['row_count_after']}", kind="dataset_repaired", title="manifest repair")
+                except Exception: pass
+    else:
+        if prev_log:
+            m["repair_log"] = prev_log; m["dataset_repaired"] = bool((prev or {}).get("dataset_repaired", False))
+        elif prev and prev.get("dataset_repaired"):
+            m["dataset_repaired"] = True
+        if (m.get("repair_log") or m.get("dataset_repaired")) and prev:
+            _atomic_write_json(mp, m)
+    return m, changes
+
+
 def record_manifest_at_runner_start(mem, store_base_dir: str, meta_path: str, symbols, intervals=("1m",),
-                                    log=None) -> List[dict]:
+                                    log=None, stop_event=None) -> List[dict]:
     """Record manifest hash at runner start. log line (durable) + Memory.note. NO schema change; trades untouched;
-    memory_db=':memory:' -> log line durable. `mem` optional Memory. Not order code."""
+    memory_db=':memory:' -> log line durable. `mem` optional Memory. Not order code. NO SILENT RE-BLESS (reconcile_at_start).
+    Provenance failure -> ERROR log + `dataset_unpinned` + NEVER stops runner. `dataset_repaired` flag."""
     log = log or (lambda msg, level="info": None)
-    recorded = []
+    recorded = []; dataset_unpinned = False; dataset_repaired = False
     for sym in symbols:
         for interval in intervals:
             try:
-                m = write_manifest(store_base_dir, meta_path, sym, interval)
+                m, changes = reconcile_at_start(mem, store_base_dir, meta_path, sym, interval, stop_event=stop_event)
+                if changes: dataset_repaired = True
             except Exception as e:  # noqa: BLE001
                 m = {"symbol": sym, "interval": interval, "error": str(e), "content_hash": None}
+                changes = []
+                dataset_unpinned = True
+                try:
+                    from fta.log import error as _err; _err(f"dataset provenance FAILED; dataset_unpinned; NOT stopping runner: symbol={sym} interval={interval} err={e}")
+                except Exception: pass
+                try: log(f"[runner] dataset provenance FAILED dataset_unpinned symbol={sym} interval={interval} err={e}", "error")
+                except Exception: pass
             h = m.get("content_hash")
             line = (f"dataset_manifest symbol={sym} interval={interval} dataset_version={m.get('dataset_version')} "
                     f"writer_version={m.get('writer_version')} manifest_hash={h} row_count={m.get('row_count')} "
                     f"filled_count={m.get('filled_count')} known_gaps={len(m.get('known_gaps', []) or [])} "
-                    f"conflict_count={m.get('conflict_count')} first_open_time={m.get('first_open_time')} last_open_time={m.get('last_open_time')}")
-            try:
-                log(f"[runner] {line}", "info")
-            except Exception:
-                pass
+                    f"known_gaps_error={m.get('known_gaps_error')} conflict_count={m.get('conflict_count')} "
+                    f"first_open_time={m.get('first_open_time')} last_open_time={m.get('last_open_time')} "
+                    f"dataset_repaired={bool(changes)} dataset_unpinned={h is None}")
+            try: log(f"[runner] {line}", "info")
+            except Exception: pass
             try:
                 from fta.log import info as _info; _info(line)
-            except Exception:
-                pass
+            except Exception: pass
+            if h is None: dataset_unpinned = True
             if mem is not None and hasattr(mem, "note"):
-                try:
-                    mem.note(line, kind="dataset_manifest", title=f"manifest {sym}/{interval}")
-                except Exception:
-                    pass
+                try: mem.note(line, kind="dataset_manifest", title=f"manifest {sym}/{interval}")
+                except Exception: pass
             recorded.append(m)
-    return recorded
+    # expose flags on returned structure for runner status
+    if recorded is not None:
+        pass
+    recorded_flags = {"dataset_unpinned": dataset_unpinned, "dataset_repaired": dataset_repaired}
+    try:
+        record_manifest_at_runner_start.last_flags = recorded_flags
+    except Exception: pass
+    # return list but also stash flags
+    _ret = recorded
+    _ret_flags = recorded_flags
+    # can't attach to list; caller reads `record_manifest_at_runner_start.last_flags`
+    return _ret
+
