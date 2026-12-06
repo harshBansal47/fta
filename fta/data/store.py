@@ -620,6 +620,8 @@ class CandleBook:
         self.last_open_time_ms: Optional[int] = None
         self.confirmed_holes: set = set()
         self._history_frame_cache = {}
+        self._tf_series_cache: Dict[str, tuple] = {}        # tf -> (m1_epoch, strict series); exact-equivalent to _derive_strict
+        self._m1_epoch = 0                                  # bumped on every in-memory 1m mutation
 
     def hydrate(self, end_ms: Optional[int] = None) -> None:
         end_ms = int(end_ms or _now_ms())
@@ -629,6 +631,7 @@ class CandleBook:
             self._m1 = rows[-self.maxlen:]
             self.last_open_time_ms = int(self._m1[-1].t) * 1000 if self._m1 else None
             self.healthy = self._is_contiguous_locked(end_ms)
+            self._bump_epoch()
 
     def _is_contiguous_locked(self, end_ms: int) -> bool:
         """Healthy only if the WHOLE window needed for the slowest frame is gap-free. A hole anywhere in it would
@@ -678,6 +681,7 @@ class CandleBook:
             self._m1 = [by_t[t] for t in sorted(by_t)][-self.maxlen:]
             self.last_open_time_ms = int(self._m1[-1].t) * 1000 if self._m1 else None
             self.healthy = self._is_contiguous_locked(int(end_ms or _now_ms()))
+            self._bump_epoch()
         return mismatches
 
     def on_closed_1m(self, c: Candle, end_ms: Optional[int] = None) -> bool:
@@ -693,6 +697,7 @@ class CandleBook:
                 if len(self._m1) > self.maxlen:
                     self._m1 = self._m1[-self.maxlen:]
                 self.last_open_time_ms = ot
+                self._bump_epoch()
             else:
                 return False
             self.healthy = self._is_contiguous_locked(int(end_ms or _now_ms()))
@@ -701,6 +706,18 @@ class CandleBook:
     def snapshot_1m(self) -> List[Candle]:
         with self._lock:
             return list(self._m1)
+
+    def _bump_epoch(self) -> None:
+        self._m1_epoch += 1
+
+    def _derive_strict_cached(self, m1: List[Candle], tf: str) -> List[Candle]:
+        """Exact-equivalent to _derive_strict, memoized per tf and bumped on any 1m mutation; rebuild once per change."""
+        ent = self._tf_series_cache.get(tf)
+        if ent is not None and ent[0] == self._m1_epoch:
+            return ent[1]
+        series = self._derive_strict(m1, tf)
+        self._tf_series_cache[tf] = (self._m1_epoch, series)
+        return series
 
     def _derive_strict(self, m1: List[Candle], tf: str) -> List[Candle]:
         # exclude filled candles from signal/indicator data (they create gaps -> no entry)
@@ -753,7 +770,7 @@ class CandleBook:
             else:
                 if len(m1) < (tf_warmup + 5) * (TF_SECONDS[tf] // 60):
                     continue
-                series = self._derive_strict(m1, tf)
+                series = self._derive_strict_cached(m1, tf)
             if len(series) < tf_warmup + 5:
                 continue            # cannot warm up from this much history; do not waste time deriving it
             fr = compute_frame(series, swing_lookback=10, warmup=tf_warmup)
