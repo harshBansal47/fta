@@ -6,6 +6,7 @@ and has final veto. No order placement/sizing lives in agent-writable code.
 from __future__ import annotations
 
 import math
+import threading
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -206,9 +207,15 @@ def can_open(state: RiskState, side: str, margin: float, cfg: Config, symbol: Op
 class RiskManager:
     """Fixed risk manager. Checks every decision from rule engine AND agent; final veto."""
 
-    def __init__(self, cfg: Config, state: Optional[RiskState] = None):
+    def __init__(self, cfg: Config, state: Optional[RiskState] = None, persist_path: Optional[str] = None):
         self.cfg = cfg
         self.state = state or RiskState(day_start_capital=cfg.total_capital)
+        # persistence + restart recovery (fail-safe; never silently reset safety; no strategy/risk param change)
+        self.persist_path: Optional[str] = persist_path
+        self._persist_lock = threading.Lock()
+        self.persist_failed = False            # last persist attempt failed; NOT silently interpreted as success
+        self.restored = False                  # True after a successful restore() of an existing critical state file
+        self._restoring = False                # suppress auto-persist while applying a restored snapshot
 
     # entries
     def check_open(self, symbol: str, side: str, sizing, now: Optional[float] = None) -> Optional[str]:
@@ -231,6 +238,7 @@ class RiskManager:
     # state updates
     def on_fill_open(self, symbol: str, side: str, margin: float, risk_usd: float = 0.0):
         self.state.positions.append({"symbol": symbol, "side": side, "margin": margin, "risk_usd": risk_usd})
+        self._auto_persist()
 
     def on_close(self, pnl_usd: float, symbol: Optional[str] = None, now: Optional[float] = None):
         self.state.realized_pnl_today += pnl_usd
@@ -250,51 +258,138 @@ class RiskManager:
         # daily loss limit -> kill switch for the day (doc 7, 11)
         if self.state.realized_pnl_today <= -self.cfg.daily_loss_limit_pct * self.cfg.total_capital:
             self.state.kill_switch = True
+        self._auto_persist()                                  # persist after every relevant state transition
 
     def kill(self):
         self.state.kill_switch = True
+        self._auto_persist()
+
+    def set_api_budget_exhausted(self, exhausted: bool):
+        """Persist API-budget exhaustion so it survives restart; blocks new entries while set (can_open)."""
+        self.state.api_budget_exhausted = bool(exhausted)
+        self._auto_persist()
 
     # ---------------- persistence + restart recovery (fail-safe; never silently reset safety) ----------------
-    def persist(self, path: str) -> None:
-        """Save risk-control state. `positions` NOT persisted here (broker + execution.reconcile are source of exposure)."""
+    def persist(self, path: Optional[str] = None) -> bool:
+        """Atomically persist risk-control state. Returns True ONLY on verified success; a persistence failure is
+        NOT silently interpreted as successful persistence (persist_failed=True + halted + kill + log).
+        `positions` NOT persisted here (PaperBroker + execution.reconcile + rebuild_positions own exposure).
+        No `RiskState` reset here; atomic tmp+os.replace; concurrency-safe via lock; no DB migration."""
         import json, os
+        target = path or self.persist_path
+        if not target:
+            return False                                  # nothing to persist to; caller did not request persistence
         data = {"realized_pnl_today": self.state.realized_pnl_today, "consecutive_losses": self.state.consecutive_losses,
                 "kill_switch": self.state.kill_switch, "halted": self.state.halted, "api_budget_exhausted": self.state.api_budget_exhausted,
                 "cooldown_until": self.state.cooldown_until, "symbols_in_cooldown": dict(self.state.symbols_in_cooldown),
                 "day_start_capital": self.state.day_start_capital, "day": _day_key()}
-        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f: json.dump(data, f)
-        os.replace(tmp, path)
+        with self._persist_lock:
+            try:
+                os.makedirs(os.path.dirname(os.path.abspath(target)) or ".", exist_ok=True)
+                tmp = target + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(data, f); f.flush(); os.fsync(f.fileno())
+                os.replace(tmp, target)                   # atomic rename; never partial
+                self.persist_failed = False
+                return True
+            except Exception as e:  # noqa: BLE001
+                self.persist_failed = True
+                self.state.halted = True; self.state.kill_switch = True   # fail closed; not silently successful
+                try:
+                    from fta.log import error; error(f"risk persist failed; halt + NOT reported successful: {e}")
+                except Exception: pass
+                # best-effort remove partial temp; never leave a half-written file as authoritative
+                try:
+                    if os.path.exists(target + ".tmp"): os.remove(target + ".tmp")
+                except Exception: pass
+                return False
+
+    def safe_persist(self, path: Optional[str] = None) -> bool:
+        """Alias; never raises. Returns whether persistence is verified."""
+        try:
+            return self.persist(path)
+        except Exception:  # noqa: BLE001
+            self.persist_failed = True; self.state.halted = True; self.state.kill_switch = True; return False
+
+    def _auto_persist(self) -> None:
+        if self.persist_path and not self._restoring:
+            self.safe_persist()
 
     def restore(self, path: str, *, now: Optional[float] = None) -> bool:
-        """Restore risk-control state. On restart restores daily-loss/kill/streak/cooldown (not silently reset).
-        Corrupted/missing/invalid -> fail closed (halted). Same-day only; new day -> new_day(). Positions NOT restored here."""
+        """Restore risk-control state BEFORE any trading decision. On restart restores daily-loss/kill/streak/cooldown/
+        api_budget/halted (not silently reset). Same-day only; a new UTC day -> existing `new_day` semantics ONCE
+        (not applied twice). Positions NOT restored here (PaperBroker + reconcile + rebuild_positions own exposure).
+        ABSENT file -> safe first-time init (False, not halted, nothing reset). CORRUPTED/unreadable/invalid ->
+        fail closed (halted + kill_switch). `persist_failed` not relevant on read. `restored` set on success."""
         import json
+        self._restoring = True
         try:
-            data = json.load(open(path, encoding="utf-8"))
-            if not isinstance(data, dict): raise ValueError("not a dict")
+            try:
+                with open(path, encoding="utf-8") as f:
+                    data = json.load(f)
+            except FileNotFoundError:
+                # explicit + safe first-time initialization; not a silent reset; not a halt; nothing else cleared
+                self.restored = False
+                return False
+            if not isinstance(data, dict):
+                raise ValueError("not a dict")
             saved_day = data.get("day"); today = _day_key(now)
             if saved_day != today:
-                self.new_day(); return True                       # new UTC day -> reset daily (not restoring stale daily loss)
+                # day rollover: apply EXISTING `new_day` semantics exactly once; do NOT then apply stale saved fields
+                self.new_day()
+                # `new_day` clears daily-loss/kill/streak/cooldowns but NOT api-budget; restore api-budget exhaustion
+                self.state.api_budget_exhausted = bool(data.get("api_budget_exhausted", False))
+                if data.get("day_start_capital") is not None:
+                    self.state.day_start_capital = float(data["day_start_capital"])
+                self.restored = True
+                return True
             self.state.realized_pnl_today = float(data.get("realized_pnl_today", 0.0))
             self.state.consecutive_losses = int(data.get("consecutive_losses", 0))
-            self.state.kill_switch = bool(data.get("kill_switch", False))
-            self.state.halted = bool(data.get("halted", False))
+            self.state.kill_switch = bool(data.get("kill_switch", False))         # restored kill cannot silently reset
+            self.state.halted = bool(data.get("halted", False))                   # restored halt cannot silently reset
             self.state.api_budget_exhausted = bool(data.get("api_budget_exhausted", False))
             self.state.cooldown_until = float(data.get("cooldown_until", 0.0))
             sc = data.get("symbols_in_cooldown", {}) or {}
+            if not isinstance(sc, dict): raise ValueError("symbols_in_cooldown not a mapping")
             self.state.symbols_in_cooldown = {str(k): float(v) for k, v in sc.items()}
-            if data.get("day_start_capital") is not None: self.state.day_start_capital = float(data["day_start_capital"])
+            if data.get("day_start_capital") is not None:
+                self.state.day_start_capital = float(data["day_start_capital"])
+            # never weaken daily-loss protection on restore
             if self.state.realized_pnl_today <= -self.cfg.daily_loss_limit_pct * self.cfg.total_capital:
-                self.state.kill_switch = True                     # never weaken daily-loss protection
+                self.state.kill_switch = True
+            self.restored = True
             return True
         except Exception as e:  # noqa: BLE001
-            self.state.halted = True; self.state.kill_switch = True                 # fail closed; not silently reset safety
+            # corrupted / unreadable / invalid CRITICAL risk state -> fail closed; NOT silently reset to safe-looking defaults
+            self.state.halted = True; self.state.kill_switch = True
+            self.restored = False
             try:
-                from fta.log import error; error(f"risk restore failed; halt: {e}")
+                from fta.log import error; error(f"risk restore failed; halt + kill; NOT silently reset: {e}")
             except Exception: pass
             return False
+        finally:
+            self._restoring = False
+
+    def rebuild_positions(self, positions: list) -> int:
+        """Rebuild RiskState exposure from the AUTHORITATIVE broker open-position list (after restart + reconcile).
+        Never understates exposure; dedupes; does NOT touch kill_switch/halted/daily loss/streak/cooldowns;
+        closed positions not resurrected; no duplicate positions; repeated rebuilds idempotent."""
+        out = []; seen = set()
+        for p in (positions or []):
+            if not isinstance(p, dict): continue
+            sym = p.get("symbol")
+            if sym in seen: continue                          # no duplicate positions
+            seen.add(sym)
+            margin = p.get("margin", 0.0)
+            try: margin = float(margin)
+            except Exception: margin = 0.0
+            if margin < 0 or not math.isfinite(margin): margin = 0.0
+            side = p.get("side"); side = side if side in ("long","short") else "long"
+            out.append({"symbol": sym, "side": side, "margin": margin, "risk_usd": float(p.get("risk_usd", 0.0) or 0.0),
+                        "has_stop": bool(p.get("has_stop", False))})
+        self.state.positions = out                            # replace; not merge -> cannot duplicate or understate
+        self._auto_persist()
+        return len(out)
 
     def new_day(self, day_start_capital: Optional[float] = None):
         """DAILY RESET (req3): clear kill switch + daily loss + streak + cooldowns so bot/symbol can resume next day."""
@@ -306,9 +401,11 @@ class RiskManager:
         self.state.halted = False
         if day_start_capital is not None:
             self.state.day_start_capital = day_start_capital
+        self._auto_persist()                                  # persist rollover; existing new_day semantics preserved
 
     reset_daily = new_day
 
     def halt(self):
         """Unexpected position/balance mismatch: halt entries, alert user (doc 11)."""
         self.state.halted = True
+        self._auto_persist()

@@ -74,6 +74,9 @@ class Runner:
 
         # derive per-skill config; re-validate consistency; cannot touch fixed layer
         eff_cfg = apply_skill_params(self.cfg, used_skill) if used_skill else self.cfg
+        # API-budget exhaustion (pause mode) -> block new entries; persisted + survives restart; never weakens risk
+        if self.budget is not None and hasattr(self.budget, "paused") and self.budget.paused():
+            self.risk.set_api_budget_exhausted(True)
         rules_only = (not self.agent_enabled) or self.budget.rules_only()
 
         # ---- rule engine candidate ----

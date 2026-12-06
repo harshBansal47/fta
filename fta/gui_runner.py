@@ -212,11 +212,24 @@ class BackgroundRunner:
     # ---------- helpers ----------
     def rebuild_broker(self, new_cfg) -> None:
         from fta.paper import build_broker
-        broker = build_broker(new_cfg)
+        # reuse existing persisted paper + risk paths so restart/rebuild restores; never clears risk safety
+        pp = None
+        if self.app is not None and getattr(self.app, "execution", None) is not None:
+            cur = self.app.execution.b
+            pp = getattr(cur, "persist_path", None)
+        broker = build_broker(new_cfg, persist_path=pp)
         if self.app is not None and getattr(self.app, "execution", None) is not None:
             self.app.execution.b = broker
             if hasattr(self.app.execution, "broker"):
                 self.app.execution.broker = broker
+            # re-run recovery + reconciliation + exposure rebuild; cannot silently clear kill/daily; halt on failure
+            if hasattr(self.app, "startup_checks"):
+                try:
+                    self.app.startup_checks()
+                except Exception as e:  # noqa: BLE001
+                    if hasattr(self.app, "risk"): self.app.risk.halt()
+                    with self._runner_lock:
+                        self.runner_state["errors"] = (self.runner_state["errors"] + [f"rebuild_reconcile:{e}"])[-10:]
 
     def skills_registry(self):
         if self.app is not None and getattr(self.app, "registry", None) is not None:
@@ -238,6 +251,15 @@ class BackgroundRunner:
             # Same trading behaviour in testnet and live: only endpoint + credentials differ.
             # Agent participation is controlled by agent_enabled / agent_advisory_mode in Inputs.
             mode = "agent" if self.cfg.agent_enabled else "rules_only"
+            # RECOVERY before any new entry: PaperBroker restored -> RiskManager restored -> reconcile -> exposure rebuilt;
+            # no new trading decision before all required recovery steps succeed; failure -> halt. No live-order path added.
+            if self.app is not None and hasattr(self.app, "startup_checks") and not getattr(self.app, "_started", False):
+                try:
+                    self.app.startup_checks()
+                except Exception as e:  # noqa: BLE001
+                    if hasattr(self.app, "risk"): self.app.risk.halt()
+                    with self._runner_lock:
+                        self.runner_state["errors"] = (self.runner_state["errors"] + [f"startup_recovery:{e}"])[-10:]
             runner = Runner(self.cfg, self.app.execution,
                             risk=getattr(self.app, "risk", None),
                             agent=None,

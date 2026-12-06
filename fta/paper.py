@@ -61,6 +61,8 @@ class PaperBroker:
         self._slippage_pct = float(getattr(cfg, "slippage_pct", 0.0003) or 0.0)
         self._starting_capital = float(getattr(cfg, "total_capital", 0.0) or 0.0)
         self.persist_path: Optional[str] = None
+        self._persist_lock = __import__("threading").Lock()   # concurrency-safe atomic persistence
+        self._persist_failed = False                          # last persist failed; NOT silently interpreted as success
         # no double counting: track closed trades already accounted
         self._closed_keys: set = set()
         self._funding_events: set = set()
@@ -192,7 +194,7 @@ class PaperBroker:
 
     # ------------------------------------------------------------------ simulated trading
     def place_entry(self, symbol: str, side: str, qty: float, client_id: str, price=None) -> dict:
-        if self.halted or self.restore_failed:
+        if self.halted or self.restore_failed or self._persist_failed:
             return {}                                        # fail closed: never trade with unknown exposure
         if symbol in self._positions:
             return {}                                        # no silent overwrite of an existing open position
@@ -229,6 +231,7 @@ class PaperBroker:
         self._algo[client_id] = {"symbol": symbol, "algoId": client_id, "clientAlgoId": client_id,
                                  "algoStatus": "NEW", "type": "STOP_MARKET", "stopPrice": float(stop_price),
                                  "closePosition": True, "side": side}
+        self._persist()                                   # protective stop restored on restart; _has_stop survives
         return True
 
     def place_take_profit(self, symbol: str, side: str, price: float, client_id: str) -> bool:
@@ -238,6 +241,7 @@ class PaperBroker:
         self._algo[client_id] = {"symbol": symbol, "algoId": client_id, "clientAlgoId": client_id,
                                  "algoStatus": "NEW", "type": "TAKE_PROFIT_MARKET", "stopPrice": float(price),
                                  "closePosition": True, "side": side}
+        self._persist()                                   # protective target restored on restart
         return True
 
     def replace_stop(self, symbol: str, side: str, stop_price: float, client_id: str) -> bool:
@@ -280,26 +284,29 @@ class PaperBroker:
         return {"ok": bool(o), "raw": o or {}, "status": o.get("algoStatus", "") if o else ""}
 
     def cancel_order(self, symbol: str, client_id: str) -> bool:
-        return self._orders.pop(client_id, None) is not None
+        out = self._orders.pop(client_id, None) is not None; self._persist(); return out
 
     def cancel_algo_order(self, symbol: str, algo_id=None, client_algo_id=None) -> bool:
         key = client_algo_id or algo_id
-        return self._algo.pop(key, None) is not None
+        out = self._algo.pop(key, None) is not None; self._persist(); return out
 
     def cancel_own_orders(self, symbol: str, prefix: Optional[str] = None) -> None:
         for cid, o in list(self._orders.items()):
             if o.get("symbol") == symbol and str(cid).startswith("fta_"):
                 self._orders.pop(cid, None)
+        self._persist()
 
     def cancel_own_algo_orders(self, symbol: str, prefix: Optional[str] = None) -> None:
         for cid, o in list(self._algo.items()):
             if o.get("symbol") == symbol and str(cid).startswith("fta_"):
                 self._algo.pop(cid, None)
+        self._persist()
 
     def cancel_all_algo_orders(self, symbol: str) -> None:
         for cid, o in list(self._algo.items()):
             if o.get("symbol") == symbol:
                 self._algo.pop(cid, None)
+        self._persist()
 
     def cancel_all_orders(self, symbol: str) -> None:
         for cid, o in list(self._orders.items()):
@@ -405,19 +412,27 @@ class PaperBroker:
     def _persist(self) -> None:
         if not self.persist_path:
             return
-        try:
-            import json
-            data = {"realized_pnl_usd": self.realized_pnl_usd, "total_fees_usd": self.total_fees_usd,
-                    "total_funding_usd": self.total_funding_usd, "total_slippage_usd": self.total_slippage_usd,
-                    "positions": {sym: dict(p.__dict__) for sym, p in self._positions.items()},
-                    "entry_meta": self._entry_meta, "orders": self._orders, "algo": self._algo,
-                    "prices": self._prices, "seq": self._seq, "closed_keys": sorted([list(k) for k in self._closed_keys]), "funding_events": sorted(self._funding_events)}
-            os.makedirs(os.path.dirname(os.path.abspath(self.persist_path)) or ".", exist_ok=True)
-            tmp = self.persist_path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f: json.dump(data, f, default=str)
-            os.replace(tmp, self.persist_path)
-        except Exception as e:                               # noqa: BLE001
-            from fta.log import warn; warn(f"paper persist failed: {e}")
+        with self._persist_lock:                             # concurrency-safe; no interleaved partial writes
+            try:
+                import json
+                data = {"realized_pnl_usd": self.realized_pnl_usd, "total_fees_usd": self.total_fees_usd,
+                        "total_funding_usd": self.total_funding_usd, "total_slippage_usd": self.total_slippage_usd,
+                        "positions": {sym: dict(p.__dict__) for sym, p in self._positions.items()},
+                        "entry_meta": self._entry_meta, "orders": self._orders, "algo": self._algo,
+                        "prices": self._prices, "seq": self._seq, "closed_keys": sorted([list(k) for k in self._closed_keys]), "funding_events": sorted(self._funding_events)}
+                os.makedirs(os.path.dirname(os.path.abspath(self.persist_path)) or ".", exist_ok=True)
+                tmp = self.persist_path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(data, f, default=str); f.flush(); os.fsync(f.fileno())
+                os.replace(tmp, self.persist_path)           # atomic rename; never partial
+                self._persist_failed = False
+            except Exception as e:                               # noqa: BLE001
+                # NOT silently interpreted as successful persistence; in-memory still works; restart would need re-verify
+                self._persist_failed = True
+                from fta.log import warn; warn(f"paper persist failed; NOT reported successful: {e}")
+                try:
+                    if os.path.exists(self.persist_path + ".tmp"): os.remove(self.persist_path + ".tmp")
+                except Exception: pass
 
     def restore(self, persist_path: Optional[str] = None) -> dict:
         """Restart recovery; FAIL CLOSED on corrupted critical state. Returns RestoreResult dict.
@@ -514,7 +529,7 @@ class PaperBroker:
             self._prices = data.get("prices", {}) if isinstance(data.get("prices", {}), dict) else {}   # optional
             if self._prices: restored_optional.append("prices")
             self._seq = int(data.get("seq", 0) or 0); self._closed_keys = closed_keys; self._funding_events = funding_events
-            self._positions = new_positions; self.halted = False; self.restore_failed = False
+            self._positions = new_positions; self.halted = False; self.restore_failed = False; self._persist_failed = False
             self.restore_issues = list(issues); self.restore_ok = True
             if not restored_optional and (self._orders or self._algo): restored_optional.append("orders")
             return {"ok": True, "halted": False, "restored_optional": restored_optional, "issues": list(issues),
@@ -536,7 +551,7 @@ class PaperBroker:
         return {"USDT": round(self._starting_capital + self.realized_pnl_usd, 8)}
 
     def on_position_closed(self, symbol: str) -> None:
-        self.cancel_own_orders(symbol)
+        self.cancel_own_orders(symbol); self._persist()
 
 
 class _RestoreHalt(Exception):

@@ -623,8 +623,11 @@ def main():
         from fta.execution import ExecutionService
         config_path = args.config_path or os.environ.get("FTA_CONFIG_PATH") or DEFAULT_CONFIG_PATH
         cfg = _load_persisted_config(config_path) or Config()
-        broker = build_broker(cfg)
-        live_app = Application(cfg, ExecutionService(broker, cfg))
+        # production paper app: restored PaperBroker + persisted RiskManager (separate source); paper-only; no real orders
+        _risk_state_path = os.environ.get("FTA_RISK_STATE_PATH") or os.path.join(os.getcwd(), "fta_risk_state.json")
+        _paper_persist_path = os.environ.get("FTA_PAPER_PERSIST_PATH") or os.path.join(os.getcwd(), "fta_paper_state.json")
+        broker = build_broker(cfg, persist_path=(_paper_persist_path if bool(getattr(cfg, "paper_trading", False)) else None))
+        live_app = Application(cfg, ExecutionService(broker, cfg), risk_state_path=_risk_state_path)
         gui_app = create_gui_app(app=live_app, skills_root=args.skills_root, memory_db=args.memory_db,
                                  config_path=args.config_path)
     elif any([args.config_path, args.skills_root != "skills", args.memory_db != ":memory:"]):

@@ -76,13 +76,20 @@ class Application:
     """Wires data -> rule engine -> agent -> risk -> execution. One-way data flow; risk has final veto."""
 
     def __init__(self, cfg: Config, execution: ExecutionService, risk: Optional[RiskManager] = None,
-                 budget: Optional[BudgetGuard] = None, symbol_info: Optional[dict] = None, memory=None):
+                 budget: Optional[BudgetGuard] = None, symbol_info: Optional[dict] = None, memory=None,
+                 risk_state_path: Optional[str] = None):
         self.cfg = cfg
         self.execution = execution
         self.memory = memory
         if memory is not None and getattr(self.execution, "memory", None) is None:
             self.execution.memory = memory          # persistent SQLite -> known own across restart (req1)
         self.risk = risk or RiskManager(cfg)
+        # RiskManager persistence in the REAL lifecycle; separate persisted source from PaperBroker + memory.
+        # risk_state_path=None -> no risk persistence (unchanged behaviour); production paper app passes a path.
+        import os as _os
+        self.risk_state_path = risk_state_path or _os.environ.get("FTA_RISK_STATE_PATH") or None
+        if self.risk_state_path:
+            self.risk.persist_path = self.risk_state_path
         self.budget = budget or BudgetGuard(daily_cap_usd=cfg.daily_api_budget_usd,
                                             max_calls_per_day=cfg.max_llm_calls_per_day,
                                             on_exhausted=cfg.on_budget_exhausted,
@@ -94,7 +101,34 @@ class Application:
         self._started = False
 
     def startup_checks(self, daily_agent_cost_usd: float = 0.0) -> dict:
-        """Reconcile BEFORE any action; verify configured margin mode + leverage + one-way; validate symbols."""
+        """Reconcile BEFORE any action; verify configured margin mode + leverage + one-way; validate symbols.
+
+        RECOVERY ORDERING: (1) PaperBroker already restored at construction; verify not halted ->
+        (2) restore RiskManager (kill/daily/streak/cooldown/api_budget/halted; corrupted -> halt; absent -> first-time;
+        never silently reset; NOT applying new_day twice) -> (3) execution.reconcile (cannot overwrite kill/daily;
+        mismatch/foreign/orphan-unprotectable -> halt; exception -> halt) -> (4) rebuild RiskState exposure from
+        authoritative broker open positions (cannot understate; no dup; closed not resurrected) -> (5) verify +
+        persist -> only then _started. No new entry before ALL required recovery steps succeed (can_open blocks on
+        kill_switch/halted/api_budget + _started). Reconciliation NEVER clears restored kill/daily."""
+        recovery = {"broker_restored": None, "risk_restored": None, "reconciled": None,
+                    "exposure_rebuilt": None, "persist_ok": None}
+        # (1) broker restoration status (PaperBroker restores at build; corrupted -> halted/restore_failed)
+        broker = getattr(self.execution, "b", None)
+        broker_ok = not (bool(getattr(broker, "halted", False)) or bool(getattr(broker, "restore_failed", False)))
+        recovery["broker_restored"] = bool(broker_ok)
+        if not broker_ok:
+            self.risk.halt()                                 # broker restoration failed -> safe halt
+        # (2) restore RiskManager BEFORE reconciliation + any trading decision
+        if self.risk_state_path:
+            try:
+                recovery["risk_restored"] = bool(self.risk.restore(self.risk_state_path))
+            except Exception as e:  # noqa: BLE001
+                self.risk.halt(); recovery["risk_restored"] = False
+                from fta.log import warn; warn(f"risk restoration failed; halt: {e}")
+        # preserve restored safety across reconciliation; reconciliation cannot silently clear kill/daily
+        saved_kill = self.risk.state.kill_switch; saved_halt = self.risk.state.halted
+        saved_pnl = self.risk.state.realized_pnl_today; saved_api = self.risk.state.api_budget_exhausted
+        saved_streak = self.risk.state.consecutive_losses
         # item 1: refuse to start on a config where a candidate is mathematically impossible
         self.cfg.validate_consistency()
         problems = validate_inputs(self.cfg, symbols_validator=lambda s: self._symbol_ok(s))
@@ -122,15 +156,44 @@ class Application:
                 setup_detail = getattr(broker, "last_setup_error", "") if broker is not None else ""
                 if setup_detail:
                     problems.append(setup_detail)
-        # startup reconciliation (doc 8): rebuild state, orphan stops, mismatch -> halt + alert
-        issues = self.execution.reconcile(known_symbols=list(self.cfg.symbols),
-                                          stop_price_for=lambda p: self._protective_stop(p),
-                                          on_mismatch=self._on_mismatch)
+        # (3) startup reconciliation (doc 8): rebuild state, orphan stops, mismatch -> halt + alert; never clears safety
+        try:
+            issues = self.execution.reconcile(known_symbols=list(self.cfg.symbols),
+                                              stop_price_for=lambda p: self._protective_stop(p),
+                                              on_mismatch=self._on_mismatch)
+            recovery["reconciled"] = True
+        except Exception as e:  # noqa: BLE001
+            issues = [f"reconciliation_error:{e}"]
+            self.risk.halt()                                 # reconciliation failure cannot make system appear safe
+            recovery["reconciled"] = False
+            from fta.log import warn; warn(f"reconciliation failed; halt: {e}")
+        # (4) rebuild RiskState exposure from authoritative broker; reconciliation did NOT overwrite kill/daily
+        try:
+            open_positions = broker.open_positions() if broker is not None and hasattr(broker, "open_positions") else []
+            self.risk.rebuild_positions(open_positions)
+            recovery["exposure_rebuilt"] = True
+        except Exception as e:  # noqa: BLE001
+            recovery["exposure_rebuilt"] = False
+            self.risk.halt(); from fta.log import warn; warn(f"exposure rebuild failed; halt: {e}")
+        # restored safety cannot be silently reset by reconciliation
+        if saved_kill or saved_halt or saved_api or saved_pnl <= -self.cfg.daily_loss_limit_pct * self.cfg.total_capital:
+            self.risk.state.kill_switch = self.risk.state.kill_switch or saved_kill
+            self.risk.state.halted = self.risk.state.halted or saved_halt
+            self.risk.state.api_budget_exhausted = self.risk.state.api_budget_exhausted or saved_api
+            self.risk.state.realized_pnl_today = saved_pnl if saved_pnl < self.risk.state.realized_pnl_today else self.risk.state.realized_pnl_today
+        if saved_streak > self.risk.state.consecutive_losses:
+            self.risk.state.consecutive_losses = saved_streak
+        # (5) persist recovered state; persistence failure cannot be silently interpreted as successful
+        if self.risk_state_path:
+            recovery["persist_ok"] = self.risk.safe_persist()
+        self._recovery = recovery
         # minimum capital check (doc 10)
         cap = minimum_capital_required(self.cfg, self._first_symbol_info(), daily_agent_cost_usd)
         if not cap["sufficient_capital"]:
             problems.append("insufficient minimum capital (doc 10)")
-        ok = not problems and not issues and not self.risk.state.halted
+        ok = (not problems and not issues and not self.risk.state.halted and not self.risk.state.kill_switch
+              and broker_ok and not self.risk.persist_failed and recovery["reconciled"] is not False
+              and recovery["exposure_rebuilt"] is not False)
         self._started = ok
         from fta.log import info, warn
         (info if ok else warn)(f"startup checks {'passed' if ok else 'FAILED'}: "
@@ -141,7 +204,7 @@ class Application:
         for i in issues:
             warn(f"reconciliation issue: {i}")
         return {"ok": ok,
-                "problems": problems, "reconciliation_issues": issues,
+                "problems": problems, "reconciliation_issues": issues, "recovery": recovery,
                 "minimum_capital": cap, "key_safety": api_key_safety(self.cfg),
                 "stoploss_preview": stoploss_preview(self.cfg).__dict__,
                 "agent": {"enabled": self.cfg.agent_enabled, "advisory": self.cfg.agent_advisory_mode,
@@ -168,6 +231,19 @@ class Application:
     def kill_switch(self):
         self.risk.kill()           # mandatory kill switch (doc 2, UI)
         self.execution.kill_switch()  # cancel_all_* + flatten everything, loud (req2)
+
+    def shutdown(self) -> None:
+        """Application shutdown: persist risk + (paper) broker state before exit so restart restores correctly.
+        Persistence failure is NOT silently interpreted as successful (RiskManager.persist_failed + halted)."""
+        if self.risk_state_path:
+            self.risk.safe_persist()
+        broker = getattr(self.execution, "b", None)
+        _persist = getattr(broker, "_persist", None)
+        if callable(_persist):
+            try:
+                _persist()                               # PaperBroker; no-op if no persist_path; not silently successful
+            except Exception:
+                self.risk.halt()
 
     def apply_daily_loss_action(self):
         """Daily loss limit hit: close/protect per setting, disable entries until next day (doc 11)."""
