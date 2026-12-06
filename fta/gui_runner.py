@@ -283,6 +283,15 @@ class BackgroundRunner:
         # Single shared market-data store for both environments (testnet/live prices are
         # assumed equivalent); only the trading endpoint and credentials switch.
         store = CandleStore(path=self._candles_db_path())
+        # Phase 1: pin data version; record manifest hash at runner start (log + Memory.note; no schema change; trades untouched)
+        try:
+            from fta.data.manifest import record_manifest_at_runner_start
+            _mem = self.mem or getattr(self.app, "memory", None)
+            record_manifest_at_runner_start(_mem, store.base_dir, store.meta_path,
+                                            list(getattr(self.cfg, "symbols", []) or []), intervals=("1m",),
+                                            log=lambda *_a, **_k: None)   # durable recording via fta.log + Memory.note inside
+        except Exception as e:  # noqa: BLE001
+            from fta.log import warn as _warn; _warn(f"[runner] manifest recording failed: {e}")
         books = {}
         streams = {}
         initial_backfills = {}

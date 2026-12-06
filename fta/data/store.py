@@ -287,7 +287,14 @@ class CandleStore:
         table = pa.Table.from_pylist(out, schema=CANDLE_SCHEMA)
         tmp = path + ".tmp"
         pq.write_table(table, tmp, compression="zstd")
-        os.replace(tmp, path)
+        os.replace(tmp, path)                                 # data atomic FIRST...
+        try:                                                  # ...then manifest atomic AFTER data it describes (mid-crash safe)
+            from fta.data.manifest import update_partition_in_manifest
+            sym = out[0]["symbol"] if out else (rows[0]["symbol"] if rows else "")
+            iv = out[0]["interval"] if out else (rows[0]["interval"] if rows else "1m")
+            update_partition_in_manifest(self.base_dir, self.meta_path, sym, iv, path)
+        except Exception as e:  # noqa: BLE001
+            from fta.log import warn; warn(f"candle store: manifest update failed for {path}: {e}")
 
     def enqueue(self, candle: Candle, symbol: str, interval: str = "1m", source: str = "rest") -> None:
         self._q.put(_canon_row(symbol, interval, candle, source))
