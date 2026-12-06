@@ -11,3 +11,6 @@ dependencies = [
 
 [project.scripts]
 fta = "fta.cli:main"
+
+[tool.uv.workspace]
+members = [".", "packages/fta-data"]
