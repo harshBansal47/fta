@@ -155,12 +155,17 @@ def _open_times(path: str, include_filled: bool):
 
 
 class CandleStore:
-    """Parquet canonical candle data + SQLite metadata. Single writer lock for candle partitions."""
+    """Parquet canonical candle data + SQLite metadata. Single writer lock for candle partitions.
 
-    def __init__(self, path: str = "candles.db", batch_size: int = 200, flush_interval_s: float = 0.25):
+    Phase 2: OS-level exclusive writer lockfile (single writer). `readonly=True` forbids writes.
+    Engine process hosts WS+REST writer and holds lock for now (separate recorder deferred).
+    """
+
+    def __init__(self, path: str = "candles.db", batch_size: int = 200, flush_interval_s: float = 0.25, readonly: bool = False):
         self.path = path
         self.base_dir = path if os.path.isdir(path) or not os.path.splitext(path)[1] else os.path.splitext(path)[0] + "_parquet"
         self.meta_path = path if path.endswith(".db") else os.path.join(self.base_dir, "meta.db")
+        self.readonly = bool(readonly)
         os.makedirs(self.base_dir, exist_ok=True)
         os.makedirs(os.path.dirname(self.meta_path) or ".", exist_ok=True)
         self.batch_size = batch_size
@@ -168,11 +173,47 @@ class CandleStore:
         self._q: "queue.Queue[dict]" = queue.Queue()
         self._stop = threading.Event()
         self._write_lock = threading.Lock()
+        self._lock_fd = None
+        self._acquire_os_lock()
         self._writer = threading.Thread(target=self._writer_loop, daemon=True, name="candle-writer")
         self._init_meta()
-        self._writer.start()
+        if not self.readonly:
+            self._writer.start()
 
-    def _connect_meta(self) -> sqlite3.Connection:
+    def _acquire_os_lock(self) -> None:
+        """OS-level single-writer lock. Writer takes exclusive non-blocking flock; readers do not write."""
+        import fcntl
+        lock_path = os.path.join(self.base_dir, ".writer.lock")
+        fd = open(lock_path, "a+")
+        self._lock_fd = fd
+        if self.readonly:
+            # read-only: do not take exclusive lock (writer may hold it); never write
+            return
+        try:
+            fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as e:
+            fd.close(); self._lock_fd = None
+            raise RuntimeError(f"CandleStore writer lock busy (single writer only): {lock_path}") from e
+
+    def _release_os_lock(self) -> None:
+        try:
+            if self._lock_fd is not None:
+                import fcntl
+                try: fcntl.flock(self._lock_fd.fileno(), fcntl.LOCK_UN)
+                except Exception: pass
+                try: self._lock_fd.close()
+                except Exception: pass
+        finally:
+            self._lock_fd = None
+
+    def _connect_meta(self, *, readonly: Optional[bool] = None) -> sqlite3.Connection:
+        ro = self.readonly if readonly is None else bool(readonly)
+        if ro:
+            # read-only metadata connection (no schema writes)
+            uri = f"file:{os.path.abspath(self.meta_path)}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=30, isolation_level=None, check_same_thread=False)
+            conn.execute("PRAGMA busy_timeout=30000")
+            return conn
         conn = sqlite3.connect(self.meta_path, timeout=30, isolation_level=None, check_same_thread=False)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
@@ -180,7 +221,9 @@ class CandleStore:
         return conn
 
     def _init_meta(self) -> None:
-        conn = self._connect_meta()
+        if self.readonly:
+            return
+        conn = self._connect_meta(readonly=False)
         try:
             conn.executescript(META_SCHEMA)
         finally:
@@ -188,7 +231,9 @@ class CandleStore:
 
     def close(self) -> None:
         self._stop.set()
-        self._writer.join(timeout=5)
+        if self._writer.is_alive():
+            self._writer.join(timeout=5)
+        self._release_os_lock()
 
     def _partition_path(self, symbol: str, interval: str, open_time_ms: int) -> str:
         day = time.strftime("%Y-%m-%d", time.gmtime(open_time_ms / 1000))
@@ -299,11 +344,15 @@ class CandleStore:
         except Exception as e:  # noqa: BLE001
             from fta.log import warn; warn(f"candle store: manifest update failed for {path}: {e}")
 
+    def _assert_writable(self) -> None:
+        if self.readonly:
+            raise RuntimeError("CandleStore is read-only; writes are forbidden")
+
     def enqueue(self, candle: Candle, symbol: str, interval: str = "1m", source: str = "rest") -> None:
-        self._q.put(_canon_row(symbol, interval, candle, source))
+        self._assert_writable(); self._q.put(_canon_row(symbol, interval, candle, source))
 
     def write_many(self, candles: Iterable[Candle], symbol: str, interval: str = "1m", source: str = "rest") -> None:
-        rows = [_canon_row(symbol, interval, c, source) for c in candles]
+        self._assert_writable(); rows = [_canon_row(symbol, interval, c, source) for c in candles]
         self._flush(rows)
 
     def flush(self) -> None:
@@ -372,6 +421,7 @@ class CandleStore:
 
     # ---------------- history persistence ----------------
     def save_history_status(self, symbol: str, payload: dict) -> None:
+        self._assert_writable()
         conn = self._connect_meta()
         try:
             conn.execute("INSERT OR REPLACE INTO history_status(symbol,payload,updated_at) VALUES(?,?,?)",
@@ -449,6 +499,7 @@ class CandleStore:
             conn.close()
 
     def mark_gap(self, symbol: str, start_ms: int, end_ms: int, status: str, interval: str = "1m", filled_at: Optional[int] = None) -> None:
+        self._assert_writable()
         conn = self._connect_meta()
         try:
             conn.execute("UPDATE gaps SET status=?, filled_at=?, attempts=attempts+1 WHERE symbol=? AND interval=? AND start=? AND end=?",
@@ -514,6 +565,7 @@ class CandleStore:
         return len(self.missing_minutes(symbol, start_ms, end_ms)) == 0
 
     def fill_small_gaps(self, symbol: str, start_ms: int, end_ms: int, *, max_fill: int = 9) -> dict:
+        self._assert_writable()
         """Fill gaps of <10 consecutive missing 1m candles by forward-fill (flat) ONLY when REST has no data.
         Never back-fill. Gaps >=10 are recorded and left open (entries blocked)."""
         missing = self.missing_minutes(symbol, start_ms, end_ms)
