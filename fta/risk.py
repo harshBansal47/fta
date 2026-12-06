@@ -160,6 +160,11 @@ def recheck_stop(entry: float, new_stop: float, side: str, cfg: Config,
 
 
 # ---------------- open-position checks (design doc 7) ----------------
+def _day_key(now=None):
+    import time as _t
+    return _t.strftime("%Y-%m-%d", _t.gmtime((now if now is not None else _t.time())))
+
+
 def can_open(state: RiskState, side: str, margin: float, cfg: Config, symbol: Optional[str] = None,
              now: Optional[float] = None) -> Optional[str]:
     """Returns None if allowed, else a reason. Risk manager can always veto."""
@@ -248,6 +253,48 @@ class RiskManager:
 
     def kill(self):
         self.state.kill_switch = True
+
+    # ---------------- persistence + restart recovery (fail-safe; never silently reset safety) ----------------
+    def persist(self, path: str) -> None:
+        """Save risk-control state. `positions` NOT persisted here (broker + execution.reconcile are source of exposure)."""
+        import json, os
+        data = {"realized_pnl_today": self.state.realized_pnl_today, "consecutive_losses": self.state.consecutive_losses,
+                "kill_switch": self.state.kill_switch, "halted": self.state.halted, "api_budget_exhausted": self.state.api_budget_exhausted,
+                "cooldown_until": self.state.cooldown_until, "symbols_in_cooldown": dict(self.state.symbols_in_cooldown),
+                "day_start_capital": self.state.day_start_capital, "day": _day_key()}
+        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f: json.dump(data, f)
+        os.replace(tmp, path)
+
+    def restore(self, path: str, *, now: Optional[float] = None) -> bool:
+        """Restore risk-control state. On restart restores daily-loss/kill/streak/cooldown (not silently reset).
+        Corrupted/missing/invalid -> fail closed (halted). Same-day only; new day -> new_day(). Positions NOT restored here."""
+        import json
+        try:
+            data = json.load(open(path, encoding="utf-8"))
+            if not isinstance(data, dict): raise ValueError("not a dict")
+            saved_day = data.get("day"); today = _day_key(now)
+            if saved_day != today:
+                self.new_day(); return True                       # new UTC day -> reset daily (not restoring stale daily loss)
+            self.state.realized_pnl_today = float(data.get("realized_pnl_today", 0.0))
+            self.state.consecutive_losses = int(data.get("consecutive_losses", 0))
+            self.state.kill_switch = bool(data.get("kill_switch", False))
+            self.state.halted = bool(data.get("halted", False))
+            self.state.api_budget_exhausted = bool(data.get("api_budget_exhausted", False))
+            self.state.cooldown_until = float(data.get("cooldown_until", 0.0))
+            sc = data.get("symbols_in_cooldown", {}) or {}
+            self.state.symbols_in_cooldown = {str(k): float(v) for k, v in sc.items()}
+            if data.get("day_start_capital") is not None: self.state.day_start_capital = float(data["day_start_capital"])
+            if self.state.realized_pnl_today <= -self.cfg.daily_loss_limit_pct * self.cfg.total_capital:
+                self.state.kill_switch = True                     # never weaken daily-loss protection
+            return True
+        except Exception as e:  # noqa: BLE001
+            self.state.halted = True; self.state.kill_switch = True                 # fail closed; not silently reset safety
+            try:
+                from fta.log import error; error(f"risk restore failed; halt: {e}")
+            except Exception: pass
+            return False
 
     def new_day(self, day_start_capital: Optional[float] = None):
         """DAILY RESET (req3): clear kill switch + daily loss + streak + cooldowns so bot/symbol can resume next day."""
