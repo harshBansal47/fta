@@ -1,3 +1,4 @@
-"""Compatibility: candle data operations."""
-from fta.data.store import *  # noqa: F401,F403
-from fta.data.ws import KlineWS  # noqa: F401
+"""Compat shim (Phase 6): implementation lives in fta_data.candles."""
+import sys as _sys
+from fta_data import candles as _m
+_sys.modules[__name__] = _m
