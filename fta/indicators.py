@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import List, Optional
 
-from fta.models import Candle, Frame  # noqa: F401 (pure move; re-exported)
+from fta.models import Candle, Frame, WARMUP  # noqa: F401 (pure move; re-exported)
 
 
 # ---------- moving averages ----------
@@ -104,7 +104,7 @@ def vwap(cs) -> List[float]:
     return out
 
 
-WARMUP = 100  # drop first ~100 candles (design doc 4)
+# WARMUP moved to fta.models (re-exported)
 
 
 def compute_frame_series(tbl, sec: int, warmup: int = WARMUP, swing_lookback: int = 10):
