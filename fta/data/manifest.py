@@ -248,11 +248,12 @@ def build_manifest(store_base_dir: str, meta_path: str, symbol: str, interval: s
             last = plast if last is None else max(last, plast)
     content_hash = rollup_hash(v["partition_hash"] for v in new_cache.values()) if new_cache else hashlib.sha256(b"").hexdigest()
     known_gaps = _known_gaps(meta_path, symbol, interval); kge = _KNOWN_GAPS_ERROR.get("last")
+    gaps_as_of_ms = _now_ms()  # gaps/conflicts refreshed only at runner start / explicit write_manifest() (no periodic timer implemented); NOT on every write
     return {
         "dataset_version": DATASET_VERSION, "schema": SCHEMA_NAME, "writer_version": WRITER_VERSION,
         "symbol": symbol, "interval": interval,
         "first_open_time": first, "last_open_time": last, "row_count": row_count,
-        "content_hash": content_hash, "known_gaps": known_gaps, "known_gaps_error": kge,
+        "content_hash": content_hash, "known_gaps": known_gaps, "known_gaps_error": kge, "gaps_as_of_ms": gaps_as_of_ms,
         "filled_count": filled_count, "conflict_count": _conflict_count(meta_path, symbol, interval),
         "created_at": _now_ms(), "partition_count": len(new_cache), "partition_hashes": new_cache,
     }
@@ -286,7 +287,7 @@ def update_partition_in_manifest(store_base_dir: str, meta_path: str, symbol: st
                                  partition_path: str) -> dict:
     """CHEAP WRITE PATH. Only update THIS partition's cached entry + recompute rolled content_hash from CACHED hashes.
     Does NOT walk all partitions, NOT stat all, NOT query known_gaps/conflicts. Atomic + dir-fsync. Gaps/conflicts
-    refreshed only at runner start / day rollover / slow timer (write_manifest). No silent re-bless (see reconcile_at_start)."""
+    refreshed only at runner start / explicit write_manifest() (no periodic timer); see gaps_as_of_ms. No silent re-bless (see reconcile_at_start)."""
     mp = manifest_path(store_base_dir, symbol, interval)
     prev = {}
     prev_row_count_total = 0; prev_filled_total = 0; first = None; last = None
@@ -318,7 +319,7 @@ def update_partition_in_manifest(store_base_dir: str, meta_path: str, symbol: st
     if os.path.exists(mp):
         try:
             m0 = _read_json(mp)
-            keep = {k: m0.get(k) for k in ("known_gaps", "known_gaps_error", "conflict_count", "created_at", "repair_log", "dataset_repaired") if k in m0}
+            keep = {k: m0.get(k) for k in ("known_gaps", "known_gaps_error", "gaps_as_of_ms", "conflict_count", "created_at", "repair_log", "dataset_repaired") if k in m0}
         except Exception:
             keep = {}
     out = {"dataset_version": DATASET_VERSION, "schema": SCHEMA_NAME, "writer_version": WRITER_VERSION,
@@ -371,6 +372,31 @@ class ReadOnlyReader:
             return sorted(partitions, key=lambda p: partition_relpath(self.base, p))
         return _partitions_on_disk(self.base, symbol, interval)
 
+    def _partitions_for_range(self, symbol: str, interval: str, start_ms: Optional[int], end_ms: Optional[int]) -> List[str]:
+        """Map time range to partitions that overlap it BEFORE reading/verifying (uses manifest cache first/last_open_time).
+        A 2-day query on a 365-partition store reads/verifies only overlapping partitions."""
+        parts = _partitions_on_disk(self.base, symbol, interval)
+        if start_ms is None and end_ms is None:
+            return parts
+        mp = manifest_path(self.base, symbol, interval)
+        cache = {}
+        if os.path.exists(mp):
+            try:
+                cache = (_read_json(mp).get("partition_hashes", {}) or {})
+            except Exception:
+                cache = {}
+        out = []
+        for p in parts:
+            rel = partition_relpath(self.base, p)
+            e = cache.get(rel)
+            if e and (e.get("first_open_time") is not None) and (e.get("last_open_time") is not None):
+                pf = int(e["first_open_time"]); pl = int(e["last_open_time"])
+                if end_ms is not None and pf > int(end_ms): continue
+                if start_ms is not None and pl < int(start_ms): continue
+            # no manifest bounds -> include conservatively
+            out.append(p)
+        return out
+
     def _read_verified_partition(self, path: str, cache_entry: dict):
         """Read partition ONCE; hash the in-memory table; return SAME table. ManifestStale vs ManifestMismatch."""
         import pyarrow.parquet as pq
@@ -391,14 +417,17 @@ class ReadOnlyReader:
             raise ManifestMismatch(f"partition content_hash mismatch: {os.path.basename(path)} manifest={ce.get('partition_hash')} actual={actual}")
         return table, rows
 
-    def read_table(self, symbol: str, interval: str, start_ms: Optional[int] = None, end_ms: Optional[int] = None,
-                   partitions: Optional[List[str]] = None):
-        """Return a pyarrow.Table of raw validated candles. Read each partition ONCE; verify manifest hash; return the
-        SAME in-memory table verified. Time-range filter `start_ms<=open_time<=end_ms`. Raises ManifestMismatch/Stale."""
+    def _read_table_once(self, symbol: str, interval: str, start_ms: Optional[int], end_ms: Optional[int],
+                         partitions: Optional[List[str]]):
         import pyarrow as pa
-        manifest = self.read_manifest(symbol, interval)
+        manifest = self.read_manifest(symbol, interval)   # re-read manifest (retry uses fresh manifest)
         cache = manifest.get("partition_hashes", {}) or {}
-        parts = self._partitions_for(symbol, interval, partitions)
+        if partitions is not None:
+            parts = self._partitions_for(symbol, interval, partitions)
+        elif start_ms is not None or end_ms is not None:
+            parts = self._partitions_for_range(symbol, interval, start_ms, end_ms)  # map range -> overlapping partitions BEFORE read/verify
+        else:
+            parts = self._partitions_for(symbol, interval, None)
         tables = []
         for p in parts:
             if not os.path.exists(p):
@@ -406,12 +435,11 @@ class ReadOnlyReader:
             rel = partition_relpath(self.base, p)
             if rel not in cache:
                 raise ManifestMismatch(f"partition not in manifest: {rel}")
-            table, _rows = self._read_verified_partition(p, cache[rel])
+            table, _rows = self._read_verified_partition(p, cache[rel])  # read once; verify; return same table
             tables.append(table)
-        # verify global rolled hash when reading the full set (even if no partitions remain -> clear error, no silent fallback)
-        all_rels = sorted(partition_relpath(self.base, p) for p in self._partitions_for(symbol, interval, None))
-        rels = sorted(partition_relpath(self.base, p) for p in parts)
-        if rels == all_rels:
+        # verify global rolled hash ONLY when the whole set is requested
+        if partitions is None and start_ms is None and end_ms is None:
+            rels = sorted(partition_relpath(self.base, p) for p in parts)
             rolled = rollup_hash(cache[r]["partition_hash"] for r in sorted(rels) if r in cache)
             if rolled != manifest.get("content_hash"):
                 raise ManifestMismatch(f"content_hash mismatch {symbol}/{interval}: manifest={manifest.get('content_hash')} recomputed={rolled}")
@@ -422,15 +450,21 @@ class ReadOnlyReader:
             out = _filter_time(out, start_ms, end_ms)
         return out
 
-    def read(self, symbol: str, interval: str, partitions: Optional[List[str]] = None) -> List[dict]:
-        """Thin convenience over read_table(): verified raw candles sorted by open_time. ManifestStale retried once."""
-        def _go():
-            t = self.read_table(symbol, interval, partitions=partitions)
-            rows = [_norm_row(r) for r in t.to_pylist()]; rows.sort(key=lambda r: r["open_time"]); return rows
+    def read_table(self, symbol: str, interval: str, start_ms: Optional[int] = None, end_ms: Optional[int] = None,
+                   partitions: Optional[List[str]] = None):
+        """Return a pyarrow.Table of raw validated candles. Read each partition ONCE; verify manifest hash; return the
+        SAME in-memory table verified. Time-range filter `start_ms<=open_time<=end_ms`; maps range to overlapping
+        partitions BEFORE reading/verifying. Retries once on ManifestStale or ManifestMismatch (re-reads manifest) then raises."""
         try:
-            return _go()
-        except ManifestStale:
-            time.sleep(0.02); return _go()                                   # retry stale read once; then raise ManifestStale
+            return self._read_table_once(symbol, interval, start_ms, end_ms, partitions)
+        except (ManifestStale, ManifestMismatch):
+            time.sleep(0.02)
+            return self._read_table_once(symbol, interval, start_ms, end_ms, partitions)  # retry once; re-reads manifest
+
+    def read(self, symbol: str, interval: str, partitions: Optional[List[str]] = None) -> List[dict]:
+        """Thin convenience over read_table(): verified raw candles sorted by open_time. Retries once on stale/mismatch."""
+        t = self.read_table(symbol, interval, partitions=partitions)
+        rows = [_norm_row(r) for r in t.to_pylist()]; rows.sort(key=lambda r: r["open_time"]); return rows
 
     def full_verify(self, symbol: str, interval: str) -> dict:
         """Separate full-dataset verification (not implied by read()). Recomputes every partition + rolled hash."""

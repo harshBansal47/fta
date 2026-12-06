@@ -200,29 +200,46 @@ def test_update_hashes_only_one_partition_and_warm_build_hashes_none(tmp_path, m
     assert calls["n"]==1
 
 
-def test_per_update_cost_365_partitions_under_budget(tmp_path):
+def _build_realistic_year(tmp_path, days=365, rows_per_day=1440):
     import pyarrow as pa, pyarrow.parquet as pq
-    # build 365 daily partitions directly (fast setup; test measures manifest update cost)
     base = str(tmp_path/"candles"); meta=str(tmp_path/"m.db")
     sym_dir=os.path.join(base, f"symbol={SYM}", f"interval={IV}")
-    for i in range(365):
-        day=time.strftime("%Y-%m-%d", time.gmtime(i*24*3600))
+    for i in range(days):
+        day_start=i*24*3600
+        day=time.strftime("%Y-%m-%d", time.gmtime(day_start))
         pdir=os.path.join(sym_dir, f"date={day}"); os.makedirs(pdir, exist_ok=True)
-        row={"symbol":SYM,"interval":IV,"open_time":i*24*3600*1000,"o":100.0,"h":101.0,"l":99.0,"c":100.0+i,"v":1.0,"quote_volume":1.0,"trades":1,"taker_buy_base":0.5,"is_filled":False,"source":"rest","ingested_at":0}
-        pq.write_table(pa.table({k:[v] for k,v in row.items()}), os.path.join(pdir,"part-0.parquet"), compression="zstd")
-    m=write_manifest(base, meta, SYM, IV)
+        rows=[]
+        for j in range(rows_per_day):
+            ot=(day_start + j*60)*1000
+            rows.append({"symbol":SYM,"interval":IV,"open_time":ot,"o":100.0,"h":101.0,"l":99.0,"c":100.0+j*0.01,"v":1.0,
+                         "quote_volume":1.0,"trades":1,"taker_buy_base":0.5,"is_filled":False,"source":"rest","ingested_at":0})
+        cols={k:[r[k] for r in rows] for k in rows[0].keys()}
+        pq.write_table(pa.table(cols), os.path.join(pdir,"part-0.parquet"), compression="zstd")
+    return base, meta
+
+
+def test_realistic_365x1440_perf_warm_update_and_range_read(tmp_path):
+    base, meta = _build_realistic_year(tmp_path, days=365, rows_per_day=1440)
+    # cold build (measured/reported; not asserted <50ms)
+    t0=time.perf_counter(); m=write_manifest(base, meta, SYM, IV); cold_ms=(time.perf_counter()-t0)*1000
     assert m["partition_count"]==365
+    # warm build (full cache) < 50 ms
+    cache=m["partition_hashes"]
+    t0=time.perf_counter(); build_manifest(base, meta, SYM, IV, partition_hashes=cache); warm_ms=(time.perf_counter()-t0)*1000
+    assert warm_ms < 50, f"warm build took {warm_ms:.1f}ms (budget <50ms)"
+    # single-partition update < 100 ms (manifest-only cheap path)
     parts=ReadOnlyReader(base, meta)._partitions_for(SYM,IV,None)
     target=parts[10]
-    # measure one manifest update (cheap path: only this partition hashed; no walk/stat-all; no gaps/conflicts query)
-    t0=time.perf_counter()
-    update_partition_in_manifest(base, meta, SYM, IV, target)
-    dt_ms=(time.perf_counter()-t0)*1000
-    assert dt_ms < 100, f"one manifest update on 365-partition store took {dt_ms:.1f}ms (budget <100ms)"
+    t0=time.perf_counter(); update_partition_in_manifest(base, meta, SYM, IV, target); upd_ms=(time.perf_counter()-t0)*1000
+    assert upd_ms < 100, f"single-partition update took {upd_ms:.1f}ms (budget <100ms)"
+    # 2-day range read < 200 ms
+    start_ms=10*24*3600*1000; end_ms=(11*24*3600*1000 + 1439*60*1000)
     r=ReadOnlyReader(base, meta)
-    rows=r.read(SYM,IV)
-    assert len(rows)==365
-    assert r.full_verify(SYM,IV)["ok"] is True
+    t0=time.perf_counter(); tab=r.read_table(SYM,IV,start_ms=start_ms,end_ms=end_ms); range_ms=(time.perf_counter()-t0)*1000
+    assert range_ms < 200, f"2-day range read took {range_ms:.1f}ms (budget <200ms)"
+    assert tab.num_rows == 2*1440
+    # expose timings for report via print
+    print(f"TIMINGS realistic_365x1440 cold_build_ms={cold_ms:.1f} warm_build_ms={warm_ms:.1f} update_ms={upd_ms:.1f} range_read_2day_ms={range_ms:.1f}")
 
 
 def test_no_silent_rebless_reconcile_logs_warn_and_repairs(tmp_path, capsys):
@@ -368,3 +385,65 @@ def test_provenance_failure_logs_error_sets_unpinned_never_stops_runner(tmp_path
     assert any(k=="dataset_manifest" for k,_ in notes)
     out=capsys.readouterr().out
     assert "dataset_unpinned" in out
+
+def test_range_read_maps_to_overlapping_partitions_only_and_skips_global_rollup(tmp_path, monkeypatch):
+    # 365 1-row partitions (fast to build; we count reads/hashes)
+    import pyarrow as pa, pyarrow.parquet as pq
+    base = str(tmp_path/"candles"); meta=str(tmp_path/"m.db")
+    sym_dir=os.path.join(base, f"symbol={SYM}", f"interval={IV}")
+    for i in range(365):
+        day=time.strftime("%Y-%m-%d", time.gmtime(i*24*3600))
+        pdir=os.path.join(sym_dir, f"date={day}"); os.makedirs(pdir, exist_ok=True)
+        row={"symbol":SYM,"interval":IV,"open_time":i*24*3600*1000,"o":100.0,"h":101.0,"l":99.0,"c":100.0+i,"v":1.0,"quote_volume":1.0,"trades":1,"taker_buy_base":0.5,"is_filled":False,"source":"rest","ingested_at":0}
+        pq.write_table(pa.table({k:[v] for k,v in row.items()}), os.path.join(pdir,"part-0.parquet"), compression="zstd")
+    write_manifest(base, meta, SYM, IV)
+    r=ReadOnlyReader(base, meta)
+
+    real_read=pq.read_table
+    counts={"reads":0,"hashes":0}
+    def counting_read(*a,**k):
+        counts["reads"]+=1; return real_read(*a,**k)
+    monkeypatch.setattr(pq, "read_table", counting_read)
+    import fta.data.manifest as mm
+    real_hash=mm.partition_hash
+    def counting_hash(rows):
+        counts["hashes"]+=1; return real_hash(rows)
+    monkeypatch.setattr(mm, "partition_hash", counting_hash)
+
+    start_ms=10*24*3600*1000; end_ms=11*24*3600*1000 + 23*3600*1000
+    tab=r.read_table(SYM,IV,start_ms=start_ms,end_ms=end_ms)
+    assert tab.num_rows==2
+    # only 2 overlapping partitions read and hashed (not 365)
+    assert counts["reads"]==2
+    assert counts["hashes"]==2
+    # global rollup NOT verified for partial/range read (we didn't read others) - verified by counts above
+
+    # full read verifies global rollup and touches all
+    counts["reads"]=0; counts["hashes"]=0
+    tab2=r.read_table(SYM,IV)
+    assert tab2.num_rows==365
+    assert counts["reads"]==365
+    assert counts["hashes"]==365
+
+
+def test_read_retries_once_on_manifest_mismatch_inplace_rewrite_window(tmp_path):
+    # ManifestMismatch (e.g. in-place rewrite window) is retried once after re-reading manifest, then succeeds if fixed.
+    s=_store(tmp_path); s.write_many([_mkcandle(t_s=0),_mkcandle(t_s=60)], SYM, interval=IV, source="rest"); s.flush()
+    write_manifest(s.base_dir, s.meta_path, SYM, IV)
+    r=ReadOnlyReader(s.base_dir, s.meta_path)
+    state={"n":0}
+    real=ReadOnlyReader._read_table_once
+    def flaky(self,*a,**k):
+        state["n"]+=1
+        if state["n"]==1:
+            raise ManifestMismatch("simulated in-place rewrite window")
+        return real(self,*a,**k)
+    # monkeypatch class method for this test
+    orig=ReadOnlyReader._read_table_once
+    ReadOnlyReader._read_table_once = flaky
+    try:
+        tab=r.read_table(SYM,IV)
+        assert tab.num_rows==2
+        assert state["n"]==2  # retried once
+    finally:
+        ReadOnlyReader._read_table_once = orig
