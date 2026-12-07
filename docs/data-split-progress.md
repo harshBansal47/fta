@@ -48,3 +48,5 @@
 - Ran: full suite rerun. Read-only: n/a.
 - Gates: G1✅ (known pre-existing flake noted) G2✅ G3✅ G4✅ G5✅ G6✅.
 - Surprising: `test_stop_runner_actually_stops_thread_and_build` is flaky in this environment.
+## note (pre-1d) — fetch weight hook
+- `fta_data/fetch.py` still uses `_weight_fn` hook or `broker.last_used_weight()` (no `fta.binance` import). Acceptable until 1f where MarketDataSource/public client will provide header-based weight. Not in fta.* ratchet (already clean); tracked here so it is not forgotten.
