@@ -41,3 +41,10 @@
 - Ran: equivalence test + full suite. Read-only: inspected book-coupled/raw sync implementations.
 - Gates: G1✅ G2✅ G3✅ G4✅ G5✅ G6✅.
 - Surprising: raw sync is simpler than book-coupled (no missing_runs/confirmed_holes/book hydration); equivalence holds for contiguous no-gap case. Test is a guard for 1e delegation; 1e must make wrapper delegate to raw and keep this test.
+## ds-1c-gitignore — ignore local artifacts
+- Commit: eaec448 (tag ds-1c-gitignore)
+- Files: `.gitignore` (added `.claude/`, `*.egg-info/`, `.venv/`). Did not commit these or `test_history_build.py`.
+- Tests (Python 3.13.13): **388 passed, 1 warning** on prior run; rerun had 387 passed + 1 known flaky `test_history_hardening.py::test_stop_runner_actually_stops_thread_and_build` (passes intermittently when run alone; unrelated to changes).
+- Ran: full suite rerun. Read-only: n/a.
+- Gates: G1✅ (known pre-existing flake noted) G2✅ G3✅ G4✅ G5✅ G6✅.
+- Surprising: `test_stop_runner_actually_stops_thread_and_build` is flaky in this environment.
