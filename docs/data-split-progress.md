@@ -34,3 +34,10 @@
 - Ran: targeted 5 tests then full suite. Read-only: checked fta.log.log signature.
 - Gates: G1✅ G2✅ G3✅ G4✅ G5⚠️ (gui_runner got 1-call sink wiring as explicitly instructed; no trading/risk/order logic change) G6✅.
 - Surprising: gui_runner edit is outside the earlier "import updates only at 1e" note but explicitly required by this instruction; kept to one guarded call.
+## ds-1c-sync-equivalence — raw vs book-coupled sync/backfill equivalence guard
+- Commit: 0364a72 (tag ds-1c-sync-equivalence)
+- Files: `tests/test_sync_equivalence.py` (compares backfill_range_raw vs backfill_range and sync_closed_1m_raw vs sync_closed_1m on same fake source + empty stores; asserts identical stored rows, identical manifest hash, and returned-candle equivalence). No production wiring change.
+- Tests (Python 3.13.13): **388 passed, 1 warning**.
+- Ran: equivalence test + full suite. Read-only: inspected book-coupled/raw sync implementations.
+- Gates: G1✅ G2✅ G3✅ G4✅ G5✅ G6✅.
+- Surprising: raw sync is simpler than book-coupled (no missing_runs/confirmed_holes/book hydration); equivalence holds for contiguous no-gap case. Test is a guard for 1e delegation; 1e must make wrapper delegate to raw and keep this test.
