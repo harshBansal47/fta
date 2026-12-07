@@ -20,3 +20,10 @@
 - Ran: boundary+frame_digest+parity targeted (5 passed), then full suite. Read-only: checked ws.py imports/callers.
 - Gates: G1 pass, G2 pass, G3 pass, G4 shrank, G5 pass, G6 pass.
 - Surprising: log.py change broke capsys expectations (stdout/stderr) in 3 tests; fixed by emitting to both stdout+stderr (capsys-friendly) while keeping no-fta dependency.
+## ds-1c-warmup — restore warmup clamp in compute_frame_series (tiny)
+- Commit: 87f548f (tag ds-1c-warmup)
+- Files: `fta/indicators.py` only (`warmup = max(warmup, WARMUP)` restored inside `compute_frame_series`).
+- Tests (Python 3.13.13): G2/G3 passed (3 passed) then full suite **384 passed, 1 warning**.
+- Ran: frame-digest + parity golden, then full suite. Read-only: diff check.
+- Gates: G1 pass, G2 pass, G3 identical, G4 unchanged, G5 pass (only fta/indicators.py; not a forbidden file), G6 pass.
+- Surprising: none; change is no-op for existing callers (backtest already clamped).
