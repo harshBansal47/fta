@@ -24,7 +24,8 @@ class KlineStream:
                  interval: str = "1m", on_error=None, limiter=None, connectivity=None):
         self.source = source
         self.store = store
-        self.symbol = symbol.lower()
+        self.symbol = symbol.upper()
+        self.ws_symbol = symbol.lower()
         self.interval = interval
         self.on_error = on_error
         self.on_candle = on_candle

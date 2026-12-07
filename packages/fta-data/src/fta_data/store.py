@@ -126,7 +126,7 @@ def _bucket_start_ms(open_ms: int, tf: str) -> int:
 def _canon_row(symbol: str, interval: str, c: Candle, source: str, ingested_at: Optional[int] = None) -> dict:
     ot = _canon_ot(c.t)
     return {
-        "symbol": symbol, "interval": interval, "open_time": ot,
+        "symbol": str(symbol).upper(), "interval": interval, "open_time": ot,
         "o": float(c.o), "h": float(c.h), "l": float(c.l), "c": float(c.c), "v": float(c.v),
         "quote_volume": float(getattr(c, "quote_volume", 0.0) or 0.0),
         "trades": int(getattr(c, "trades", 0) or 0),
@@ -282,6 +282,7 @@ class CandleStore:
         self._release_os_lock()
 
     def _partition_path(self, symbol: str, interval: str, open_time_ms: int) -> str:
+        symbol = str(symbol).upper()
         day = time.strftime("%Y-%m-%d", time.gmtime(open_time_ms / 1000))
         month = day[:7]
         d = os.path.join(self.base_dir, f"symbol={symbol}", f"interval={interval}", f"month={month}")
@@ -408,6 +409,7 @@ class CandleStore:
         time.sleep(self.flush_interval_s + 0.05)
 
     def _iter_partition_paths(self, symbol: str, interval: str = "1m") -> List[str]:
+        symbol = str(symbol).upper()
         pat = os.path.join(self.base_dir, f"symbol={symbol}", f"interval={interval}", "month=*", "day=*.parquet")
         return sorted(glob.glob(pat))
 
