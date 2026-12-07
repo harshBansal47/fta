@@ -511,8 +511,7 @@ class BackgroundRunner:
                                 _payload={k:(None if v is None else {f:getattr(v,f) for f in _fields}) for k,v in (frames or {}).items()}
                                 _h=hashlib.sha256(_json.dumps(_payload, sort_keys=True, default=str).encode()).hexdigest()
                                 with open(_digest_path,"a",encoding="utf-8") as _df:
-                                    _df.write(_json.dumps({"ts":time.time(),"symbol":sym,"digest":_h})+"
-")
+                                    _df.write(_json.dumps({"ts":time.time(),"symbol":sym,"digest":_h})+"\n")
                             except Exception:
                                 pass
                         start_ms = now_ms - book.need*60_000
