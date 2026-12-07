@@ -27,3 +27,10 @@
 - Ran: frame-digest + parity golden, then full suite. Read-only: diff check.
 - Gates: G1 pass, G2 pass, G3 identical, G4 unchanged, G5 pass (only fta/indicators.py; not a forbidden file), G6 pass.
 - Surprising: none; change is no-op for existing callers (backtest already clamped).
+## ds-1c-log — stdlib logger + set_sink (one stream, level honoured)
+- Commit: 56796d2 (tag ds-1c-log)
+- Files: `packages/fta-data/src/fta_data/log.py` (stdlib logger `fta_data`, stderr, level honoured, `set_sink(fn)`; exception includes traceback). `fta/gui_runner.py` (one-call wiring: `set_sink(fta.log.log)` at runner start, per instruction). Tests updated: `tests/test_data_manifest.py`, `tests/test_data_pipeline.py` capture via sink (not double-print). Added `tests/test_fta_data_log.py` (one call emits exactly one line; level honoured).
+- Tests (Python 3.13.13): **386 passed, 1 warning**.
+- Ran: targeted 5 tests then full suite. Read-only: checked fta.log.log signature.
+- Gates: G1✅ G2✅ G3✅ G4✅ G5⚠️ (gui_runner got 1-call sink wiring as explicitly instructed; no trading/risk/order logic change) G6✅.
+- Surprising: gui_runner edit is outside the earlier "import updates only at 1e" note but explicitly required by this instruction; kept to one guarded call.

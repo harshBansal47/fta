@@ -238,11 +238,17 @@ def test_rest_retries_timeout_then_succeeds(tmp_path, capsys):
     store = CandleStore(path=str(tmp_path / "c.db"))
     try:
         b = FlakyBroker(src)
-        r = rest_fetch_range_resumable(b, store, SYM, NOW - 1200 * BASE_MS, NOW, page=1000,
-                                      pause_s=0, max_retries=4, max_concurrency=1)
+        from fta_data import log as dlog
+        msgs=[]; old_sink=dlog._sink
+        dlog.set_sink(lambda msg, level=None: msgs.append(str(msg)))
+        try:
+            r = rest_fetch_range_resumable(b, store, SYM, NOW - 1200 * BASE_MS, NOW, page=1000,
+                                          pause_s=0, max_retries=4, max_concurrency=1)
+        finally:
+            dlog.set_sink(old_sink)
         assert r["fetched"] > 0 and b.failures == 0
         assert len(store.fetch_range(SYM, NOW - 1200 * BASE_MS, NOW)) > 0
-        err = capsys.readouterr().err
+        err = "\n".join(msgs)
         assert "retry" in err and "TimeoutError" in err       # retries are visible, not silent
     finally:
         store.close()
@@ -255,10 +261,16 @@ def test_rest_permanent_error_is_logged_and_raised(tmp_path, capsys):
 
     store = CandleStore(path=str(tmp_path / "c.db"))
     try:
-        with pytest.raises(ValueError):
-            rest_fetch_range_resumable(BrokenBroker({}), store, SYM, NOW - 10 * BASE_MS, NOW,
-                                       pause_s=0, max_retries=2)
-        err = capsys.readouterr().err
+        from fta_data import log as dlog
+        msgs=[]; old_sink=dlog._sink
+        dlog.set_sink(lambda msg, level=None: msgs.append(str(msg)))
+        try:
+            with pytest.raises(ValueError):
+                rest_fetch_range_resumable(BrokenBroker({}), store, SYM, NOW - 10 * BASE_MS, NOW,
+                                           pause_s=0, max_retries=2)
+        finally:
+            dlog.set_sink(old_sink)
+        err = "\n".join(msgs)
         assert "failed permanently" in err and "bad request" in err
     finally:
         store.close()

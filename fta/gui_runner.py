@@ -181,6 +181,12 @@ class BackgroundRunner:
             return d
 
     def start(self) -> dict:
+        try:
+            from fta_data import log as _dlog
+            from fta.log import log as _elog
+            _dlog.set_sink(_elog)
+        except Exception:
+            pass
         with self._runner_lock:
             t = self._runner_thread.get("t")
             if t is not None and t.is_alive():
