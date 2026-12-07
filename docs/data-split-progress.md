@@ -83,3 +83,9 @@
 - Tests: deferred to final batch per user instruction.
 - Gates: G4 ALREADY EMPTY. G6 ok. G1-G3 deferred.
 - Surprising: Windows lock path implemented but only Linux/fcntl path executed here.
+## ds-2 — real recorder (public data only)
+- Commit: (pending)
+- Files: `fta_data/recorder.py` (real recorder: DataSettings+PublicBinanceClient, CandleStore writer, history top-up, KlineStream per symbol, periodic REST sync, reconcile loop, atomic recorder.status.json every 5s, SIGINT/SIGTERM). `fta/recorder.py` thin forwarder. `packages/fta-data/pyproject.toml` adds console script `fta-recorder`.
+- Tests: deferred to final batch per user instruction.
+- Gates: G4/G5/G6 intended; G1-G3 deferred.
+- Surprising: BanAwareLimiter is basic (polls ban file / sleeps) and 429->ban-file propagation is minimal; good enough for split but needs final validation.

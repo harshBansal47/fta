@@ -7,6 +7,9 @@ dependencies = [
   "websocket-client>=1.8.0",
 ]
 
+[project.scripts]
+fta-recorder = "fta_data.recorder:main"
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
