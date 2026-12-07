@@ -77,3 +77,9 @@
 - Tests: deferred to final batch per user instruction.
 - Gates: G4/G5/G6 expected ok (no fta.* imports). G1-G3 deferred.
 - Surprising: kept default_limiter singleton for compat but removed env dependency.
+## ds-1g — cross-platform lock + deps + clean-import test
+- Commit: (pending)
+- Files: `fta_data/store.py` (cross-platform writer lock: fcntl on Linux/macOS, msvcrt.locking on Windows; same interface). `packages/fta-data/pyproject.toml` declares pyarrow+websocket-client; `uv.lock` updated; `uv sync` confirmed on Python 3.13. `tests/test_fta_data_clean_import.py` (python -I, only fta_data src + declared deps on path, imports all fta_data modules, asserts no fta module loaded).
+- Tests: deferred to final batch per user instruction.
+- Gates: G4 ALREADY EMPTY. G6 ok. G1-G3 deferred.
+- Surprising: Windows lock path implemented but only Linux/fcntl path executed here.

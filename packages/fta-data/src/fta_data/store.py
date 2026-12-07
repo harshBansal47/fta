@@ -21,6 +21,45 @@ import pyarrow.parquet as pq
 
 from fta_data.models import Candle, WARMUP
 
+try:
+    import fcntl as _fcntl
+except Exception:  # pragma: no cover
+    _fcntl = None
+try:
+    import msvcrt as _msvcrt
+except Exception:
+    _msvcrt = None
+
+def _lock_file(fd, exclusive=True, blocking=False):
+    if _fcntl is not None:
+        flag = _fcntl.LOCK_EX if exclusive else _fcntl.LOCK_SH
+        if not blocking:
+            flag |= _fcntl.LOCK_NB
+        _fcntl.flock(fd.fileno(), flag)
+        return
+    if _msvcrt is not None:
+        fd.seek(0)
+        mode = _msvcrt.LK_NBLCK if not blocking else _msvcrt.LK_LOCK
+        _msvcrt.locking(fd.fileno(), mode, 1)
+        return
+    raise RuntimeError("no file lock backend available")
+
+def _unlock_file(fd):
+    if _fcntl is not None:
+        try:
+            _fcntl.flock(fd.fileno(), _fcntl.LOCK_UN)
+        except Exception:
+            pass
+        return
+    if _msvcrt is not None:
+        try:
+            fd.seek(0)
+            _msvcrt.locking(fd.fileno(), _msvcrt.LK_UNLCK, 1)
+        except Exception:
+            pass
+        return
+
+
 BASE_MS = 60_000
 BASE_S = 60
 TF_SECONDS = {"1m": 60, "5m": 300, "15m": 900, "30m": 1800,
@@ -181,25 +220,25 @@ class CandleStore:
             self._writer.start()
 
     def _acquire_os_lock(self) -> None:
-        """OS-level single-writer lock. Writer takes exclusive non-blocking flock; readers do not write."""
-        import fcntl
+        """OS-level single-writer lock. Writer takes exclusive non-blocking lock; readers do not write."""
         lock_path = os.path.join(self.base_dir, ".writer.lock")
-        fd = open(lock_path, "a+")
+        fd = open(lock_path, "a+b")
         self._lock_fd = fd
         if self.readonly:
             # read-only: do not take exclusive lock (writer may hold it); never write
             return
         try:
-            fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as e:
-            fd.close(); self._lock_fd = None
+            _lock_file(fd, exclusive=True, blocking=False)
+        except Exception as e:
+            try: fd.close()
+            except Exception: pass
+            self._lock_fd = None
             raise RuntimeError(f"CandleStore writer lock busy (single writer only): {lock_path}") from e
 
     def _release_os_lock(self) -> None:
         try:
             if self._lock_fd is not None:
-                import fcntl
-                try: fcntl.flock(self._lock_fd.fileno(), fcntl.LOCK_UN)
+                try: _unlock_file(self._lock_fd)
                 except Exception: pass
                 try: self._lock_fd.close()
                 except Exception: pass
