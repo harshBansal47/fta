@@ -6,3 +6,10 @@
 - Gates: G1 pass, G2 pass (unchanged), G3 pass (baseline 1da1011.../30000-6000-2000-500-125), G4 shrank (live/core removed; fetch/history_build/rest bulk+rate_limit removed), G5 pass (no forbidden engine files touched), G6 pass.
 - Surprising: none. `bulk.py`/`core.py` had fta.* imports that were ported; consumers updated to shrink ratchet.
 
+## ds-1b — split store.py into store/book + raw sync (inside fta_data)
+- Commit: 81332ad (tag ds-1b)
+- Files: added `packages/fta-data/src/fta_data/book.py` (CandleBook + _derive_strict* + frame caches + book-coupled sync_closed_1m/backfill_range moved from store). `store.py` keeps CandleStore/storage/lock/partitions/manifest hook + audit/export/load_parquet + new `backfill_range_raw`/`sync_closed_1m_raw` (no book) + lazy `__getattr__` re-export for CandleBook/sync/backfill. `candles.py` exports CandleBook from book (shrinks ratchet). `rest.py` dropped cfg from meaningful signature (kept accepted-ignored for compat). Ratchet updated (candles.py lost fta.data.store; store.py lost fta.data.connectivity).
+- Tests (Python 3.13.13, `.venv/bin/python -m pytest -q`): **384 passed, 1 warning**.
+- Ran: boundary+frame_digest+parity targeted (5 passed), then full suite. Read-only: inspected store structure.
+- Gates: G1 pass, G2 pass (unchanged), G3 pass, G4 shrank, G5 pass, G6 pass.
+- Surprising/cascading: first split attempt mangled store.py (duplicate audit_store boundary) -> reverted and redid smaller. `test_history_hardening.py::test_per_minute_sync_skips_when_circuit_open` passes cfg=; kept cfg accepted-ignored in rest facade (semantic drop only). Book-coupled wrapper kept as original (works) alongside new raw functions; not yet delegated through raw.

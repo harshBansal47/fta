@@ -21,9 +21,9 @@ from fta.data.history_build import build_history_from_bulk_then_rest
 from fta.data.store import CandleStore, CandleBook, sync_closed_1m as _sync_closed_1m
 
 
-def sync_closed_1m(broker, store: CandleStore, book: CandleBook, symbol: str, cfg=None,
-                   now_ms: Optional[int] = None, stop=None, connectivity=None, limiter=None):
-    """Per-minute REST reconciliation. Accepts the legacy trailing `cfg` argument."""
+def sync_closed_1m(broker, store: CandleStore, book, symbol: str,
+                   now_ms: Optional[int] = None, stop=None, connectivity=None, limiter=None, cfg=None):
+    """Per-minute REST reconciliation. (legacy cfg arg accepted+ignored)."""
     if now_ms is None:
         now_ms = int(time.time() * 1000)
     return _sync_closed_1m(broker, store, book, symbol, now_ms=now_ms, stop=stop,
