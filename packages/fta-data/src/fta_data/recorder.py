@@ -92,9 +92,8 @@ class Recorder:
         self.client = PublicBinanceClient(settings, on_ban=self.limiter.note_ban)
         self.conn = RestConnectivity()
         self.stop_event = threading.Event()
-        self.store = CandleStore(base_dir=os.path.join(self.data_dir, "candles"),
-                                 meta_path=os.path.join(self.data_dir, "candles_meta.sqlite"),
-                                 readonly=False)
+        # Use same path convention as engine (path -> <base>_parquet + <path> as meta sqlite)
+        self.store = CandleStore(path=os.path.join(self.data_dir, "candles.db"), readonly=False)
         self.streams: dict[str, KlineStream] = {}
         self._status = {
             "pid": os.getpid(), "started_at": time.time(), "data_dir": self.data_dir,

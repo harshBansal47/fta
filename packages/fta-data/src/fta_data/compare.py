@@ -8,9 +8,23 @@ from pathlib import Path
 from fta_data.store import CandleStore
 
 
+def _open_store(dir_path: str) -> CandleStore:
+    p = Path(dir_path)
+    # recorder/engine standard layout: <dir>/candles.db (+ <dir>/candles_parquet)
+    if (p / "candles.db").exists():
+        return CandleStore(path=str(p / "candles.db"), readonly=True)
+    # explicit db path passed directly
+    if p.is_file() and p.suffix == ".db":
+        return CandleStore(path=str(p), readonly=True)
+    # legacy/alt layout
+    base = str(p / "candles") if (p / "candles").exists() else str(p)
+    meta = str(p / "candles_meta.sqlite") if (p / "candles_meta.sqlite").exists() else str(p / "meta.sqlite")
+    return CandleStore(base_dir=base, meta_path=meta, readonly=True)
+
+
 def compare_dirs(dir_a: str, dir_b: str, *, symbol: str = "BTCUSDT", interval: str = "1m") -> dict:
-    a = CandleStore(base_dir=str(Path(dir_a) / "candles") if (Path(dir_a)/"candles").exists() else dir_a, meta_path=str(Path(dir_a)/"candles_meta.sqlite") if (Path(dir_a)/"candles_meta.sqlite").exists() else str(Path(dir_a)/"meta.sqlite"), readonly=True)
-    b = CandleStore(base_dir=str(Path(dir_b) / "candles") if (Path(dir_b)/"candles").exists() else dir_b, meta_path=str(Path(dir_b)/"candles_meta.sqlite") if (Path(dir_b)/"candles_meta.sqlite").exists() else str(Path(dir_b)/"meta.sqlite"), readonly=True)
+    a = _open_store(dir_a)
+    b = _open_store(dir_b)
     try:
         rows_a = a.read_table(symbol, interval)
         rows_b = b.read_table(symbol, interval)

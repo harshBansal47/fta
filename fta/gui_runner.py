@@ -649,4 +649,9 @@ class BackgroundRunner:
 
     def _candles_db_path(self) -> str:
         import os
+        # recorder mode: read candles from recorder's data dir (status file sits in it)
+        if str(getattr(self.cfg, "data_source", "embedded")) == "recorder":
+            status = getattr(self.cfg, "recorder_status_path", "data/recorder.status.json") or "data/recorder.status.json"
+            base = os.path.dirname(status) or "."
+            return os.path.join(base, "candles.db")
         return os.path.join(os.getcwd(), "candles.db")

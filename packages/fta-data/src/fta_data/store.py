@@ -200,10 +200,17 @@ class CandleStore:
     Engine process hosts WS+REST writer and holds lock for now (separate recorder deferred).
     """
 
-    def __init__(self, path: str = "candles.db", batch_size: int = 200, flush_interval_s: float = 0.25, readonly: bool = False):
+    def __init__(self, path: str = "candles.db", batch_size: int = 200, flush_interval_s: float = 0.25, readonly: bool = False,
+                 base_dir: str | None = None, meta_path: str | None = None):
         self.path = path
-        self.base_dir = path if os.path.isdir(path) or not os.path.splitext(path)[1] else os.path.splitext(path)[0] + "_parquet"
-        self.meta_path = path if path.endswith(".db") else os.path.join(self.base_dir, "meta.db")
+        if base_dir is not None:
+            self.base_dir = str(base_dir)
+        else:
+            self.base_dir = path if os.path.isdir(path) or not os.path.splitext(path)[1] else os.path.splitext(path)[0] + "_parquet"
+        if meta_path is not None:
+            self.meta_path = str(meta_path)
+        else:
+            self.meta_path = path if path.endswith(".db") else os.path.join(self.base_dir, "meta.db")
         self.readonly = bool(readonly)
         os.makedirs(self.base_dir, exist_ok=True)
         os.makedirs(os.path.dirname(self.meta_path) or ".", exist_ok=True)
