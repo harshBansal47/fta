@@ -163,7 +163,7 @@ class Recorder:
             try:
                 from fta_data.manifest import reconcile_at_start
                 for sym in self.settings.symbols:
-                    reconcile_at_start(self.store.base_dir, self.store.meta_path, sym, "1m")
+                    reconcile_at_start(None, self.store.base_dir, self.store.meta_path, sym, "1m", stop_event=self.stop_event)
                 self._status["manifest_hash"] = self._manifest_hash()
             except Exception as e:
                 self._status["last_error"] = str(e)
@@ -175,7 +175,7 @@ class Recorder:
         try:
             from fta_data.manifest import reconcile_at_start
             for sym in self.settings.symbols:
-                reconcile_at_start(self.store.base_dir, self.store.meta_path, sym.upper(), "1m")
+                reconcile_at_start(None, self.store.base_dir, self.store.meta_path, sym.upper(), "1m", stop_event=self.stop_event)
         except Exception as e:
             warn(f"[recorder] reconcile_at_start failed: {e}")
         # top up history
