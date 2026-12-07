@@ -50,3 +50,10 @@
 - Surprising: `test_stop_runner_actually_stops_thread_and_build` is flaky in this environment.
 ## note (pre-1d) — fetch weight hook
 - `fta_data/fetch.py` still uses `_weight_fn` hook or `broker.last_used_weight()` (no `fta.binance` import). Acceptable until 1f where MarketDataSource/public client will provide header-based weight. Not in fta.* ratchet (already clean); tracked here so it is not forgotten.
+## ds-1d0 — run_loop smoke test (before wiring changes)
+- Commit: e70b8e8 (tag ds-1d0)
+- Files: `tests/test_run_loop_smoke.py` (BackgroundRunner + fake broker/PaperBroker/fake candle feed, no network; mocks HistoryManager/KlineWS/connectivity/sync/ctx; asserts start ok, stop clean, thread not alive, shutdown persists risk state).
+- Tests (Python 3.13.13): **389 passed, 1 warning**.
+- Ran: smoke test alone then full suite. Read-only: inspected gui_runner run_loop/BackgroundRunner.
+- Gates: G1✅ G2✅ G3✅ G4✅ G5✅ G6✅.
+- Surprising: run_loop is heavily coupled (network/history/ws) so smoke test uses seam mocks; confirms lifecycle start/stop/persist without network.
