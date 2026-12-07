@@ -2,7 +2,13 @@
 name = "fta-data"
 version = "0.1.0"
 requires-python = ">=3.13"
-dependencies = []
+dependencies = [
+  "pyarrow>=16.0.0",
+  "websocket-client>=1.8.0",
+]
+
+[project.scripts]
+fta-recorder = "fta_data.recorder:main"
 
 [build-system]
 requires = ["hatchling"]

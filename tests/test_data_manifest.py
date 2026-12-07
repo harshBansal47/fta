@@ -371,20 +371,26 @@ def test_known_gaps_failure_reported_separately_not_in_known_gaps(tmp_path, monk
 def test_provenance_failure_logs_error_sets_unpinned_never_stops_runner(tmp_path, monkeypatch, capsys):
     # provenance failure -> ERROR log + dataset_unpinned flag + NEVER stops runner
     import fta.data.manifest as mm
+    from fta_data import log as dlog
     def boom(*a,**k): raise RuntimeError("boom")
     monkeypatch.setattr(mm, "reconcile_at_start", boom)
     notes=[]
     class Mem:
         def note(self,msg,kind=None,title=None): notes.append((kind,msg))
-    rec = mm.record_manifest_at_runner_start(Mem(), str(tmp_path/"candles"), str(tmp_path/"m.db"), [SYM], intervals=(IV,), log=lambda *_a,**_k: None)
+    msgs=[]
+    old_sink = dlog._sink
+    dlog.set_sink(lambda msg, level=None: msgs.append(str(msg)))
+    try:
+        rec = mm.record_manifest_at_runner_start(Mem(), str(tmp_path/"candles"), str(tmp_path/"m.db"), [SYM], intervals=(IV,), log=lambda *_a,**_k: None)
+    finally:
+        dlog.set_sink(old_sink)
     # never stopped / never raised; returned record with error
     assert len(rec)==1 and rec[0].get("content_hash") is None
     flags = mm.record_manifest_at_runner_start.last_flags
     assert flags["dataset_unpinned"] is True
     # Memory.note still recorded (best effort)
     assert any(k=="dataset_manifest" for k,_ in notes)
-    out=capsys.readouterr().out
-    assert "dataset_unpinned" in out
+    assert any("dataset_unpinned" in m for m in msgs)
 
 def test_range_read_maps_to_overlapping_partitions_only_and_skips_global_rollup(tmp_path, monkeypatch):
     # 365 1-row partitions (fast to build; we count reads/hashes)

@@ -11,7 +11,7 @@ import os
 import time
 from typing import Callable, Optional
 
-from fta.data.store import CandleStore, BASE_MS
+from fta_data.store import CandleStore, BASE_MS
 
 
 class RestUnavailable(Exception):
@@ -45,20 +45,20 @@ def _supports_timeout(fn) -> bool:
         return False
 
 
-_weight_fn = None  # optional neutral hook; avoids hard data->binance coupling
+_weight_fn = None  # optional neutral hook
 
 def set_weight_fn(fn):
     global _weight_fn
     _weight_fn = fn
 
 def _observe(broker, limiter) -> None:
-    """Feed Binance's reported weight back into the shared limiter (neutral hook; optional binance fallback)."""
+    """Feed reported weight back into the shared limiter (hook or broker.last_used_weight). No fta.* imports."""
     if limiter is None:
         return
     try:
-        fn = _weight_fn
+        fn = _weight_fn or getattr(broker, "last_used_weight", None)
         if fn is None:
-            from fta.binance import last_used_weight as fn  # fallback compat
+            return
         used = fn()
         if used is not None:
             limiter.report_used_weight(used)
@@ -88,7 +88,7 @@ def _fetch_page(broker, symbol: str, a_ms: int, b_ms: int, page: int, *, timeout
                 max_retries: int, retry_budget_s: Optional[float] = None, limiter=None,
                 weight: Optional[float] = None, connectivity=None) -> list:
     """Fetch one page with pacing, bounded retries and logged failures."""
-    from fta.data.rate_limit import default_limiter
+    from fta_data.rate_limit import default_limiter
     from fta_data.log import debug, exception, warn
 
     limiter = limiter or default_limiter()
@@ -173,10 +173,18 @@ async def rest_fetch_range_async(broker, store: CandleStore, symbol: str, start_
                                  limiter=None, connectivity=None, preflight: bool = False,
                                  stop=None) -> dict:
     """Chunked REST fetch: shared pacing, bounded concurrency, ordered writes."""
-    from fta.async_utils import gather_blocking
-    from fta.data.connectivity import default_connectivity
-    from fta.data.rate_limit import default_limiter
+    import concurrent.futures
+    from fta_data.connectivity import default_connectivity
+    from fta_data.rate_limit import default_limiter
     from fta_data.log import info, warn
+
+    async def gather_blocking(calls, max_concurrency=4):
+        loop = asyncio.get_running_loop()
+        def run_one(c):
+            fn, args, kwargs = c
+            return fn(*args, **kwargs)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_concurrency) as ex:
+            return await asyncio.gather(*[loop.run_in_executor(ex, run_one, c) for c in calls])
 
     limiter = limiter or default_limiter()
     connectivity = connectivity or default_connectivity()

@@ -6,5 +6,7 @@ from fta.data.core import (  # noqa: F401
 from fta.indicators import Candle  # noqa: F401
 from fta.data.live import BulkDownloader, LiveFeed, verify_checksum  # noqa: F401
 from fta.data.candles import (  # noqa: F401
-    CandleStore, CandleBook, KlineWS, audit_store, export_daily_parquet, load_parquet_candles, BASE_MS,
+    CandleStore, audit_store, export_daily_parquet, load_parquet_candles, BASE_MS,
 )
+from fta.live_adapters import KlineWS, sync_closed_1m, backfill_range  # noqa: F401
+from fta.features import CandleBook  # noqa: F401

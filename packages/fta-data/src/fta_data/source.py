@@ -1,0 +1,19 @@
+"""Public market-data source protocol (no keys, no orders)."""
+from __future__ import annotations
+
+from typing import Any, Protocol, Optional
+
+
+class MarketDataSource(Protocol):
+    def rest_klines(self, symbol: str, interval: str = "1m", start: Optional[int] = None,
+                    end: Optional[int] = None, limit: int = 1000) -> list: ...
+
+    def exchange_info(self, symbol: str) -> dict: ...
+
+    def bulk_klines_monthly_url(self, symbol: str, year: int, month: int) -> str: ...
+
+    def bulk_klines_daily_url(self, symbol: str, date: str) -> str: ...
+
+    def kline_stream_url(self, symbol: str, interval: str = "1m") -> str: ...
+
+    def last_used_weight(self) -> Optional[float]: ...

@@ -12,22 +12,13 @@ from __future__ import annotations
 import time
 from typing import Optional
 
-from fta.data.bulk import (BulkImporter, _parse_binance_kline_csv,
+from fta_data.bulk import (BulkImporter, _parse_binance_kline_csv,
                            _prefetch_ordered, default_fetch_bytes)
-from fta.data.fetch import (RestUnavailable, _fetch_page, _is_rate_limited,
+from fta_data.fetch import (RestUnavailable, _fetch_page, _is_rate_limited,
                             _is_transient, _observe, _supports_timeout,
                             rest_fetch_range_async, rest_fetch_range_resumable)
-from fta.data.history_build import build_history_from_bulk_then_rest
-from fta.data.store import CandleStore, CandleBook, sync_closed_1m as _sync_closed_1m
-
-
-def sync_closed_1m(broker, store: CandleStore, book: CandleBook, symbol: str, cfg=None,
-                   now_ms: Optional[int] = None, stop=None, connectivity=None, limiter=None):
-    """Per-minute REST reconciliation. Accepts the legacy trailing `cfg` argument."""
-    if now_ms is None:
-        now_ms = int(time.time() * 1000)
-    return _sync_closed_1m(broker, store, book, symbol, now_ms=now_ms, stop=stop,
-                           connectivity=connectivity, limiter=limiter)
+from fta_data.history_build import build_history_from_bulk_then_rest
+from fta_data.store import CandleStore
 
 
 def _sleep_rate_limit(i: int, backoff: float = 0.25) -> None:

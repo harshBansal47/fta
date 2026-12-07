@@ -13,3 +13,8 @@ data/parquet/
 candles*.db
 *.corrupt-*
 logs/
+
+# local/dev artifacts
+.claude/
+*.egg-info/
+.venv/

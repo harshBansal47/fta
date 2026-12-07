@@ -170,6 +170,12 @@ class Config:
         "time_stop_minutes": "time_stop_min", "min_adx": "min_adx",
     })
 
+    # --- data source (split) ---
+    data_source: str = "embedded"  # "embedded" (default) | "recorder" (read-only)
+    recorder_status_path: str = "data/recorder.status.json"
+    recorder_stale_s: float = 120.0
+    recorder_wait_s: float = 10.0
+
     # --- API key safety (design doc 7; keys provided later via env, NEVER in config file) ---
     api_key_env: str = "BINANCE_API_KEY"
     api_secret_env: str = "BINANCE_API_SECRET"

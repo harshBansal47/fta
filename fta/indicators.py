@@ -112,6 +112,7 @@ def compute_frame_series(tbl, sec: int, warmup: int = WARMUP, swing_lookback: in
     Shared by backtest precompute and any full-series consumer (parity with CandleBook frame values)."""
     if not tbl:
         return []
+    warmup = max(warmup, WARMUP)  # restore old clamp (future callers safe; parity-identical)
     h = [x.h for x in tbl]; l = [x.l for x in tbl]; c = [x.c for x in tbl]; v = [x.v for x in tbl]
     e20 = ema(c, 20); e50 = ema(c, 50); r = rsi(c); a = atr(h, l, c); ad = adx(h, l, c)
     m = macd(c); rv = rel_volume(v); vw = vwap(tbl)
