@@ -12,7 +12,7 @@ from __future__ import annotations
 import time
 from typing import Optional
 
-from fta.data.bulk import (BulkImporter, _parse_binance_kline_csv,
+from fta_data.bulk import (BulkImporter, _parse_binance_kline_csv,
                            _prefetch_ordered, default_fetch_bytes)
 from fta.data.fetch import (RestUnavailable, _fetch_page, _is_rate_limited,
                             _is_transient, _observe, _supports_timeout,

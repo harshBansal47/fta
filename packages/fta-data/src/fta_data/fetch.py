@@ -88,7 +88,7 @@ def _fetch_page(broker, symbol: str, a_ms: int, b_ms: int, page: int, *, timeout
                 max_retries: int, retry_budget_s: Optional[float] = None, limiter=None,
                 weight: Optional[float] = None, connectivity=None) -> list:
     """Fetch one page with pacing, bounded retries and logged failures."""
-    from fta.data.rate_limit import default_limiter
+    from fta_data.rate_limit import default_limiter
     from fta_data.log import debug, exception, warn
 
     limiter = limiter or default_limiter()
@@ -175,7 +175,7 @@ async def rest_fetch_range_async(broker, store: CandleStore, symbol: str, start_
     """Chunked REST fetch: shared pacing, bounded concurrency, ordered writes."""
     from fta.async_utils import gather_blocking
     from fta.data.connectivity import default_connectivity
-    from fta.data.rate_limit import default_limiter
+    from fta_data.rate_limit import default_limiter
     from fta_data.log import info, warn
 
     limiter = limiter or default_limiter()

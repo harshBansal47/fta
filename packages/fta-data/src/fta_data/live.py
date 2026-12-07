@@ -15,8 +15,8 @@ import urllib.error
 import zipfile
 from typing import Callable, List, Optional
 
-from fta.data.core import Candle, merge_backfill, find_gaps, BASE_SECONDS
-from fta.data.core import ReconnectingStream, StreamHealth  # re-export
+from fta_data.core import Candle, merge_backfill, find_gaps, BASE_SECONDS
+from fta_data.core import ReconnectingStream, StreamHealth  # re-export
 
 # bulk data.binance.vision base
 BULK_BASE = "https://data.binance.vision"

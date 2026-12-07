@@ -8,10 +8,10 @@ from __future__ import annotations
 import time
 from typing import Callable, Optional
 
-from fta.data.bulk import BulkImporter
+from fta_data.bulk import BulkImporter
 from fta.data.connectivity import default_connectivity
 from fta.data.fetch import RestUnavailable, rest_fetch_range_resumable
-from fta.data.rate_limit import default_limiter
+from fta_data.rate_limit import default_limiter
 from fta.data.store import CandleStore, BASE_MS, _now_ms
 from fta_data.log import warn
 
