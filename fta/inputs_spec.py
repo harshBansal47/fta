@@ -42,6 +42,7 @@ CHOICES = {
     "stop_trigger": ["MARK_PRICE", "LAST_PRICE", "INDEX_PRICE"],
     "stop_order_type": ["STOP_MARKET", "STOP"],
     "take_profit_order_type": ["TAKE_PROFIT_MARKET", "TAKE_PROFIT"],
+    "data_source": ["embedded", "recorder"],
 }
 
 # Write-only pseudo fields: credentials go to the LOCAL gitignored secrets JSON, never to Config.
@@ -86,7 +87,7 @@ _FULL_SECTIONS = [
       "invalidation_use_momentum"]),
     ("data_service", "Data service",
      "Warmup and reconnect safety.",
-     ["warmup_candles", "ws_max_reconnect_gap_s"]),
+     ["warmup_candles", "ws_max_reconnect_gap_s", "data_source", "recorder_status_path", "recorder_stale_s", "recorder_wait_s"]),
     ("agent_layer", "Agent layer",
      "Agent on/off, advisory, cadence, LLM budgets, profit-linked budget.",
      ["agent_enabled", "agent_advisory_mode", "agent_heartbeat_min",
