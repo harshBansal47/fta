@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import time
 import urllib.parse
+import urllib.error
 import urllib.request
 from typing import Any, Optional
 
@@ -11,28 +13,44 @@ from fta_data.models import Candle
 
 
 class PublicBinanceClient:
-    def __init__(self, settings: DataSettings):
+    def __init__(self, settings: DataSettings, on_ban=None):
         self.settings = settings
         self.rest_base_url = settings.rest_base_url.rstrip("/")
         self.ws_base = settings.ws_url.rstrip("/")
         self._last_used_weight: Optional[float] = None
+        self.on_ban = on_ban
 
     def _get_json(self, path: str, params: dict) -> Any:
         q = {k: v for k, v in params.items() if v is not None}
         url = self.rest_base_url + path + ("?" + urllib.parse.urlencode(q) if q else "")
         req = urllib.request.Request(url, headers={"User-Agent": "fta-data/1.0"})
         timeout = float(self.settings.request_timeout_s)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            # header-based weight (no private endpoint)
-            for k in ("X-MBX-USED-WEIGHT-1M", "x-mbx-used-weight-1m"):
-                v = resp.headers.get(k)
-                if v is not None:
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                # header-based weight (no private endpoint)
+                for k in ("X-MBX-USED-WEIGHT-1M", "x-mbx-used-weight-1m"):
+                    v = resp.headers.get(k)
+                    if v is not None:
+                        try:
+                            self._last_used_weight = float(v)
+                        except Exception:
+                            pass
+                        break
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code in (418, 429):
+                ra = e.headers.get("Retry-After")
+                try:
+                    wait = float(ra) if ra is not None else 60.0
+                except Exception:
+                    wait = 60.0
+                until = time.time() + max(1.0, wait)
+                if self.on_ban:
                     try:
-                        self._last_used_weight = float(v)
+                        self.on_ban(until, f"http_{e.code}")
                     except Exception:
                         pass
-                    break
-            return json.loads(resp.read().decode("utf-8"))
+            raise
 
     def last_used_weight(self) -> Optional[float]:
         return self._last_used_weight

@@ -98,8 +98,9 @@ def _sync_candles(broker, store, book, symbol, cfg, stop=None, connectivity=None
 
 def _runner_data_readiness(book, ws, frames, *, blocking_gaps: bool, cfg: Config,
                            history_ready: bool = False,
-                           now: Optional[float] = None) -> dict:
-    """Fail closed unless one-year history, recent candles, required frames and a fresh WS are available."""
+                           now: Optional[float] = None,
+                           recorder_mode: bool = False) -> dict:
+    """Fail closed unless required history/frames/data freshness are available."""
     now = time.time() if now is None else float(now)
     candles = book.snapshot_1m()
     latest_open_ms = int(candles[-1].t) * 1000 if candles else None
@@ -110,6 +111,8 @@ def _runner_data_readiness(book, ws, frames, *, blocking_gaps: bool, cfg: Config
     ws_age_s = now - ws_last_msg if ws_last_msg else None
     ws_healthy = bool(getattr(ws, "connected", False) and ws_age_s is not None and
                       -2 <= ws_age_s <= cfg.ws_max_reconnect_gap_s)
+    if recorder_mode:
+        ws_healthy = True
     enough_history = len(candles) >= int(getattr(book, "need", 0) or 0)
     contiguous = bool(book.data_healthy())
     required_frames = {"1m", "5m", "15m", "1h", "4h", "1w"}
@@ -518,7 +521,8 @@ class BackgroundRunner:
                         blocking = store.has_blocking_gaps(sym, start_ms, now_ms, "1m")
                         readiness = _runner_data_readiness(
                             book, ws, frames, blocking_gaps=blocking, cfg=self.cfg,
-                            history_ready=bool(history_stats.get("history_ready", False)))
+                            history_ready=bool(history_stats.get("history_ready", False)),
+                            recorder_mode=bool(_recorder_mode))
                         rest_stats = [item for item in
                                       [history_stats.get("rest"), *history_stats.get("gap_rest", [])] if item]
                         historical_rest_fetched = sum(int(item.get("fetched", 0)) for item in rest_stats)

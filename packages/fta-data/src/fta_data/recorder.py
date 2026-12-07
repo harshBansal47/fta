@@ -88,8 +88,8 @@ class Recorder:
         self.settings = settings
         self.data_dir = settings.data_dir
         os.makedirs(self.data_dir, exist_ok=True)
-        self.client = PublicBinanceClient(settings)
         self.limiter = BanAwareLimiter(self.data_dir, cap_per_min=float(settings.weight_budget_per_min), min_interval_s=0.25)
+        self.client = PublicBinanceClient(settings, on_ban=self.limiter.note_ban)
         self.conn = RestConnectivity()
         self.stop_event = threading.Event()
         self.store = CandleStore(base_dir=os.path.join(self.data_dir, "candles"),
