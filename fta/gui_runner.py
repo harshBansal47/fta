@@ -289,7 +289,8 @@ class BackgroundRunner:
             _err(f"[runner] trading runner unavailable: {e}")
         # Single shared market-data store for both environments (testnet/live prices are
         # assumed equivalent); only the trading endpoint and credentials switch.
-        store = CandleStore(path=self._candles_db_path())
+        _recorder_mode = str(getattr(self.cfg, "data_source", "embedded")) == "recorder"
+        store = CandleStore(path=self._candles_db_path(), readonly=_recorder_mode)
         # Phase 1: pin data version; record manifest hash at runner start (log + Memory.note; no schema change; trades untouched)
         try:
             from fta.data.manifest import record_manifest_at_runner_start
@@ -310,11 +311,18 @@ class BackgroundRunner:
         _seen = self._seen
         _history_announced = self._history_announced
         conn = default_connectivity()
-        history = HistoryManager(
-            lambda sym, broker, progress: _build_history(broker, store, sym, days=self.history_days,
-                                                          progress=progress, connectivity=conn,
-                                                          stop=self._runner_stop),
-            max_workers=2, retry_after_s=300, stop_event=self._runner_stop)  # bounded: REST limits
+        if _recorder_mode:
+            class _ReadyHistory:
+                def poll(self, sym, rebuild=None, retry_allowed=None, broker=None, progress=None):
+                    return ("done", {"history_ready": True, "start_ms": int(time.time()*1000)-self.history_days*86400*1000, "end_ms": int(time.time()*1000), "history_days": self.history_days, "history_candles": 0, "history_target_candles": self.history_days*24*60, "missing_after": 0, "filled_after": 0, "errors": [], "rest": {}, "gap_rest": []})
+                def shutdown(self): pass
+            history = _ReadyHistory()
+        else:
+            history = HistoryManager(
+                lambda sym, broker, progress: _build_history(broker, store, sym, days=self.history_days,
+                                                              progress=progress, connectivity=conn,
+                                                              stop=self._runner_stop),
+                max_workers=2, retry_after_s=300, stop_event=self._runner_stop)  # bounded: REST limits
         for sym0 in (getattr(self.cfg, "symbols", ()) or ()):
             saved = store.load_history_status(sym0)
             if saved:
@@ -411,25 +419,86 @@ class BackgroundRunner:
                                     "phase": "history_error", "history_ready": False,
                                     "history_target_days": self.history_days, "history_error": str(hval)}
                             continue
-                        # ensure WS current-data stream
-                        ws = streams.get(sym)
-                        if ws is None or not getattr(ws, "_thread", None) or not ws._thread.is_alive():
-                            from fta.live_adapters import KlineWS
-                            ws = KlineWS(broker, store, book, sym, on_error=lambda e, s=sym: self.runner_state["errors"].append(f"{s}:{e}") or None)
-                            ws.start()
-                            streams[sym] = ws
-                            _rlog(("ws", sym), f"{sym}: kline WS started", "info")
-                        # periodic REST reconciliation/backfill (authoritative); honour the circuit
-                        if conn.available():
-                            sync_result = _sync_candles(broker, store, book, sym, self.cfg, stop=self._runner_stop)
+                        if _recorder_mode:
+                            # recorder mode: read-only tail ingest from store; no WS/sync/writers
+                            ws = type("_RecWS", (), {"connected": True, "last_msg_ts": time.time()})()
+                            sync_result = {"fetched": 0, "skipped": True, "mode": "recorder"}
+                            now_ms = int(time.time()*1000)
+                            # wait briefly for expected closed candle (timing slack)
+                            wait_s = float(getattr(self.cfg, "recorder_wait_s", 10.0) or 0)
+                            expected = (now_ms // 60000) * 60000 - 60000
+                            deadline = time.time() + max(0.0, min(wait_s, 10.0))
+                            while time.time() < deadline:
+                                last = store.last_open_time(sym, "1m")
+                                if last is not None and int(last) * 1000 >= expected:
+                                    break
+                                time.sleep(0.2)
+                            # tail read only (range-pruned)
+                            try:
+                                last_seen = getattr(book, "last_open_time_ms", None)
+                                if last_seen is None:
+                                    book.hydrate(end_ms=(now_ms//60000)*60000)
+                                else:
+                                    rows = store.read_table(sym, "1m", start_ms=int(last_seen)+60000, end_ms=(now_ms//60000)*60000)
+                                    if rows:
+                                        book.merge_closed(rows, replace=False)
+                            except Exception as e:
+                                _rlog(("rec_read", sym), f"{sym}: recorder read failed: {e}", "warn")
+                            history_stats = {"history_ready": True, "start_ms": now_ms-self.history_days*86400*1000, "end_ms": now_ms, "history_days": self.history_days, "history_candles": 0, "history_target_candles": self.history_days*24*60, "missing_after": 0, "filled_after": 0, "errors": [], "rest": {}, "gap_rest": []}
+                            # recorder status staleness -> fail closed
+                            rec_status_path = getattr(self.cfg, "recorder_status_path", "data/recorder.status.json")
+                            rec_ok = False
+                            rec_reason = "recorder_down"
+                            try:
+                                import json as _json, os as _os
+                                with open(rec_status_path, "r", encoding="utf-8") as _f:
+                                    rs = _json.load(_f)
+                                rec_dir = str(rs.get("data_dir", ""))
+                                if rec_dir and _os.path.abspath(rec_dir) != _os.path.abspath(os.path.dirname(self._candles_db_path())) and _os.path.abspath(rec_dir) != _os.path.abspath(os.getcwd()):
+                                    rec_reason = "recorder_data_dir_mismatch"
+                                else:
+                                    age = time.time() - float(rs.get("started_at", 0) or 0)
+                                    # use per-symbol last update or global status mtime
+                                    mtime = os.path.getmtime(rec_status_path)
+                                    stale = (time.time() - mtime) > float(getattr(self.cfg, "recorder_stale_s", 120.0) or 120.0)
+                                    last_ot = ((rs.get("symbols") or {}).get(sym, {}) or {}).get("last_closed_open_time")
+                                    last_age_s = (time.time() - float(last_ot)) if last_ot else 10**9
+                                    if stale or last_age_s > float(getattr(self.cfg, "recorder_stale_s", 120.0) or 120.0):
+                                        rec_reason = "data_stale"
+                                    else:
+                                        rec_ok = True
+                            except Exception:
+                                rec_ok = False
+                                rec_reason = "recorder_down"
+                            if not rec_ok:
+                                with self._runner_lock:
+                                    self.runner_state["data_status"][sym] = {"symbol": sym, "ready": False, "reason": rec_reason, "phase": "waiting_for_data", "history_ready": False}
+                                    self.runner_state["last_action"] = "skip"
+                                    self.runner_state["last_reason"] = rec_reason
+                                    self.runner_state["last_tick_ts"] = time.time()
+                                    self.runner_state["data_healthy"] = False
+                                    self.runner_state["ws_connected"] = False
+                                continue
                         else:
-                            from fta.log import log_every
-                            log_every(("sync_wait", sym),
-                                      f"[runner] {sym}: REST circuit open ({conn.cooldown_remaining():.0f}s); "
-                                      "skipping REST reconciliation", "warn", every_s=60)
-                            sync_result = {"fetched": 0, "skipped": True}
-                        now_ms = int(time.time()*1000)
-                        history_stats = initial_backfills.get(sym, {})
+                            # ensure WS current-data stream
+                            ws = streams.get(sym)
+                            if ws is None or not getattr(ws, "_thread", None) or not ws._thread.is_alive():
+                                from fta.live_adapters import KlineWS
+                                ws = KlineWS(broker, store, book, sym, on_error=lambda e, s=sym: self.runner_state["errors"].append(f"{s}:{e}") or None)
+                                ws.start()
+                                streams[sym] = ws
+                                _rlog(("ws", sym), f"{sym}: kline WS started", "info")
+                            # periodic REST reconciliation/backfill (authoritative); honour the circuit
+                            if conn.available():
+                                sync_result = _sync_candles(broker, store, book, sym, self.cfg, stop=self._runner_stop)
+                            else:
+                                from fta.log import log_every
+                                log_every(("sync_wait", sym),
+                                          f"[runner] {sym}: REST circuit open ({conn.cooldown_remaining():.0f}s); "
+                                          "skipping REST reconciliation", "warn", every_s=60)
+                                sync_result = {"fetched": 0, "skipped": True}
+                            now_ms = int(time.time()*1000)
+                            history_stats = initial_backfills.get(sym, {})
                         frames, frame_status = book.frames_with_status(
                             warmup=getattr(self.cfg, "warmup_candles", 100),
                             history_start_ms=history_stats.get("start_ms"),

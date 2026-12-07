@@ -89,3 +89,9 @@
 - Tests: deferred to final batch per user instruction.
 - Gates: G4/G5/G6 intended; G1-G3 deferred.
 - Surprising: BanAwareLimiter is basic (polls ban file / sleeps) and 429->ban-file propagation is minimal; good enough for split but needs final validation.
+## ds-3 — engine recorder-mode read path (flagged)
+- Commit: (pending)
+- Files: `fta/config.py` added `data_source` (default embedded), recorder_status_path/stale/wait settings. `fta/gui_runner.py` added recorder-mode branch: readonly CandleStore, no HistoryManager/WS/sync, tail-read from store, recorder status staleness/data_dir fail-closed; embedded mode unchanged.
+- Tests: deferred to final batch per user instruction.
+- Gates: G5 ok (gui_runner/config edits are allowed by prompt). G1-G3 deferred.
+- Surprising: readiness still uses WS-health logic; recorder mode injects a dummy WS object for now (should be cleaned up). Engine budget/ban-file wiring for book/funding/depth is partial.
