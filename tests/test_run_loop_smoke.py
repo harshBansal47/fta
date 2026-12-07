@@ -68,7 +68,7 @@ def test_run_loop_smoke_starts_ticks_stops_persists(tmp_path, monkeypatch):
     monkeypatch.setattr(gr, "_build_ctx", lambda *a, **k: SimpleNamespace(now=time.time(), last_candle_close_ts=time.time()-5, spread_pct=0.0002, funding_rate=0.0001, secs_to_funding=1000, book_depth_usd=999999.0, ws_healthy=True, no_gaps=True))
     import fta.runner as runner_mod
     monkeypatch.setattr(runner_mod, "Runner", FakeRunner)
-    from fta_data.book import CandleBook
+    from fta.features import CandleBook
     from fta_data.store import CandleStore
     # make frames/status ready
     from fta.models import Frame

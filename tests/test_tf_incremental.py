@@ -80,13 +80,13 @@ def test_gap_hole_fill_is_reflected(tmp_path):
 
 def test_frame_memoization_exact_and_invalidates_on_change(tmp_path, monkeypatch):
     book, start, n = _book(tmp_path)
-    import fta.data.store as store_mod
+    import fta.features as feat_mod
     calls = {"n": 0}
-    orig = store_mod.compute_frame
+    orig = feat_mod.compute_frame
     def counting(series, swing_lookback=10, warmup=100):
         calls["n"] += 1
         return orig(series, swing_lookback=swing_lookback, warmup=warmup)
-    monkeypatch.setattr(store_mod, "compute_frame", counting)
+    monkeypatch.setattr(feat_mod, "compute_frame", counting)
     f1, _ = book.frames_with_status(warmup=100, history_start_ms=start, history_end_ms=start + n*BASE_MS)
     c1 = calls["n"]
     # second call, no _m1 change -> NOT recomputed (memoized); output identical

@@ -1,18 +1,14 @@
-"""CandleBook (in-memory derived frames/caches). Temp in fta_data (engine move in 1e)."""
+"""Engine-side candle book / frame computation (moved out of fta_data in 1e)."""
 from __future__ import annotations
 
 import threading
 import time
 from typing import Dict, List, Optional
 
-from fta_data.models import Candle, WARMUP
+from fta.models import Candle, WARMUP
+from fta.indicators import compute_frame
 from fta_data.store import (CandleStore, BASE_MS, BASE_S, TF_SECONDS, DERIVED_TFS,
                             WEEKLY_FRAME_WARMUP, required_1m, _now_ms, _bucket_start_ms)
-
-def compute_frame(*a, **k):
-    """Lazy wrapper (keeps module-level name for monkeypatch compat)."""
-    from fta_data.store import compute_frame as _cf
-    return _cf(*a, **k)
 
 class CandleBook:
     """Per-symbol in-memory ring buffer hydrated from Parquet; incremental on closed 1m."""
@@ -208,86 +204,3 @@ class CandleBook:
 
 
 
-def sync_closed_1m(broker, store: CandleStore, book: CandleBook, symbol: str,
-                   now_ms: Optional[int] = None, stop=None, connectivity=None, limiter=None) -> dict:
-    """One sync step (call every minute). 1) fill every hole in the window the slowest frame needs (first run pages
-    ~26 REST calls per symbol; later runs fetch only the new minute), 2) re-check the last 3 closed candles against
-    REST (REST wins). Never stores the in-progress candle."""
-    now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
-    end_ms = (now_ms // BASE_MS) * BASE_MS                      # exclusive: the current minute is still forming
-    if book.last_open_time_ms is None:
-        book.hydrate(end_ms=end_ms)                             # fast restart from stored history
-    start_ms = end_ms - book.need * BASE_MS
-    from fta_data.connectivity import default_connectivity
-    connectivity = connectivity or default_connectivity()
-    fetched, runs = 0, 0
-    if not connectivity.available():
-        from fta_data.log import log_every
-        log_every(("sync_circuit", symbol),
-                  f"REST {symbol}: circuit open ({connectivity.cooldown_remaining():.0f}s); skipping per-minute sync",
-                  "warn", every_s=60)
-        return {"fetched": 0, "runs": 0, "mismatches": 0, "healthy": book.data_healthy(),
-                "candles": len(book.snapshot_1m()), "skipped": True, "connectivity": connectivity.status()}
-    for a, b in book.missing_runs(start_ms, end_ms):
-        if (a, b) in book.confirmed_holes:
-            continue
-        runs += 1
-        fetched += backfill_range(broker, store, book, symbol, a, b, stop=stop,
-                                  connectivity=connectivity, limiter=limiter)
-        if not connectivity.available():
-            break
-    if stop is not None and stop.is_set():
-        return {"fetched": fetched, "runs": runs, "mismatches": 0, "healthy": book.data_healthy(),
-                "candles": len(book.snapshot_1m()), "stopped": True}
-    recent = broker.rest_klines(symbol, interval="1m", start=(end_ms - 3 * BASE_MS) // 1000, end=end_ms // 1000 - 1, limit=5) or []
-    recent = [c for c in recent if end_ms - 3 * BASE_MS <= int(c.t) * 1000 < end_ms]
-    mismatches = book.merge_closed(recent, replace=True, end_ms=end_ms)
-    if recent:
-        store.write_many(recent, symbol, interval="1m", source="rest")
-    return {"fetched": fetched, "runs": runs, "mismatches": mismatches, "healthy": book.data_healthy(),
-            "candles": len(book.snapshot_1m())}
-
-
-def backfill_range(broker, store: CandleStore, book: CandleBook, symbol: str, start_ms: int, end_ms: int,
-                   page: int = 1000, max_pages: int = 80, stop=None, connectivity=None, limiter=None) -> int:
-    """REST-fetch CLOSED 1m candles in [start_ms, end_ms), paged. Writes to the store (REST authoritative) and the
-    book. If the exchange itself has no candle for part of the range, that hole is recorded as confirmed_missing
-    (and remembered) instead of being re-requested forever. Returns the number of candles fetched."""
-    cursor, got = int(start_ms), 0
-    for _ in range(max_pages):
-        if cursor >= end_ms or (stop is not None and stop.is_set()):
-            break
-        if connectivity is not None and not connectivity.available():
-            from fta_data.log import log_every
-            log_every(("backfill_circuit", symbol),
-                      f"REST {symbol}: circuit open; skipping gap backfill from {cursor // 1000}",
-                      "warn", every_s=60)
-            break
-        if limiter is not None:
-            limiter.acquire(5.0)
-        try:
-            batch = broker.rest_klines(symbol, interval="1m", start=cursor // 1000, end=end_ms // 1000 - 1, limit=page)
-        except Exception as e:  # noqa: BLE001
-            if connectivity is not None:
-                connectivity.fail(e, source="gap backfill")
-            raise
-        closed = [c for c in (batch or []) if start_ms <= int(c.t) * 1000 < end_ms]
-        if not closed:
-            store.record_gap(symbol, cursor, end_ms, "1m", status="confirmed_missing")
-            book.confirmed_holes.add((cursor, end_ms))
-            break
-        prev = cursor                                            # exchange has nothing wherever consecutive candles jump
-        for c in closed:
-            t_ms = int(c.t) * 1000
-            if t_ms > prev:
-                store.record_gap(symbol, prev, t_ms, "1m", status="confirmed_missing")
-                book.confirmed_holes.add((prev, t_ms))
-            prev = t_ms + BASE_MS
-        store.write_many(closed, symbol, interval="1m", source="rest")
-        book.merge_closed(closed, replace=True, end_ms=end_ms)
-        got += len(closed)
-        nxt = (int(closed[-1].t) + 60) * 1000
-        if nxt <= cursor:
-            break
-        cursor = nxt
-    return got

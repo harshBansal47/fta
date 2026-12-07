@@ -19,16 +19,6 @@ from fta_data.fetch import (RestUnavailable, _fetch_page, _is_rate_limited,
                             rest_fetch_range_async, rest_fetch_range_resumable)
 from fta_data.history_build import build_history_from_bulk_then_rest
 from fta_data.store import CandleStore
-from fta_data.book import CandleBook, sync_closed_1m as _sync_closed_1m
-
-
-def sync_closed_1m(broker, store: CandleStore, book, symbol: str,
-                   now_ms: Optional[int] = None, stop=None, connectivity=None, limiter=None, cfg=None):
-    """Per-minute REST reconciliation. (legacy cfg arg accepted+ignored)."""
-    if now_ms is None:
-        now_ms = int(time.time() * 1000)
-    return _sync_closed_1m(broker, store, book, symbol, now_ms=now_ms, stop=stop,
-                           connectivity=connectivity, limiter=limiter)
 
 
 def _sleep_rate_limit(i: int, backoff: float = 0.25) -> None:

@@ -21,11 +21,6 @@ import pyarrow.parquet as pq
 
 from fta_data.models import Candle, WARMUP
 
-def compute_frame(*a, **k):
-    """Lazy wrapper (keeps module-level name for monkeypatch compat; avoids hard import at module load)."""
-    from fta.indicators import compute_frame as _cf
-    return _cf(*a, **k)
-
 BASE_MS = 60_000
 BASE_S = 60
 TF_SECONDS = {"1m": 60, "5m": 300, "15m": 900, "30m": 1800,
@@ -799,16 +794,29 @@ def backfill_range_raw(source, store: CandleStore, symbol: str, start_ms: int, e
         except Exception as e:  # noqa: BLE001
             if connectivity is not None:
                 connectivity.fail(e, source="gap backfill")
+            raise
+        closed = [c for c in (batch or []) if start_ms <= int(c.t) * 1000 < end_ms]
+        if not closed:
+            try:
+                store.record_gap(symbol, cursor, end_ms, "1m", status="confirmed_missing")
+            except Exception:
+                pass
             break
-        if not batch:
+        prev = cursor
+        for c in closed:
+            t_ms = int(c.t) * 1000
+            if t_ms > prev:
+                try:
+                    store.record_gap(symbol, prev, t_ms, "1m", status="confirmed_missing")
+                except Exception:
+                    pass
+            prev = t_ms + BASE_MS
+        store.write_many(closed, symbol, interval="1m", source="rest")
+        out.extend(closed)
+        nxt = (int(closed[-1].t) + 60) * 1000
+        if nxt <= cursor:
             break
-        batch = [c for c in batch if start_ms <= int(c.t) * 1000 < end_ms]
-        if not batch:
-            cursor += page * BASE_MS; continue
-        store.write_many(batch, symbol, interval="1m", source="rest")
-        out.extend(batch)
-        last_ot = max(int(c.t) for c in batch) * 1000
-        cursor = last_ot + BASE_MS
+        cursor = nxt
     return out
 
 
@@ -842,10 +850,3 @@ def sync_closed_1m_raw(source, store: CandleStore, symbol: str, *, last_open_tim
     return {"new_candles": new_candles, "fetched": len(new_candles), "recent": len(recent), "skipped": False}
 
 
-# CandleBook/sync moved to fta_data.book (temp re-export for 1b; engine move in 1e)
-
-def __getattr__(name):
-    if name in ("CandleBook", "sync_closed_1m", "backfill_range"):
-        from fta_data import book as _book
-        return getattr(_book, name)
-    raise AttributeError(name)

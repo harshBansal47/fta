@@ -64,3 +64,10 @@
 - Ran: smoke test, WS/history hardening targeted, then full suite. Read-only: inspected gui_runner WS usage.
 - Gates: G1✅ G2✅ G3✅ G4✅ G5✅ G6✅.
 - Surprising: existing tests monkeypatch `_handle_kline/_backfill` on KlineWS; adapter keeps compat methods (not perfectly thin) while KlineStream provides the new decoupled API.
+## ds-1e — move CandleBook/sync adapter to engine (imports only in gui_runner)
+- Commit: 0d31ea9 (tag ds-1e)
+- Files: added `fta/features.py` (CandleBook + frame caches) and `fta/live_adapters.py` (book-coupled backfill_range/sync_closed_1m delegating store fetch to raw; KlineWS adapter). Removed `fta_data/book.py`; cleaned fta_data store/candles/rest/ws re-exports (no fta.*). Updated shims (`fta/data/*`) and gui_runner imports (imports only). Updated tests monkeypatch/import targets mechanically (tf_incremental -> fta.features.compute_frame; sync_equivalence/run_loop_smoke imports).
+- Tests (Python 3.13.13): targeted gates passed (boundary empty, frame digest, parity golden, sync equivalence, run_loop smoke). Full suite deferred per user instruction to batch after steps.
+- Ran: targeted tests listed above + two regression fixes (cfg kwarg compat, tf monkeypatch target). Read-only: inspected import sites.
+- Gates: G1 deferred(batch) G2✅ G3✅ G4✅ (ALLOWED empty) G5✅ (gui_runner imports only) G6✅.
+- Surprising: CandleBook move required making compute_frame monkeypatchable in fta.features; legacy rest sync wrapper needed cfg kwarg compat.

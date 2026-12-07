@@ -88,7 +88,7 @@ def _build_ctx(broker, symbol, cfg, *, ws_healthy: bool, no_gaps: bool, last_can
 
 def _sync_candles(broker, store, book, symbol, cfg, stop=None, connectivity=None, limiter=None):
     """REST backfill into the canonical store; update the in-memory book. Closed 1m only."""
-    from fta.data.rest import sync_closed_1m
+    from fta.live_adapters import sync_closed_1m
     from fta.data.connectivity import default_connectivity
     from fta.data.rate_limit import default_limiter
     return sync_closed_1m(broker, store, book, symbol, stop=stop,
@@ -251,7 +251,8 @@ class BackgroundRunner:
     def run_loop(self) -> None:
         from fta.runner import Runner
         from fta.alerts import Alerts
-        from fta.data import CandleStore, CandleBook
+        from fta.data import CandleStore
+        from fta.features import CandleBook
         from fta.data.history import HistoryManager
         from fta.data.connectivity import default_connectivity
         from fta.data.rest import build_history_from_bulk_then_rest as _build_history
@@ -413,7 +414,7 @@ class BackgroundRunner:
                         # ensure WS current-data stream
                         ws = streams.get(sym)
                         if ws is None or not getattr(ws, "_thread", None) or not ws._thread.is_alive():
-                            from fta.data import KlineWS
+                            from fta.live_adapters import KlineWS
                             ws = KlineWS(broker, store, book, sym, on_error=lambda e, s=sym: self.runner_state["errors"].append(f"{s}:{e}") or None)
                             ws.start()
                             streams[sym] = ws

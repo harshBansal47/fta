@@ -9,7 +9,8 @@ import tempfile
 
 from fta_data.models import Candle
 from fta_data.store import CandleStore, backfill_range_raw, sync_closed_1m_raw, BASE_MS
-from fta_data.book import CandleBook, backfill_range, sync_closed_1m
+from fta.features import CandleBook
+from fta.live_adapters import backfill_range, sync_closed_1m
 from fta_data.manifest import build_manifest
 
 

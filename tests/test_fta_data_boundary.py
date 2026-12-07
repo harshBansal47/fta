@@ -10,9 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1] / "packages" / "fta-data" / "src" / "fta_data"
 
 # Current known violations (file -> sorted forbidden fta.* module imports). Shrink to {}.
-ALLOWED = {
-    "store.py": ["fta.indicators"],
-}
+ALLOWED = {}
 
 def _violations():
     found = {}
