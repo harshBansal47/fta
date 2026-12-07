@@ -429,6 +429,23 @@ class CandleStore:
         ots = _open_times(self._partition_path(symbol, interval, ot), include_filled)
         return ots is not None and ot in ots
 
+    def read_table(self, symbol: str, interval: str = "1m", start_ms: Optional[int] = None, end_ms: Optional[int] = None,
+                   start: Optional[int] = None, end: Optional[int] = None) -> list[Candle]:
+        """Read candles as Candle objects. Accepts start_ms/end_ms (ms) or start/end (seconds)."""
+        if start_ms is None and start is not None:
+            start_ms = int(start) * 1000
+        if end_ms is None and end is not None:
+            end_ms = int(end) * 1000
+        if start_ms is None:
+            start_ms = 0
+        if end_ms is None:
+            end_ms = 2**62
+        return self.fetch_range(symbol, start_ms=start_ms, end_ms=end_ms, interval=interval)
+
+    def read_range(self, symbol: str, interval: str = "1m", start: Optional[int] = None, end: Optional[int] = None) -> list[Candle]:
+        """Alias (seconds)."""
+        return self.read_table(symbol, interval, start=start, end=end)
+
     def fetch_range(self, symbol: str, start_ms: int, end_ms: int, interval: str = "1m") -> List[Candle]:
         out = []
         for p in self._iter_partition_paths(symbol, interval):
