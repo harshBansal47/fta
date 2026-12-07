@@ -62,7 +62,7 @@ class KlineStream:
                 self.on_error(e)
             return
         base = getattr(self.source, "ws_base", "wss://fstream.binance.com")
-        url = f"{base}/market/ws/{self.symbol}@kline_{self.interval}"
+        url = f"{base}/market/ws/{self.ws_symbol}@kline_{self.interval}"
         attempt = 0
         while not self._stop.is_set():
             try:
