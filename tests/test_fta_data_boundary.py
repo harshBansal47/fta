@@ -11,12 +11,7 @@ ROOT = Path(__file__).resolve().parents[1] / "packages" / "fta-data" / "src" / "
 
 # Current known violations (file -> sorted forbidden fta.* module imports). Shrink to {}.
 ALLOWED = {
-    "candles.py": ["fta.data.ws"],
-    "fetch.py": ["fta.async_utils", "fta.binance", "fta.data.connectivity", "fta.data.store"],
-    "history_build.py": ["fta.data.connectivity", "fta.data.fetch", "fta.data.store"],
-    "log.py": ["fta.log"],
-    "rest.py": ["fta.data.fetch", "fta.data.history_build", "fta.data.store"],
-    "store.py": ["fta.data.manifest", "fta.indicators"],
+    "store.py": ["fta.indicators"],
 }
 
 def _violations():

@@ -13,3 +13,10 @@
 - Ran: boundary+frame_digest+parity targeted (5 passed), then full suite. Read-only: inspected store structure.
 - Gates: G1 pass, G2 pass (unchanged), G3 pass, G4 shrank, G5 pass, G6 pass.
 - Surprising/cascading: first split attempt mangled store.py (duplicate audit_store boundary) -> reverted and redid smaller. `test_history_hardening.py::test_per_minute_sync_skips_when_circuit_open` passes cfg=; kept cfg accepted-ignored in rest facade (semantic drop only). Book-coupled wrapper kept as original (works) alongside new raw functions; not yet delegated through raw.
+## ds-1c — remove remaining fta.* back-imports in fetch/history_build/rest/live/candles/log/ws
+- Commit: 43e6ede (tag ds-1c)
+- Files: `fta_data/log.py` replaced with stdlib-only logger (no fta.log). `fetch.py` removed fta.async_utils (inline concurrent.futures gather_blocking), removed fta.binance.last_used_weight fallback (uses hook/broker.last_used_weight only), removed fta.data.* imports. `history_build.py`, `rest.py`, `candles.py` switched to fta_data.* imports. `store.py` manifest imports switched to fta_data.manifest (fta.indicators remains for lazy compute_frame wrapper). Copied `ws.py` to `fta_data/ws.py` and ported its imports to fta_data; `fta/data/ws.py` is now a one-way shim. Ratchet shrank to only `store.py: [fta.indicators]`.
+- Tests (Python 3.13.13, `.venv/bin/python -m pytest -q`): **384 passed, 1 warning**.
+- Ran: boundary+frame_digest+parity targeted (5 passed), then full suite. Read-only: checked ws.py imports/callers.
+- Gates: G1 pass, G2 pass, G3 pass, G4 shrank, G5 pass, G6 pass.
+- Surprising: log.py change broke capsys expectations (stdout/stderr) in 3 tests; fixed by emitting to both stdout+stderr (capsys-friendly) while keeping no-fta dependency.
