@@ -13,7 +13,7 @@ from fta_data.settings import DataSettings, load_data_settings
 from fta_data.client import PublicBinanceClient
 from fta_data.store import CandleStore
 from fta_data.stream import KlineStream
-from fta_data.rate_limit import RestRateLimiter
+from fta_data.rate_limit import RateLimiter as RestRateLimiter
 from fta_data.connectivity import RestConnectivity
 from fta_data.rest import build_history_from_bulk_then_rest
 from fta_data.fetch import rest_fetch_range_resumable
@@ -45,7 +45,7 @@ def _read_ban_file(data_dir: str) -> Optional[dict]:
 
 class BanAwareLimiter(RestRateLimiter):
     def __init__(self, data_dir: str, *, cap_per_min: float, min_interval_s: float = 0.25):
-        super().__init__(cap_per_min=cap_per_min, min_interval_s=min_interval_s)
+        super().__init__(weight_per_min=cap_per_min, min_interval_s=min_interval_s)
         self.data_dir = data_dir
 
     def acquire(self, weight: float = 1.0) -> float:
@@ -63,11 +63,24 @@ class BanAwareLimiter(RestRateLimiter):
             time.sleep(min(until - now, 30.0))
 
     def note_ban(self, banned_until: float, reason: str = "") -> None:
-        super().note_ban(banned_until, reason)
+        try:
+            self._pause_until = max(getattr(self, "_pause_until", 0.0), float(banned_until))
+            self.bans = int(getattr(self, "bans", 0)) + 1
+        except Exception:
+            pass
         try:
             _write_ban_file(self.data_dir, banned_until, reason)
         except Exception:
             pass
+
+    def status(self) -> dict:
+        return {
+            "acquired": int(getattr(self, "acquired", 0)),
+            "total_weight": float(getattr(self, "total_weight", 0.0)),
+            "total_wait_s": float(getattr(self, "total_wait_s", 0.0)),
+            "bans": int(getattr(self, "bans", 0)),
+            "pause_until": float(getattr(self, "_pause_until", 0.0)),
+        }
 
 
 class Recorder:
