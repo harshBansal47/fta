@@ -1,123 +1,105 @@
-"""WS kline ingestion (closed 1m) into canonical store."""
+"""WS kline ingestion (closed 1m) into canonical store.
+
+KlineWS is a thin adapter over KlineStream for backward compat (gui_runner unchanged).
+"""
 from __future__ import annotations
 
-import json
-import random
-import threading
-import time
-
-from fta_data.models import Candle
-from fta_data.store import BASE_MS, CandleStore
+from fta_data.store import CandleStore
 from fta_data.book import CandleBook, backfill_range
+from fta_data.stream import KlineStream
+from fta_data.stream import WS_INACTIVITY_WATCHDOG_S, WS_ROLLOVER_AFTER_S  # noqa: F401
 
-# Binance USD-M Futures kline WS rules: proactive rollover ~23h50m before the 24h hard disconnect,
-# and application-level silent-freeze watchdog based on last received frame.
-WS_INACTIVITY_WATCHDOG_S = 90.0   # silent freeze -> treat as stale + reconnect
-WS_ROLLOVER_AFTER_S = 23 * 3600 + 300     # 23h50m -> proactively replace before the 24h hard close
 
 class KlineWS:
-    """Public <symbol>@kline_1m WS. Stores only closed candles (kline.x). REST backfill on gaps/reconnect."""
+    """Thin adapter: wires KlineStream callbacks to CandleBook (legacy API)."""
 
     def __init__(self, broker, store: CandleStore, book: CandleBook, symbol: str, interval: str = "1m", on_error=None):
         self.broker = broker
         self.store = store
         self.book = book
-        self.symbol = symbol.lower()
+        self.symbol = str(symbol).lower()
         self.interval = interval
         self.on_error = on_error
-        self._stop = threading.Event()
-        self._thread = None
-        self.connected = False
-        self.last_msg_ts = 0.0
+
+        def _on_candle(c):
+            try:
+                self.book.merge_closed([c])
+            except Exception:
+                pass
+
+        def _on_gap(start_ms, end_ms):
+            # book-coupled backfill keeps book/confirmed_holes behavior
+            try:
+                backfill_range(self.broker, self.store, self.book, self.book.symbol, start_ms, end_ms)
+            except Exception:
+                pass
+
+        self._stream = KlineStream(broker, store, self.symbol, on_candle=_on_candle, on_gap=_on_gap,
+                                   interval=interval, on_error=on_error)
+
+    @property
+    def _thread(self):
+        return self._stream._thread
+
+    @_thread.setter
+    def _thread(self, v):
+        # legacy compat; stream owns the thread
+        try:
+            self._stream._thread = v
+        except Exception:
+            pass
+
+    @property
+    def _stop(self):
+        return self._stream._stop
+
+    @_stop.setter
+    def _stop(self, v):
+        try:
+            self._stream._stop = v
+        except Exception:
+            pass
+
+    @property
+    def connected(self):
+        return bool(getattr(self._stream, "connected", False))
+
+    @connected.setter
+    def connected(self, v):
+        try:
+            self._stream.connected = bool(v)
+        except Exception:
+            pass
+
+    @property
+    def last_msg_ts(self):
+        return float(getattr(self._stream, "last_msg_ts", 0.0) or 0.0)
+
+    @last_msg_ts.setter
+    def last_msg_ts(self, v):
+        try:
+            self._stream.last_msg_ts = float(v)
+        except Exception:
+            pass
 
     def start(self):
-        if self._thread and self._thread.is_alive():
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._run, daemon=True, name=f"kline-ws-{self.symbol}")
-        self._thread.start()
+        self._stream.start()
 
     def stop(self):
-        self._stop.set()
+        self._stream.stop()
 
-    def _run(self):
-        import json
-        from fta_data.log import exception, log_every
-        from fta_data.connectivity import default_connectivity
-        from fta_data.rate_limit import default_limiter
-        conn = default_connectivity()
-        limiter = default_limiter()
-        try:
-            import websocket
-        except Exception as e:
-            exception(f"kline WS {self.symbol}: websocket-client unavailable")
-            if self.on_error: self.on_error(e)
-            return
-        base = getattr(self.broker, "ws_base", "wss://fstream.binance.com")
-        url = f"{base}/market/ws/{self.symbol}@kline_{self.interval}"   # Binance 2026: mandatory /market route for klines
-        attempt = 0
-        while not self._stop.is_set():
-            try:
-                ws = websocket.create_connection(url, timeout=30)
-                self.connected = True
-                self.last_msg_ts = time.time()
-                conn_started = time.time()
-                while not self._stop.is_set():
-                    now = time.time()
-                    if now - conn_started > WS_ROLLOVER_AFTER_S:             # proactive rollover before 24h hard close
-                        try: ws.close()
-                        except Exception:                 # noqa: BLE001
-                            pass
-                        break
-                    if now - self.last_msg_ts > WS_INACTIVITY_WATCHDOG_S:   # silent freeze -> treat as stale
-                        try: ws.close()
-                        except Exception:                 # noqa: BLE001
-                            pass
-                        break
-                    try:
-                        raw = ws.recv()
-                    except websocket.WebSocketTimeoutException:
-                        continue            # idle within socket timeout; watchdog above decides
-                    self.last_msg_ts = time.time()
-                    self._handle_kline(json.loads(raw))
-                try: ws.close()
-                except Exception:                 # noqa: BLE001
-                    pass
-            except Exception as e:                # noqa: BLE001
-                self.connected = False
-                attempt += 1
-                delay = min(2.0 * (2 ** min(attempt, 5)), 60.0) * (0.5 + random.random())   # backoff + jitter
-                log_every(("ws_connect", self.symbol),
-                          f"kline WS {self.symbol}: {type(e).__name__}: {e}; reconnecting", "warn", every_s=30)
-                self._stop.wait(delay)
-                if not conn.available():
-                    log_every(("ws_circuit", self.symbol),
-                              f"kline WS {self.symbol}: REST circuit open ({conn.cooldown_remaining():.0f}s); "
-                              "skipping gap backfill", "warn", every_s=60)
-                    continue
-                try:
-                    last = self.store.last_open_time(self.book.symbol, "1m")
-                    now_ms = (int(time.time()*1000)//BASE_MS)*BASE_MS
-                    if last is not None and now_ms > last + BASE_MS:
-                        self._backfill(last + BASE_MS, now_ms, conn, limiter)
-                except Exception as be:            # noqa: BLE001
-                    log_every(("ws_backfill", self.symbol),
-                              f"kline WS {self.symbol}: gap backfill failed: {type(be).__name__}: {be}",
-                              "warn", every_s=60)
-        self.connected = False
-
-    def _handle_kline(self, msg: dict) -> bool:
-        """Closed candles only (kline.x). Gap -> REST backfill first. Idempotent for duplicate messages."""
+    def _handle_kline(self, msg):
+        """Compat: closed candles only (kline.x). Gap -> REST backfill first."""
         k = msg.get("k") or {}
         if not k.get("x"):
             return False
+        from fta_data.models import Candle
+        from fta_data.store import BASE_MS
         ot = int(k.get("t", 0))
         c = Candle(t=ot // 1000, o=float(k["o"]), h=float(k["h"]), l=float(k["l"]), c=float(k["c"]), v=float(k["v"]))
         c.quote_volume = float(k.get("q", 0) or 0)
         c.trades = int(k.get("n", 0) or 0)
         c.taker_buy_base = float(k.get("V", 0) or 0)
-        from fta_data.log import debug
-        debug(f"kline WS {self.book.symbol}: closed {c.t} o={c.o} h={c.h} l={c.l} c={c.c} v={c.v}")
         last = self.book.last_open_time_ms
         if last is not None and ot > last + BASE_MS:
             from fta_data.connectivity import default_connectivity
@@ -126,11 +108,9 @@ class KlineWS:
         self.store.write_many([c], self.book.symbol, interval="1m", source="ws")
         return self.book.merge_closed([c]) == 0
 
-    def _backfill(self, start_ms: int, end_ms: int, conn=None, limiter=None):
+    def _backfill(self, start_ms, end_ms, conn=None, limiter=None):
         from fta_data.connectivity import default_connectivity
         from fta_data.rate_limit import default_limiter
         backfill_range(self.broker, self.store, self.book, self.book.symbol, start_ms, end_ms,
-                       stop=self._stop, connectivity=conn or default_connectivity(),
+                       stop=self._stream._stop, connectivity=conn or default_connectivity(),
                        limiter=limiter or default_limiter())
-
-

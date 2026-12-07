@@ -57,3 +57,10 @@
 - Ran: smoke test alone then full suite. Read-only: inspected gui_runner run_loop/BackgroundRunner.
 - Gates: G1✅ G2✅ G3✅ G4✅ G5✅ G6✅.
 - Surprising: run_loop is heavily coupled (network/history/ws) so smoke test uses seam mocks; confirms lifecycle start/stop/persist without network.
+## ds-1d — KlineStream + KlineWS adapter
+- Commit: 7ad6fbd (tag ds-1d)
+- Files: `packages/fta-data/src/fta_data/stream.py` (new `KlineStream(source, store, symbol, on_candle, on_gap)` with reconnect/rollover/watchdog, store writes, gap callback/backfill). `packages/fta-data/src/fta_data/ws.py` (KlineWS kept as backward-compat adapter over KlineStream; preserves old constructor/attrs/methods for gui_runner/tests).
+- Tests (Python 3.13.13): **389 passed, 1 warning**.
+- Ran: smoke test, WS/history hardening targeted, then full suite. Read-only: inspected gui_runner WS usage.
+- Gates: G1✅ G2✅ G3✅ G4✅ G5✅ G6✅.
+- Surprising: existing tests monkeypatch `_handle_kline/_backfill` on KlineWS; adapter keeps compat methods (not perfectly thin) while KlineStream provides the new decoupled API.
