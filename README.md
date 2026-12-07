@@ -271,3 +271,8 @@ All REST workers share one weighted limiter (`fta.data.rate_limit`, 1200 weight/
 `X-MBX-USED-WEIGHT-1M`; 418/429 pause every worker. Console logging is queue-based with a bounded queue and a
 circuit breaker; the rotating file log (`logs/fta.log`) is independent and logging shutdown is bounded. Uvicorn
 access logging is disabled.
+
+## Data source (ds-switch branch)
+- Default `data_source` is `recorder` on this branch (read-only engine; recorder is sole writer).
+- Set `data_source` to `"embedded"` to use the legacy embedded mode for one release.
+- See `docs/data-split-runbook.md`.

@@ -171,7 +171,7 @@ class Config:
     })
 
     # --- data source (split) ---
-    data_source: str = "embedded"  # "embedded" (default) | "recorder" (read-only)
+    data_source: str = "recorder"  # "recorder" default (ds-switch); "embedded" selectable for one release
     recorder_status_path: str = "data/recorder.status.json"
     recorder_stale_s: float = 120.0
     recorder_wait_s: float = 10.0
