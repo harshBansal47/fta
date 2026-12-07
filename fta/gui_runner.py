@@ -503,6 +503,18 @@ class BackgroundRunner:
                             warmup=getattr(self.cfg, "warmup_candles", 100),
                             history_start_ms=history_stats.get("start_ms"),
                             history_end_ms=now_ms)
+                        _digest_path = os.environ.get("FTA_FRAME_DIGEST_LOG")
+                        if _digest_path:
+                            try:
+                                import hashlib, json as _json
+                                _fields=("close","high","low","prev_high","prev_low","ema20","ema50","rsi","rsi_prev","adx","atr","atr_ratio","hist","hist_prev","rel_vol","swing_low","swing_high","macd","macd_signal","vwap","hist_prev2","rsi_prev2")
+                                _payload={k:(None if v is None else {f:getattr(v,f) for f in _fields}) for k,v in (frames or {}).items()}
+                                _h=hashlib.sha256(_json.dumps(_payload, sort_keys=True, default=str).encode()).hexdigest()
+                                with open(_digest_path,"a",encoding="utf-8") as _df:
+                                    _df.write(_json.dumps({"ts":time.time(),"symbol":sym,"digest":_h})+"
+")
+                            except Exception:
+                                pass
                         start_ms = now_ms - book.need*60_000
                         blocking = store.has_blocking_gaps(sym, start_ms, now_ms, "1m")
                         readiness = _runner_data_readiness(

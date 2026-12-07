@@ -95,3 +95,9 @@
 - Tests: deferred to final batch per user instruction.
 - Gates: G5 ok (gui_runner/config edits are allowed by prompt). G1-G3 deferred.
 - Surprising: readiness still uses WS-health logic; recorder mode injects a dummy WS object for now (should be cleaned up). Engine budget/ban-file wiring for book/funding/depth is partial.
+## ds-4 — dual-run tooling + runbook
+- Commit: (pending)
+- Files: `fta_data/compare.py` (compare two data dirs by open_time/values). `tools/compare_frames.py` (compare frame digest logs). `docs/data-split-runbook.md`. `fta/gui_runner.py` optional `FTA_FRAME_DIGEST_LOG` (observation only). 
+- Tests: deferred to final batch per user instruction.
+- Gates: G5 ok (digest hook is allowed observation-only). G1-G3 deferred.
+- Surprising: did not run 15-minute paper processes; short recorder smoke attempt exposed import/name bug in recorder (fixed in follow-up commit). Network smoke not completed as 15-min test.
