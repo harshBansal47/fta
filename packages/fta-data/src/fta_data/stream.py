@@ -21,7 +21,7 @@ class KlineStream:
     """
 
     def __init__(self, source, store: CandleStore, symbol: str, *, on_candle=None, on_gap=None,
-                 interval: str = "1m", on_error=None):
+                 interval: str = "1m", on_error=None, limiter=None, connectivity=None):
         self.source = source
         self.store = store
         self.symbol = symbol.lower()
@@ -29,6 +29,8 @@ class KlineStream:
         self.on_error = on_error
         self.on_candle = on_candle
         self.on_gap = on_gap
+        self.limiter = limiter
+        self.connectivity = connectivity
         self._stop = threading.Event()
         self._thread = None
         self.connected = False
@@ -49,8 +51,8 @@ class KlineStream:
         from fta_data.log import exception, log_every
         from fta_data.connectivity import default_connectivity
         from fta_data.rate_limit import default_limiter
-        conn = default_connectivity()
-        limiter = default_limiter()
+        conn = self.connectivity or default_connectivity()
+        limiter = self.limiter or default_limiter()
         try:
             import websocket
         except Exception as e:

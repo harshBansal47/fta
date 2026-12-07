@@ -64,12 +64,12 @@ class BanAwareLimiter(RestRateLimiter):
 
     def note_ban(self, banned_until: float, reason: str = "") -> None:
         try:
-            self._pause_until = max(getattr(self, "_pause_until", 0.0), float(banned_until))
-            self.bans = int(getattr(self, "bans", 0)) + 1
+            sec = max(0.0, float(banned_until) - time.time())
+            self.pause(sec)  # monotonic pause + ban counter
         except Exception:
             pass
         try:
-            _write_ban_file(self.data_dir, banned_until, reason)
+            _write_ban_file(self.data_dir, float(banned_until), reason)
         except Exception:
             pass
 
@@ -152,7 +152,11 @@ class Recorder:
                         rest_fetch_range_resumable(self.client, self.store, sym, start_ms, now_ms,
                                                    resume_existing=True, limiter=self.limiter,
                                                    connectivity=self.conn, stop=self.stop_event)
-                self._update_symbol(sym, last_closed_open_time=self.store.last_open_time(sym, "1m"), ws_state="running")
+                last_ot = self.store.last_open_time(sym, "1m")
+                # store returns ms; normalize to seconds
+                if last_ot is not None and last_ot > 10_000_000_000:
+                    last_ot = int(last_ot) // 1000
+                self._update_symbol(sym, last_closed_open_time=last_ot, ws_state="running")
             except Exception as e:
                 self._update_symbol(sym, last_error=str(e))
                 self._status["last_error"] = str(e)
@@ -184,7 +188,10 @@ class Recorder:
             try:
                 build_history_from_bulk_then_rest(self.client, self.store, sym, days=self.settings.history_days,
                                                   limiter=self.limiter, connectivity=self.conn, stop=self.stop_event)
-                self._update_symbol(sym, history_ready=True, last_closed_open_time=self.store.last_open_time(sym, "1m"))
+                last_ot = self.store.last_open_time(sym, "1m")
+                if last_ot is not None and last_ot > 10_000_000_000:
+                    last_ot = int(last_ot) // 1000
+                self._update_symbol(sym, history_ready=True, last_closed_open_time=last_ot)
             except Exception as e:
                 self._update_symbol(sym, history_ready=False, last_error=str(e))
                 error(f"[recorder] history build failed {sym}: {e}")
@@ -193,7 +200,8 @@ class Recorder:
             sym = sym.upper()
             stream = KlineStream(self.client, self.store, sym,
                                  on_candle=lambda c, s=sym: self._update_symbol(s, last_closed_open_time=int(c.t)),
-                                 on_gap=lambda a,b,s=sym: self._update_symbol(s, last_gap={"start":a,"end":b}))
+                                 on_gap=lambda a,b,s=sym: self._update_symbol(s, last_gap={"start":a,"end":b}),
+                                 limiter=self.limiter, connectivity=self.conn)
             stream.start()
             self.streams[sym] = stream
             self._update_symbol(sym, ws_state="started")

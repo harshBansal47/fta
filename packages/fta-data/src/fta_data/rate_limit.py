@@ -118,7 +118,7 @@ def default_limiter() -> RateLimiter:
         return _DEFAULT
 
 
-def limiter_from_settings(settings) -> RestRateLimiter:
+def limiter_from_settings(settings) -> RateLimiter:
     """Build a limiter from DataSettings (no env reads)."""
-    return RestRateLimiter(cap_per_min=float(getattr(settings, "weight_budget_per_min", 1200.0)),
-                           min_interval_s=0.25)
+    return RateLimiter(weight_per_min=float(getattr(settings, "weight_budget_per_min", 1200.0)),
+                       min_interval_s=0.25)

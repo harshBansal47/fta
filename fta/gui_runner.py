@@ -465,7 +465,12 @@ class BackgroundRunner:
                                     mtime = os.path.getmtime(rec_status_path)
                                     stale = (time.time() - mtime) > float(getattr(self.cfg, "recorder_stale_s", 120.0) or 120.0)
                                     last_ot = ((rs.get("symbols") or {}).get(sym, {}) or {}).get("last_closed_open_time")
-                                    last_age_s = (time.time() - float(last_ot)) if last_ot else 10**9
+                                    if last_ot is not None:
+                                        last_ot = float(last_ot)
+                                        if last_ot > 10_000_000_000:  # ms -> s
+                                            last_ot = last_ot / 1000.0
+                                    # age of last closed candle: now - (open_time + 60)
+                                    last_age_s = (time.time() - (float(last_ot) + 60.0)) if last_ot else 10**9
                                     if stale or last_age_s > float(getattr(self.cfg, "recorder_stale_s", 120.0) or 120.0):
                                         rec_reason = "data_stale"
                                     else:
