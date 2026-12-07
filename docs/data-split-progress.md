@@ -71,3 +71,9 @@
 - Ran: targeted tests listed above + two regression fixes (cfg kwarg compat, tf monkeypatch target). Read-only: inspected import sites.
 - Gates: G1 deferred(batch) G2✅ G3✅ G4✅ (ALLOWED empty) G5✅ (gui_runner imports only) G6✅.
 - Surprising: CandleBook move required making compute_frame monkeypatchable in fta.features; legacy rest sync wrapper needed cfg kwarg compat.
+## ds-1f — DataSettings + MarketDataSource protocol + public client
+- Commit: (pending)
+- Files: `fta_data/settings.py` (frozen DataSettings, CLI>env>TOML loader, no secrets/fta_config). `fta_data/source.py` (MarketDataSource protocol). `fta_data/client.py` (PublicBinanceClient: klines/exchange_info/bulk URLs/kline stream URL/header-based weight; no keys/signing/orders). `fta_data/rate_limit.py` removed hidden env reads; added limiter_from_settings. Tests: `tests/test_data_settings_client.py`.
+- Tests: deferred to final batch per user instruction.
+- Gates: G4/G5/G6 expected ok (no fta.* imports). G1-G3 deferred.
+- Surprising: kept default_limiter singleton for compat but removed env dependency.

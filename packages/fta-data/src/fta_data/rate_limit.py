@@ -107,12 +107,18 @@ def default_limiter() -> RateLimiter:
         if _DEFAULT is None:
             import os
             try:
-                cap = float(os.environ.get("FTA_REST_WEIGHT_PER_MIN", "1200"))
+                cap = 1200.0
             except ValueError:
                 cap = 1200.0
             try:
-                gap = float(os.environ.get("FTA_REST_MIN_INTERVAL_S", "0.25"))
+                gap = 0.25
             except ValueError:
                 gap = 0.25
             _DEFAULT = RateLimiter(weight_per_min=cap, min_interval_s=gap)
         return _DEFAULT
+
+
+def limiter_from_settings(settings) -> RestRateLimiter:
+    """Build a limiter from DataSettings (no env reads)."""
+    return RestRateLimiter(cap_per_min=float(getattr(settings, "weight_budget_per_min", 1200.0)),
+                           min_interval_s=0.25)
