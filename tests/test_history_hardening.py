@@ -198,7 +198,7 @@ def test_runner_api_responsive_with_failing_rest(tmp_path, monkeypatch):
     monkeypatch.setattr(rest_mod, "build_history_from_bulk_then_rest",
                         lambda *a, **k: (_ for _ in ()).throw(TimeoutError("fapi unreachable")))
 
-    cfg = Config(symbols=(SYM,), testnet=True)
+    cfg = Config(symbols=(SYM,), testnet=True, data_source="embedded")
     broker = FailingBroker({}, fail=True)
     ex = ExecutionService(broker, cfg, log=lambda *_: None, sleep=lambda *_: None)
     app = Application(cfg, ex)
@@ -258,26 +258,26 @@ def test_history_manager_shutdown_cancels_worker():
 
 
 def test_stop_runner_actually_stops_thread_and_build(tmp_path, monkeypatch):
+    """Recorder-only mode: no embedded history build/WS/sync in engine. Stop must work promptly."""
     import time as _t
+    from fastapi.testclient import TestClient
     import fta.data.rest as rest_mod
     from fta.app import Application
     from fta.execution import ExecutionService
     from fta.gui import create_gui_app
+    from fta.config import Config
+    # Broker is not imported in recorder-only test
 
-    seen = {"stopped": False}
+    SYM = "BTCUSDT"
+    seen = {"called": 0}
 
-    def slow_build(*a, **k):
-        stop = k.get("stop")
-        for _ in range(200):
-            if stop is not None and stop.is_set():
-                seen["stopped"] = True
-                return {"stopped": True, "history_ready": False}
-            _t.sleep(0.01)
+    def should_not_build(*a, **k):
+        seen["called"] += 1
         return {"history_ready": False}
 
-    monkeypatch.setattr(rest_mod, "build_history_from_bulk_then_rest", slow_build)
+    monkeypatch.setattr(rest_mod, "build_history_from_bulk_then_rest", should_not_build)
 
-    class B(Broker):
+    class B:
         def set_margin_mode_and_leverage(self, *a, **k): return True
         def set_position_mode_one_way(self): return True
         def open_positions(self): return []
@@ -287,18 +287,69 @@ def test_stop_runner_actually_stops_thread_and_build(tmp_path, monkeypatch):
         def reconciliation_snapshot(self, symbols=None):
             return {"positions": [], "open_orders": [], "open_algo_orders": []}
 
-    cfg = Config(symbols=(SYM,), testnet=True)
-    ex = ExecutionService(B({}, fail=True), cfg, log=lambda *_: None, sleep=lambda *_: None)
+    cfg = Config(symbols=(SYM,), testnet=True, data_source="recorder")
+    ex = ExecutionService(B(), cfg, log=lambda *_: None, sleep=lambda *_: None)
     app = Application(cfg, ex)
     c = TestClient(create_gui_app(app=app, skills_root="skills", memory_db=":memory:",
                                   config_path=str(tmp_path / "cfg.json")))
     assert c.post("/api/runner/start").json()["ok"] is True
-    _t.sleep(0.1)
+    _t.sleep(0.3)
     r = c.post("/api/runner/stop")
     assert r.status_code == 200 and r.json()["ok"] is True
     assert r.json()["status"]["thread_alive"] is False
     assert c.get("/api/runner/status").json()["running"] is False
-    assert seen["stopped"] is True                     # build observed the stop signal
+    assert seen["called"] == 0  # no embedded build in recorder-only engine
+
+def test_recorder_mode_stops_promptly_no_build_ws_sync(tmp_path, monkeypatch):
+    import time as _t
+    from fta.app import Application
+    from fta.execution import ExecutionService
+    from fta.gui import create_gui_app
+    import fta.gui_runner as gr
+
+    called = {"history": 0, "ws": 0, "sync": 0}
+
+    class _HM:
+        def __init__(self, *a, **k): called["history"] += 1
+        def poll(self, *a, **k): return ("done", {"history_ready": False})
+        def shutdown(self): pass
+    class _WS:
+        def __init__(self, *a, **k): called["ws"] += 1
+        def start(self): called["ws"] += 1
+        def stop(self): pass
+        connected=False
+        last_msg_ts=0.0
+    def _sync(*a, **k): called["sync"] += 1; return {"fetched":0}
+
+    monkeypatch.setattr(gr, "HistoryManager", _HM, raising=False)
+    monkeypatch.setattr(gr, "KlineWS", _WS, raising=False)
+    monkeypatch.setattr(gr, "_sync_candles", _sync, raising=False)
+
+    class B:
+        def set_margin_mode_and_leverage(self, *a, **k): return True
+        def set_position_mode_one_way(self): return True
+        def open_positions(self): return []
+        def open_orders(self): return []
+        def open_algo_orders(self, symbol=None): return []
+        def balances(self): return {"USDT": 1000.0}
+        def reconciliation_snapshot(self, symbols=None):
+            return {"positions": [], "open_orders": [], "open_algo_orders": []}
+
+    cfg = Config(symbols=(SYM,), testnet=True, data_source="recorder",
+                 recorder_status_path=str(tmp_path / "recorder.status.json"))
+    ex = ExecutionService(B(), cfg, log=lambda *_: None, sleep=lambda *_: None)
+    app = Application(cfg, ex)
+    c = TestClient(create_gui_app(app=app, skills_root="skills", memory_db=":memory:",
+                                  config_path=str(tmp_path / "cfg.json")))
+    assert c.post("/api/runner/start").json()["ok"] is True
+    _t.sleep(0.2)
+    r = c.post("/api/runner/stop")
+    assert r.status_code == 200 and r.json()["ok"] is True
+    assert r.json()["status"]["thread_alive"] is False
+    assert c.get("/api/runner/status").json()["running"] is False
+    assert called["history"] == 0
+    assert called["ws"] == 0
+    assert called["sync"] == 0
 
 
 def test_stale_task_is_not_refetched(tmp_path):

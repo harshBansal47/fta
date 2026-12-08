@@ -12,7 +12,11 @@ from __future__ import annotations
 
 import dataclasses
 import asyncio
+import json
 import os
+import subprocess
+import sys
+import time
 from typing import Optional
 
 from fta.config import Config
@@ -133,6 +137,76 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
         except OSError:
             return fallback
 
+    # ---------- optional recorder process (public data, sole writer) ----------
+    class _RecorderProc:
+        def __init__(self):
+            self.proc = None
+            self.started_at = None
+            self.last_error = None
+            self.cmd = None
+
+        def _data_dir(self):
+            dd = getattr(cfg, "data_dir", "") or os.environ.get("FTA_DATA_DIR", "") or ""
+            if dd:
+                return os.path.abspath(dd)
+            rs = getattr(cfg, "recorder_status_path", "data/recorder.status.json") or "data/recorder.status.json"
+            return os.path.abspath(os.path.dirname(rs) or "data")
+
+        def status(self):
+            alive = self.proc is not None and self.proc.poll() is None
+            data_dir = self._data_dir()
+            st_path = os.path.join(data_dir, "recorder.status.json")
+            file_status = None
+            try:
+                with open(st_path, "r", encoding="utf-8") as f:
+                    file_status = json.load(f)
+            except Exception:
+                file_status = None
+            return {"ok": True, "running": alive, "pid": (self.proc.pid if alive and self.proc else None),
+                    "started_at": self.started_at, "data_dir": data_dir, "status_file": st_path,
+                    "file_status": file_status, "last_error": self.last_error, "cmd": self.cmd}
+
+        def start(self):
+            if self.proc is not None and self.proc.poll() is None:
+                return {"ok": True, "started": False, "already_running": True, **self.status()}
+            data_dir = self._data_dir()
+            os.makedirs(data_dir, exist_ok=True)
+            symbols = list(getattr(cfg, "symbols", []) or ["BTCUSDT"])
+            # start recorder as separate process (public data only)
+            cmd = [sys.executable, "-c", "from fta_data.recorder import main; main()"]
+            env = os.environ.copy()
+            env["FTA_DATA_DIR"] = data_dir
+            env["FTA_DATA_SYMBOLS"] = ",".join(symbols)
+            self.cmd = cmd
+            try:
+                self.proc = subprocess.Popen(cmd, env=env, cwd=os.getcwd(),
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.started_at = time.time()
+                self.last_error = None
+                return {"ok": True, "started": True, **self.status()}
+            except Exception as e:
+                self.last_error = str(e)
+                return {"ok": False, "started": False, "error": str(e), **self.status()}
+
+        def stop(self):
+            if self.proc is None or self.proc.poll() is not None:
+                self.proc = None
+                return {"ok": True, "stopped": False, **self.status()}
+            try:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=5)
+                except Exception:
+                    self.proc.kill()
+                    self.proc.wait(timeout=5)
+            except Exception as e:
+                self.last_error = str(e)
+                return {"ok": False, "error": str(e), **self.status()}
+            self.proc = None
+            return {"ok": True, "stopped": True, **self.status()}
+
+    recorder_proc = _RecorderProc()
+
     def _register_runner_endpoints() -> None:
         @api.get("/api/runner/status")
         def runner_status():
@@ -224,6 +298,18 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
         @api.post("/api/runner/stop")
         async def runner_stop():
             return await asyncio.to_thread(runner.stop)
+
+        @api.get("/api/recorder/status")
+        def recorder_status():
+            return recorder_proc.status()
+
+        @api.post("/api/recorder/start")
+        async def recorder_start():
+            return await asyncio.to_thread(recorder_proc.start)
+
+        @api.post("/api/recorder/stop")
+        async def recorder_stop():
+            return await asyncio.to_thread(recorder_proc.stop)
 
     def _register_inputs_endpoints() -> None:
         @api.get("/api/inputs")

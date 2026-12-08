@@ -20,6 +20,9 @@ from fta_data.fetch import rest_fetch_range_resumable
 from fta_data.log import info, warn, error, exception
 
 
+from fta_data.ban import read_ban as _read_ban_file, write_ban as _write_ban_file
+
+
 def _atomic_write_json(path: str, obj: dict) -> None:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp = path + ".tmp"
@@ -27,20 +30,6 @@ def _atomic_write_json(path: str, obj: dict) -> None:
         json.dump(obj, f, ensure_ascii=False, indent=2)
         f.flush(); os.fsync(f.fileno())
     os.replace(tmp, path)
-
-
-def _write_ban_file(data_dir: str, banned_until: float, reason: str) -> None:
-    _atomic_write_json(os.path.join(data_dir, "rest_ban.json"),
-                       {"banned_until": float(banned_until), "reason": reason, "ts": time.time()})
-
-
-def _read_ban_file(data_dir: str) -> Optional[dict]:
-    p = os.path.join(data_dir, "rest_ban.json")
-    try:
-        with open(p, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return None
 
 
 class BanAwareLimiter(RestRateLimiter):
@@ -152,6 +141,27 @@ class Recorder:
                         rest_fetch_range_resumable(self.client, self.store, sym, start_ms, now_ms,
                                                    resume_existing=True, limiter=self.limiter,
                                                    connectivity=self.conn, stop=self.stop_event)
+                # repair interior holes in recent window (WS may miss a minute)
+                try:
+                    scan_start = now_ms - 2*86400*1000
+                    missing = self.store.missing_minutes(sym, scan_start, now_ms)
+                    if missing:
+                        # group into contiguous runs, cap to avoid runaway
+                        runs=[]; run_start=missing[0]; prev=missing[0]
+                        for m in missing[1:]:
+                            if m == prev + 60000:
+                                prev=m
+                            else:
+                                runs.append((run_start, prev+60000)); run_start=m; prev=m
+                        runs.append((run_start, prev+60000))
+                        for a,b in runs[:20]:
+                            rest_fetch_range_resumable(self.client, self.store, sym, a, b,
+                                                       resume_existing=False, limiter=self.limiter,
+                                                       connectivity=self.conn, stop=self.stop_event)
+                        if runs:
+                            info(f"[recorder] {sym}: repaired {len(missing)} missing minutes in {len(runs)} runs")
+                except Exception as e:
+                    warn(f"[recorder] {sym}: gap repair scan failed: {e}")
                 last_ot = self.store.last_open_time(sym, "1m")
                 # store returns ms; normalize to seconds
                 if last_ot is not None and last_ot > 10_000_000_000:
@@ -182,35 +192,40 @@ class Recorder:
                 reconcile_at_start(None, self.store.base_dir, self.store.meta_path, sym.upper(), "1m", stop_event=self.stop_event)
         except Exception as e:
             warn(f"[recorder] reconcile_at_start failed: {e}")
-        # top up history
-        for sym in self.settings.symbols:
-            sym = sym.upper()
-            try:
-                build_history_from_bulk_then_rest(self.client, self.store, sym, days=self.settings.history_days,
-                                                  limiter=self.limiter, connectivity=self.conn, stop=self.stop_event)
-                last_ot = self.store.last_open_time(sym, "1m")
-                if last_ot is not None and last_ot > 10_000_000_000:
-                    last_ot = int(last_ot) // 1000
-                self._update_symbol(sym, history_ready=True, last_closed_open_time=last_ot)
-            except Exception as e:
-                self._update_symbol(sym, history_ready=False, last_error=str(e))
-                error(f"[recorder] history build failed {sym}: {e}")
-        # WS streams
-        for sym in self.settings.symbols:
-            sym = sym.upper()
-            stream = KlineStream(self.client, self.store, sym,
-                                 on_candle=lambda c, s=sym: self._update_symbol(s, last_closed_open_time=int(c.t)),
-                                 on_gap=lambda a,b,s=sym: self._update_symbol(s, last_gap={"start":a,"end":b}),
-                                 limiter=self.limiter, connectivity=self.conn)
-            stream.start()
-            self.streams[sym] = stream
-            self._update_symbol(sym, ws_state="started")
-        # loops
-        for sym in self.settings.symbols:
-            t = threading.Thread(target=self._sync_symbol_loop, args=(sym.upper(),), daemon=True, name=f"rec-sync-{sym}")
+        mode = str(getattr(self.settings, "mode", "all") or "all").lower()
+        # top up history (REST)
+        if mode in ("all", "rest"):
+            for sym in self.settings.symbols:
+                sym = sym.upper()
+                try:
+                    build_history_from_bulk_then_rest(self.client, self.store, sym, days=self.settings.history_days,
+                                                      limiter=self.limiter, connectivity=self.conn, stop=self.stop_event)
+                    last_ot = self.store.last_open_time(sym, "1m")
+                    if last_ot is not None and last_ot > 10_000_000_000:
+                        last_ot = int(last_ot) // 1000
+                    self._update_symbol(sym, history_ready=True, last_closed_open_time=last_ot)
+                except Exception as e:
+                    self._update_symbol(sym, history_ready=False, last_error=str(e))
+                    error(f"[recorder] history build failed {sym}: {e}")
+        # WS streams (independent)
+        if mode in ("all", "ws"):
+            for sym in self.settings.symbols:
+                sym = sym.upper()
+                stream = KlineStream(self.client, self.store, sym,
+                                     on_candle=lambda c, s=sym: self._update_symbol(s, last_closed_open_time=int(c.t)),
+                                     on_gap=lambda a,b,s=sym: self._update_symbol(s, last_gap={"start":a,"end":b}),
+                                     limiter=None, connectivity=None)
+                stream.start()
+                self.streams[sym] = stream
+                self._update_symbol(sym, ws_state="started")
+        # REST sync loops
+        if mode in ("all", "rest"):
+            for sym in self.settings.symbols:
+                t = threading.Thread(target=self._sync_symbol_loop, args=(sym.upper(),), daemon=True, name=f"rec-sync-{sym}")
+                t.start(); self._threads.append(t)
+        if mode in ("all", "rest"):
+            t = threading.Thread(target=self._reconcile_loop, daemon=True, name="rec-reconcile")
             t.start(); self._threads.append(t)
-        t = threading.Thread(target=self._reconcile_loop, daemon=True, name="rec-reconcile")
-        t.start(); self._threads.append(t)
         t = threading.Thread(target=self._status_loop, daemon=True, name="rec-status")
         t.start(); self._threads.append(t)
         self._status["manifest_hash"] = self._manifest_hash()

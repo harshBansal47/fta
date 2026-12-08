@@ -101,3 +101,68 @@
 - Tests: deferred to final batch per user instruction.
 - Gates: G5 ok (digest hook is allowed observation-only). G1-G3 deferred.
 - Surprising: did not run 15-minute paper processes; short recorder smoke attempt exposed import/name bug in recorder (fixed in follow-up commit). Network smoke not completed as 15-min test.
+
+## M2 close-out (session snapshot guard)
+- Commit: (pending)
+- Files: `tests/conftest.py` (session snapshot: fail on NEW repo-root entries, ignore logs/caches; assert real ./data (path,size,mtime) unchanged if present; keep FTA_DATA_DIR tmp isolation), `tests/test_m2_hermetic.py` replaced with placeholder (enforcement in conftest).
+- Gates: G1/G4 not fully re-proven here; G2/G3 not impacted. "not run" full fresh-clone suite for this item alone.
+- Notes: no global chdir. No write-hook/sitecustomize diagnosis run because no fresh-clone reproduction in this step; if repo-root data/ appears, must diagnose per instructions.
+
+## M5b tests + recorder status os-name bugfix
+- Commit: (pending)
+- Files: `fta/gui_runner.py` (fixed `os` vs `_os` NameError in recorder status check; would force recorder_down), `tests/test_m5b_recorder_wait.py` (4 tests: stale skips wait, stop interrupts wait, absent candle stale, late candle within limit proceeds).
+- Tests (Python 3.13.13): `timeout 120 .venv/bin/python -m pytest tests/test_m5b_recorder_wait.py -q` => `4 passed, 1 warning in 6.66s`
+- Disable-and-fail evidence (safety: skip wait when stale): disabled `if (time.time() - (_lot0 + 60.0)) <= _stale_limit:` to `if True` (not committed) then `timeout 60 .venv/bin/python -m pytest tests/test_m5b_recorder_wait.py::test_stale_recorder_skips_wait -q` => `FAILED ... 1 failed, 1 warning in 7.34s` (elapsed assertion). Restored => `1 passed, 1 warning in 1.08s`.
+- Gates: G1 not rerun as full fresh-clone this item; G2 unchanged; G3 ok; G5 tmp paths.
+- Note: M5b "one wait per tick across symbols" covered by code structure (once before symbol loop) but no explicit multi-symbol timing test.
+
+## M5e REST guard (engine budget + shared ban)
+- Commit: (pending)
+- Files: `fta/rest_guard.py` (new, engine-side limiter+ban guard; limitation documented), `packages/fta-data/src/fta_data/ban.py` (shared ban read/write API), `packages/fta-data/src/fta_data/recorder.py` (use shared ban API), `fta/gui_runner.py` (route book/funding/depth via limiter+ban; ban blocks entries fail-closed; paper refresh routed via guard), `fta/config.py`/`fta/inputs_spec.py` (`rest_weight_budget_per_min`, default 300).
+- Tests (Python 3.13.13): `timeout 120 .venv/bin/python -m pytest tests/test_m5e_rest_guard.py -q` => `5 passed, 1 warning in 7.73s`
+- Disable-and-fail evidence (safety: banned means no entries): disabled early ban block in `fta/gui_runner.py` (`if False and rest_guard is not None`) (not committed), then `timeout 120 .venv/bin/python -m pytest tests/test_m5e_rest_guard.py::test_banned_means_no_entries -q` => `FAILED ... 1 failed, 1 warning in 4.74s`. Restored => `3 passed, 1 warning in 6.71s` (full file 5 passed).
+- Gates: G1 not rerun as full fresh-clone this item; G2 unchanged; G3 ok (no forbidden files); G5 tmp paths.
+- Limitation: paper exit evaluation depends on fresh price; during ban refresh is skipped (documented in rest_guard.py).
+
+## M5d re-validation (last 2 day partition hashes)
+- Commit: (pending)
+- Files: `fta/gui_runner.py` (added `_maybe_revalidate_recent`: compares last 2 day partition hashes every `recorder_revalidate_min` (default 5); on change/gap re-hydrates book and logs; wired into recorder loop), `fta/config.py`/`fta/inputs_spec.py` (`recorder_revalidate_min`).
+- Tests (Python 3.13.13): `timeout 120 .venv/bin/python -m pytest tests/test_m5d_revalidate.py -q` => `2 passed, 1 warning in 5.15s`
+- Disable-and-fail evidence (safety: rehydrate on change): disabled rehydrate branch (`if False and prev_map is not None ...`) (not committed), then `pytest tests/test_m5d_revalidate.py -q` => `2 failed, 1 warning in 5.13s`. Restored => `2 passed, 1 warning in 5.14s`.
+- Gates: G1 not rerun as full fresh-clone this item; G2 unchanged; G3 ok; G5 tmp paths.
+
+## M5f history readiness (manifest/store coverage + no blocking gaps)
+- Commit: (pending)
+- Files: `fta/gui_runner.py` (recorder-mode readiness requires history coverage + no blocking gaps; manifest preferred, fallback to store coverage when manifest missing).
+- Tests (Python 3.13.13): `timeout 120 .venv/bin/python -m pytest tests/test_m5f_history_readiness.py -q` => `2 passed, 1 warning in 4.09s`
+- Disable-and-fail evidence: disabled coverage/gap check (not committed) => `test_not_ready_when_history_missing` FAILED (1 failed, 1 warning in 2.25s). Restored => `2 passed, 1 warning in 4.11s`.
+- Gates: G1 not rerun as full fresh-clone this item; G2 unchanged; G3 ok; G5 tmp paths.
+
+## M6 engine recorder-mode tests
+- Commit: (pending)
+- Files: `tests/test_m6_engine_recorder.py` (recorder stopped->recorder_down; dir mismatch blocked; missing store->data_missing; engine never takes writer lock in recorder mode; smoke in both modes; per-symbol per-minute data cost measured on 365d/1440 rows/day), `packages/fta-data/src/fta_data/store.py` (range-prune fetch_range by partition day for tail reads).
+- Tests (Python 3.13.13): `timeout 300 .venv/bin/python -m pytest tests/test_m6_engine_recorder.py -q` => `7 passed, 1 warning in 44.93s`
+- Perf: before prune `read_ms 1554.91 ... total 1915.47ms` (inline script, 365d*1440 rows). After prune: `read_ms 7.68 merge_ms 14.13 frames_ms 356.41 total 378.21ms`; perf test (read+merge) => `1 passed, 1 warning in 37.58s`.
+- Gates: G1 not rerun as full fresh-clone this item; G2 unchanged; G3 ok; G5 tmp paths.
+
+## M4 recorder tests (partial)
+- Commit: (pending)
+- Files: `tests/test_m4_recorder.py`
+- Tests (Python 3.13.13): `timeout 120 .venv/bin/python -m pytest tests/test_m4_recorder.py -q` => `5 passed in 2.82s`
+- Covered: recorder construction (DataSettings), second writer refused while first holds lock, ban file written by subprocess honoured by another process, SIGTERM releases lock (subprocess), status/store artifact contract shape.
+- NOT RUN / missing vs spec: actual recorder history top-up via fake MarketDataSource end-to-end; kill -9 during write then restart no corruption + repair record; gap detected and repaired; reconnect backfills; full recorder.status.json field emission from running recorder.
+- Gates: G1 not rerun as full fresh-clone this item; G2 unchanged; G3 ok; G5 tmp paths.
+
+## M3 symbol-case audit and migration
+- Commit: (pending)
+- Files: `packages/fta-data/src/fta_data/manifest.py` (warn on lowercase/mixed-case symbol partitions in reconcile_at_start), `packages/fta-data/src/fta_data/migrate_symbol_case.py` (dry-run default; re-ingest via store merge/dedupe into uppercase; verifies row counts; --apply removes old partitions; refuses delete on case-insensitive FS when src==dst), `tests/test_m3_symbol_case.py`.
+- Tests (Python 3.13.13): `timeout 60 .venv/bin/python -m pytest tests/test_m3_symbol_case.py -q` => `1 passed in 1.38s`
+- Case-insensitive FS note: tool detects case-insensitive FS and skips deletion when paths alias; test returns early on case-insensitive FS.
+- Gates: G1 not rerun as full fresh-clone this item; G2 unchanged; G3 ok; G5 tmp paths.
+
+## M4 recorder tests (expanded)
+- Commit: (pending)
+- Files: `tests/test_m4_recorder_e2e.py` (added)
+- Tests (Python 3.13.13): `timeout 180 .venv/bin/python -m pytest tests/test_m4_recorder_e2e.py -q` => `4 passed in 2.70s`; existing `tests/test_m4_recorder.py` => `5 passed`.
+- Covered: recorder start (with fake history build + fake stream) writes candles and status fields; second writer lock refused; SIGTERM releases lock (subprocess); cross-process ban honoured; kill -9 during writes then reopen/read/write ok (no corruption observed); gap detected/repaired via history build.
+- Still limited: no real WS reconnect/backfill integration test; no true "repair record in manifest" assertion on kill -9 case.

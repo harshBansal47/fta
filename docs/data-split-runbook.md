@@ -67,3 +67,25 @@ Path: `<data_dir>/recorder.status.json` (atomic). Fields:
 ## Notes
 - This is not the 24h test. A 15-minute paper run is only a smoke check.
 - Do not run two writers on the same data dir.
+
+## Engine config (recorder mode)
+- `data_source`: `"recorder"` (default). Use `"embedded"` only for explicit legacy comparison.
+- `data_dir`: absolute/relative dir for engine-side recorder data read (also via `FTA_DATA_DIR` env). If set, engine reads `<data_dir>/candles.db` and `<data_dir>/recorder.status.json`.
+- `recorder_status_path`: status file path (used when `data_dir` not set).
+- `recorder_stale_s` (default 120): status/candle freshness limit.
+- `recorder_wait_s` (default 10): bounded wait for next closed candle (once per tick, skipped when stale).
+- `recorder_revalidate_min` (default 5): re-hash last 2 day partitions; on change/gap rehydrate.
+- `rest_weight_budget_per_min` (default 300): engine REST budget (book/funding/depth/price refresh).
+
+## rest_ban.json
+Path: `<data_dir>/rest_ban.json` (shared). Written by recorder or engine on 418/429. Engine blocks entries while banned (`rest_banned`). Paper exit price refresh is skipped during ban (limitation).
+
+## Symbol-case migration (M3)
+Dry-run default:
+```bash
+.venv/bin/python -m fta_data.migrate_symbol_case --data-dir ./data-recorder
+```
+Apply (removes old partitions only after re-ingest verification; refuses delete on case-insensitive FS alias):
+```bash
+.venv/bin/python -m fta_data.migrate_symbol_case --data-dir ./data-recorder --apply
+```

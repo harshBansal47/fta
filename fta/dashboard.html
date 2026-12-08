@@ -75,6 +75,9 @@ svg text{fill:var(--mut);font-size:10px}.foot{color:var(--mut);font-size:11px;te
     <button id="paperToggle" class="sm" title="Paper: virtual fills on live data, no real orders">Paper: OFF</button>
     <button id="runStart" class="sm">Start runner</button>
     <button id="runStop" class="sm">Stop runner</button>
+    <button id="recStart" class="sm">Start recorder</button>
+    <button id="recStop" class="sm">Stop recorder</button>
+    <span id="recStatus" class="pill">Recorder: unknown</span>
     <button id="resetKill" class="sm">Reset kill/halt</button>
     <button id="kill" class="kill">Kill switch</button>
   </div>
@@ -224,6 +227,7 @@ function poll(){
       if(!S.previewLoaded&&s.config){S.previewLoaded=true;$("i_cap").value=s.config.total_capital;$("i_mar").value=s.config.margin_per_trade;$("i_sl").value=n(s.config.ui_stop_pct*100,2).replace(/,/g,"");$("i_rk").value=n(s.config.risk_per_trade_pct*100,2).replace(/,/g,"")}
       render()}).catch(function(){});
     get("/api/runner/status").then(function(r){S.runner=r||S.runner}).catch(function(){});
+    get("/api/recorder/status").then(function(r){S.recorder=r||S.recorder; var el=document.getElementById("recStatus"); if(el){var on=r&&r.running; var ws=(r&&r.file_status&&r.file_status.symbols&&r.file_status.symbols.BTCUSDT&&r.file_status.symbols.BTCUSDT.ws_state)||""; el.className="pill "+(on?"ok":""); el.textContent="Recorder: "+(on?"running":"stopped")+(ws?" ("+ws+")":"");}}).catch(function(){});
   }).catch(function(){connected=false;setConn(false)}).then(render);
 }
 document.addEventListener("click",function(e){var b=e.target.closest("button[data-a]");if(!b)return;var id=b.dataset.id,a=b.dataset.a;
@@ -253,6 +257,8 @@ $("paperToggle").addEventListener("click",function(){
   }).catch(function(){alert("Paper toggle request failed. Check the GUI backend.");});
 });
 $("runStop").addEventListener("click",function(){if(!connected){feed("info","demo: runner stop (connect backend)","");render();return} post("/api/runner/stop").then(function(){feed("info","runner stop requested","");poll()}).catch(function(){feed("warn","runner stop failed","");render()})});
+$("recStart").addEventListener("click",function(){post("/api/recorder/start").then(function(r){feed("info","recorder start: "+(r&&r.ok?"ok":"failed"),"");poll()}).catch(function(){feed("warn","recorder start failed","");render()})});
+$("recStop").addEventListener("click",function(){post("/api/recorder/stop").then(function(r){feed("info","recorder stop: "+(r&&r.ok?"ok":"failed"),"");poll()}).catch(function(){feed("warn","recorder stop failed","");render()})});
 var armed=0,kt;$("kill").addEventListener("click",function(){var b=$("kill");
   if(!armed){armed=1;b.textContent="Press again to CONFIRM";kt=setTimeout(function(){armed=0;b.textContent="Kill switch"},5000);return}
   clearTimeout(kt);armed=0;b.textContent="Kill switch";S.killed=true;alert("kill_switch","kill switch activated by operator");

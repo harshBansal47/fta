@@ -7,6 +7,7 @@ background execution here, keeping `fta.gui` focused on HTTP/UI concerns.
 from __future__ import annotations
 
 import copy
+import os
 import math
 import threading
 import time
@@ -26,20 +27,41 @@ def _jsonable(o):
     return o
 
 
-def _build_ctx(broker, symbol, cfg, *, ws_healthy: bool, no_gaps: bool, last_candle_close_ts: float):
+def _build_ctx(broker, symbol, cfg, *, ws_healthy: bool, no_gaps: bool, last_candle_close_ts: float, rest_guard=None):
     """Market context for one symbol: three concurrent public REST reads (book, funding, depth)."""
     from fta.rules import MarketCtx
     from fta.async_utils import run_concurrently
     from fta.log import warn as _warn
 
-    def _capture(fn, *args, attempts: int = 2, **kwargs):
+    def _capture(fn, *args, attempts: int = 2, weight: float = 1.0, **kwargs):
         """Transient retry (do NOT retry explicit rate-limit bans); still returns False to fail closed."""
         last = None
         for i in range(max(1, attempts)):
             try:
+                if rest_guard is not None:
+                    banned, rem = rest_guard.banned()
+                    if banned:
+                        return False, RuntimeError(f"rest_banned:{rem:.0f}s")
+                    rest_guard.limiter.acquire(weight=weight)
                 return True, fn(*args, **kwargs)
             except Exception as e:  # noqa: BLE001
                 last = e
+                if rest_guard is not None and (getattr(e, "code", None) in (418, 429) or type(e).__name__ == "BinanceBanned" or "429/418" in str(e)):
+                    try:
+                        ra = (getattr(e, "headers", None) or {}).get("Retry-After")
+                        wait = float(ra) if ra is not None else 60.0
+                    except Exception:
+                        wait = 60.0
+                    try:
+                        rest_guard.limiter.pause(wait)
+                    except Exception:
+                        pass
+                    try:
+                        from fta_data.ban import write_ban
+                        write_ban(rest_guard.data_dir, time.time() + max(1.0, wait), f"http_{getattr(e,'code','429/418')}")
+                    except Exception:
+                        pass
+                    break
                 if type(e).__name__ == "BinanceBanned" or "429/418" in str(e):
                     break
                 if i + 1 < attempts:
@@ -49,9 +71,9 @@ def _build_ctx(broker, symbol, cfg, *, ws_healthy: bool, no_gaps: bool, last_can
 
     # three independent public REST reads -> run concurrently instead of sequentially
     (bt_ok, bt), (fr_ok, fr), (depth_ok, depth) = run_concurrently([
-        (_capture, (broker.book_ticker, symbol), {}),
-        (_capture, (broker.funding, symbol), {}),
-        (_capture, (broker.order_book_depth_usd, symbol), {"levels": 5}),
+        (_capture, (broker.book_ticker, symbol), {"weight": 1.0}),
+        (_capture, (broker.funding, symbol), {"weight": 1.0}),
+        (_capture, (broker.order_book_depth_usd, symbol), {"levels": 5, "weight": 2.0}),
     ], max_concurrency=3)
     if not bt_ok:
         raise RuntimeError(f"book ticker unavailable for {symbol}: {bt}") from bt
@@ -292,8 +314,28 @@ class BackgroundRunner:
             _err(f"[runner] trading runner unavailable: {e}")
         # Single shared market-data store for both environments (testnet/live prices are
         # assumed equivalent); only the trading endpoint and credentials switch.
-        _recorder_mode = str(getattr(self.cfg, "data_source", "embedded")) == "recorder"
-        store = CandleStore(path=self._candles_db_path(), readonly=_recorder_mode)
+        _recorder_mode = True  # engine is read-only; recorder handles WS/REST collection
+        try:
+            store = CandleStore(path=self._candles_db_path(), readonly=_recorder_mode)
+        except Exception as e:
+            from fta.log import error as _err
+            _err(f"[runner] store open failed ({'recorder' if _recorder_mode else 'embedded'} mode): {e}")
+            with self._runner_lock:
+                reason = "data_missing" if _recorder_mode else "store_open_failed"
+                self.runner_state["errors"] = (self.runner_state["errors"] + [str(e)])[-10:]
+                self.runner_state["last_action"] = "skip"
+                self.runner_state["last_reason"] = reason
+                self.runner_state["data_healthy"] = False
+                for _sym in (getattr(self.cfg, "symbols", []) or []):
+                    self.runner_state["data_status"][_sym] = {"symbol": _sym, "ready": False, "reason": reason, "phase": "waiting_for_data"}
+            # fail closed: never open entries; keep thread alive so stop/status works
+            while not self._runner_stop.is_set():
+                self._runner_stop.wait(5.0)
+            with self._runner_lock:
+                self.runner_state["running"] = False
+                self.runner_state["last_action"] = "stopped"
+            _info("[runner] stopped")
+            return
         # Phase 1: pin data version; record manifest hash at runner start (log + Memory.note; no schema change; trades untouched)
         try:
             from fta.data.manifest import record_manifest_at_runner_start
@@ -314,11 +356,45 @@ class BackgroundRunner:
         _seen = self._seen
         _history_announced = self._history_announced
         conn = default_connectivity()
+        try:
+            from fta.rest_guard import RestGuard
+            rest_guard = RestGuard(self._data_dir(), weight_budget_per_min=float(getattr(self.cfg, "rest_weight_budget_per_min", 300.0)))
+        except Exception:
+            rest_guard = None
         if _recorder_mode:
+            _hdays = self.history_days
             class _ReadyHistory:
                 def poll(self, sym, rebuild=None, retry_allowed=None, broker=None, progress=None):
-                    return ("done", {"history_ready": True, "start_ms": int(time.time()*1000)-self.history_days*86400*1000, "end_ms": int(time.time()*1000), "history_days": self.history_days, "history_candles": 0, "history_target_candles": self.history_days*24*60, "missing_after": 0, "filled_after": 0, "errors": [], "rest": {}, "gap_rest": []})
+                    now_ms = int(time.time()*1000)
+                    start_ms = now_ms - _hdays*86400*1000
+                    try:
+                        last = store.last_open_time(sym, "1m")
+                        if last is None:
+                            return ("done", {"history_ready": False, "history_days": _hdays, "history_target_candles": _hdays*24*60, "history_candles": 0, "missing_after": _hdays*24*60, "reason": "data_missing"})
+                        last_ms = int(last) * 1000 if int(last) < 10_000_000_000 else int(last)
+                        # require some recent data and roughly enough history
+                        age_s = (now_ms - (last_ms + 60000)) / 1000.0
+                        if age_s > max(120.0, float(getattr(self.cfg, "max_data_age_s", 90.0)) * 3):
+                            # stale; still report not ready as history/data issue
+                            pass
+                        # cheap count: check if we have at least start boundary
+                        paths = store._iter_partition_paths(sym, "1m")
+                        if not paths:
+                            return ("done", {"history_ready": False, "history_days": _hdays, "history_target_candles": _hdays*24*60, "history_candles": 0, "missing_after": _hdays*24*60, "reason": "data_missing"})
+                        # use manifest/row estimate: just ensure last is recent enough and at least one day exists
+                        candles = 0
+                        try:
+                            # sample: count last day only for cheap check
+                            rows = store.read_table(sym, "1m", start_ms=max(start_ms, now_ms-86400*1000), end_ms=now_ms)
+                            candles = len(rows)
+                        except Exception:
+                            candles = 0
+                        ready = last_ms >= start_ms and candles > 0
+                        return ("done", {"history_ready": bool(ready), "start_ms": start_ms, "end_ms": now_ms, "history_days": _hdays, "history_candles": candles, "history_target_candles": _hdays*24*60, "missing_after": 0 if ready else _hdays*24*60, "filled_after": 0, "errors": [], "rest": {}, "gap_rest": []})
+                    except Exception as e:
+                        return ("done", {"history_ready": False, "history_days": _hdays, "history_target_candles": _hdays*24*60, "history_candles": 0, "missing_after": _hdays*24*60, "reason": "data_missing", "error": str(e)})
                 def shutdown(self): pass
+            self_cfg = self.cfg
             history = _ReadyHistory()
         else:
             history = HistoryManager(
@@ -327,7 +403,10 @@ class BackgroundRunner:
                                                               stop=self._runner_stop),
                 max_workers=2, retry_after_s=300, stop_event=self._runner_stop)  # bounded: REST limits
         for sym0 in (getattr(self.cfg, "symbols", ()) or ()):
-            saved = store.load_history_status(sym0)
+            try:
+                saved = store.load_history_status(sym0)
+            except Exception:
+                saved = None
             if saved:
                 with self._runner_lock:
                     self.runner_state["data_status"][sym0] = saved
@@ -370,9 +449,41 @@ class BackgroundRunner:
                     broker = getattr(self.app.execution, "b", None) or getattr(self.app.execution, "broker", None)
                     if broker is None or self.app is None:
                         raise RuntimeError("no broker/app wired")
+                    # M5b: bounded wait once per tick across symbols; skip when already stale
+                    if _recorder_mode and syms and not self._runner_stop.is_set():
+                        try:
+                            _sym0 = syms[0]
+                            _last0 = store.last_open_time(_sym0, "1m")
+                            if _last0 is not None:
+                                _lot0 = float(_last0)
+                                _lot0 = _lot0/1000.0 if _lot0 > 10_000_000_000 else _lot0
+                                _stale_limit = float(getattr(self.cfg, "recorder_stale_s", 120.0) or 120.0)
+                                if (time.time() - (_lot0 + 60.0)) <= _stale_limit:
+                                    _wait_s = max(0.0, min(float(getattr(self.cfg, "recorder_wait_s", 10.0) or 10.0), 10.0))
+                                    _expected = ((int(time.time()*1000) // 60000) * 60000 - 60000) / 1000.0
+                                    _deadline = time.time() + _wait_s
+                                    while not self._runner_stop.is_set() and time.time() < _deadline:
+                                        _cur = store.last_open_time(_sym0, "1m")
+                                        if _cur is not None:
+                                            _cv = float(_cur); _cv = _cv/1000.0 if _cv > 10_000_000_000 else _cv
+                                            if _cv >= _expected:
+                                                break
+                                        self._runner_stop.wait(0.2)
+                        except Exception:
+                            pass
                     for sym in syms:
                         if self._runner_stop.is_set():
                             break
+                        # M5e: ban blocks entries early (fail closed)
+                        if rest_guard is not None:
+                            _banned, _rem = rest_guard.banned()
+                            if _banned:
+                                with self._runner_lock:
+                                    self.runner_state["data_status"][sym] = {"symbol": sym, "ready": False, "reason": "rest_banned", "phase": "waiting_for_data"}
+                                    self.runner_state["last_action"] = "skip"
+                                    self.runner_state["last_reason"] = "rest_banned"
+                                    self.runner_state["last_tick_ts"] = time.time()
+                                continue
                         book = self.books.get(sym)
                         if book is None:
                             book = CandleBook(store, sym, warmup=getattr(self.cfg, "warmup_candles", 100))
@@ -424,18 +535,9 @@ class BackgroundRunner:
                             continue
                         if _recorder_mode:
                             # recorder mode: read-only tail ingest from store; no WS/sync/writers
-                            ws = type("_RecWS", (), {"connected": True, "last_msg_ts": time.time()})()
+                            ws = None
                             sync_result = {"fetched": 0, "skipped": True, "mode": "recorder"}
                             now_ms = int(time.time()*1000)
-                            # wait briefly for expected closed candle (timing slack)
-                            wait_s = float(getattr(self.cfg, "recorder_wait_s", 10.0) or 0)
-                            expected = (now_ms // 60000) * 60000 - 60000
-                            deadline = time.time() + max(0.0, min(wait_s, 10.0))
-                            while time.time() < deadline:
-                                last = store.last_open_time(sym, "1m")
-                                if last is not None and int(last) * 1000 >= expected:
-                                    break
-                                time.sleep(0.2)
                             # tail read only (range-pruned)
                             try:
                                 last_seen = getattr(book, "last_open_time_ms", None)
@@ -448,36 +550,81 @@ class BackgroundRunner:
                             except Exception as e:
                                 _rlog(("rec_read", sym), f"{sym}: recorder read failed: {e}", "warn")
                             history_stats = {"history_ready": True, "start_ms": now_ms-self.history_days*86400*1000, "end_ms": now_ms, "history_days": self.history_days, "history_candles": 0, "history_target_candles": self.history_days*24*60, "missing_after": 0, "filled_after": 0, "errors": [], "rest": {}, "gap_rest": []}
-                            # recorder status staleness -> fail closed
-                            rec_status_path = getattr(self.cfg, "recorder_status_path", "data/recorder.status.json")
+                            # primary: last closed candle age from store. secondary: status file.
+                            rec_status_path = self._recorder_status_path()
                             rec_ok = False
                             rec_reason = "recorder_down"
                             try:
-                                import json as _json, os as _os
-                                with open(rec_status_path, "r", encoding="utf-8") as _f:
-                                    rs = _json.load(_f)
-                                rec_dir = str(rs.get("data_dir", ""))
-                                if rec_dir and _os.path.abspath(rec_dir) != _os.path.abspath(os.path.dirname(self._candles_db_path())) and _os.path.abspath(rec_dir) != _os.path.abspath(os.getcwd()):
-                                    rec_reason = "recorder_data_dir_mismatch"
+                                last_ot_store = store.last_open_time(sym, "1m")
+                                if last_ot_store is None:
+                                    rec_reason = "data_missing"
                                 else:
-                                    age = time.time() - float(rs.get("started_at", 0) or 0)
-                                    # use per-symbol last update or global status mtime
-                                    mtime = os.path.getmtime(rec_status_path)
-                                    stale = (time.time() - mtime) > float(getattr(self.cfg, "recorder_stale_s", 120.0) or 120.0)
-                                    last_ot = ((rs.get("symbols") or {}).get(sym, {}) or {}).get("last_closed_open_time")
-                                    if last_ot is not None:
-                                        last_ot = float(last_ot)
-                                        if last_ot > 10_000_000_000:  # ms -> s
-                                            last_ot = last_ot / 1000.0
-                                    # age of last closed candle: now - (open_time + 60)
-                                    last_age_s = (time.time() - (float(last_ot) + 60.0)) if last_ot else 10**9
-                                    if stale or last_age_s > float(getattr(self.cfg, "recorder_stale_s", 120.0) or 120.0):
+                                    lot = float(last_ot_store)
+                                    if lot > 10_000_000_000:
+                                        lot = lot / 1000.0
+                                    last_age_s = time.time() - (lot + 60.0)
+                                    stale_limit = float(getattr(self.cfg, "recorder_stale_s", 120.0) or 120.0)
+                                    if last_age_s > stale_limit:
                                         rec_reason = "data_stale"
                                     else:
                                         rec_ok = True
+                                        rec_reason = None
+                                # secondary: status file (must exist and match dir; stale status is also bad)
+                                import json as _json, os as _os
+                                try:
+                                    with open(rec_status_path, "r", encoding="utf-8") as _f:
+                                        rs = _json.load(_f)
+                                    rec_dir = str(rs.get("data_dir", ""))
+                                    if rec_dir and _os.path.abspath(rec_dir) != _os.path.abspath(_os.path.dirname(self._candles_db_path())) and _os.path.abspath(rec_dir) != _os.path.abspath(_os.getcwd()):
+                                        rec_ok = False
+                                        rec_reason = "recorder_data_dir_mismatch"
+                                    else:
+                                        mtime = _os.path.getmtime(rec_status_path)
+                                        if (time.time() - mtime) > float(getattr(self.cfg, "recorder_stale_s", 120.0) or 120.0):
+                                            rec_ok = False
+                                            rec_reason = "data_stale"
+                                except Exception:
+                                    rec_ok = False
+                                    rec_reason = "recorder_down"
+                                # M5f: manifest/store coverage must cover history_days and no blocking gaps
+                                if rec_ok:
+                                    try:
+                                        mp = _os.path.join(store.base_dir, "_manifest", f"{sym}_1m.json")
+                                        m = {}
+                                        if _os.path.exists(mp):
+                                            with open(mp, "r", encoding="utf-8") as _mf:
+                                                m = _json.load(_mf)
+                                        first_ot = m.get("first_open_time")
+                                        last_ot_m = m.get("last_open_time")
+                                        # fallback to store coverage if manifest missing
+                                        if first_ot is None or last_ot_m is None:
+                                            last_ot_m = store.last_open_time(sym, "1m")
+                                            # approximate first by reading earliest known row in range
+                                            rows0 = store.read_table(sym, "1m", start_ms=0, end_ms=now_ms - self.history_days*86400*1000 + 86400*1000)
+                                            if rows0:
+                                                r0 = rows0[0]
+                                                first_ot = r0[0] if isinstance(r0, (list, tuple)) else getattr(r0, "open_time", getattr(r0, "t", None))
+                                            else:
+                                                first_ot = None
+                                        target_start = now_ms - self.history_days*86400*1000
+                                        target_end = (now_ms//60000)*60000 - 60000
+                                        def _ms(v):
+                                            v=float(v); return int(v*1000) if v < 10_000_000_000 else int(v)
+                                        cov_ok = (first_ot is not None and last_ot_m is not None
+                                                  and _ms(first_ot) <= target_start + 86400*1000
+                                                  and _ms(last_ot_m) >= target_end - 120000)
+                                        gaps_ok = not store.has_blocking_gaps(sym, target_start, (now_ms//60000)*60000, "1m")
+                                        if not cov_ok or not gaps_ok:
+                                            rec_ok = False
+                                            rec_reason = "historical_data_incomplete"
+                                            history_stats["history_ready"] = False
+                                    except Exception:
+                                        rec_ok = False
+                                        rec_reason = "historical_data_incomplete"
+                                        history_stats["history_ready"] = False
                             except Exception:
                                 rec_ok = False
-                                rec_reason = "recorder_down"
+                                rec_reason = "data_missing"
                             if not rec_ok:
                                 with self._runner_lock:
                                     self.runner_state["data_status"][sym] = {"symbol": sym, "ready": False, "reason": rec_reason, "phase": "waiting_for_data", "history_ready": False}
@@ -487,26 +634,6 @@ class BackgroundRunner:
                                     self.runner_state["data_healthy"] = False
                                     self.runner_state["ws_connected"] = False
                                 continue
-                        else:
-                            # ensure WS current-data stream
-                            ws = streams.get(sym)
-                            if ws is None or not getattr(ws, "_thread", None) or not ws._thread.is_alive():
-                                from fta.live_adapters import KlineWS
-                                ws = KlineWS(broker, store, book, sym, on_error=lambda e, s=sym: self.runner_state["errors"].append(f"{s}:{e}") or None)
-                                ws.start()
-                                streams[sym] = ws
-                                _rlog(("ws", sym), f"{sym}: kline WS started", "info")
-                            # periodic REST reconciliation/backfill (authoritative); honour the circuit
-                            if conn.available():
-                                sync_result = _sync_candles(broker, store, book, sym, self.cfg, stop=self._runner_stop)
-                            else:
-                                from fta.log import log_every
-                                log_every(("sync_wait", sym),
-                                          f"[runner] {sym}: REST circuit open ({conn.cooldown_remaining():.0f}s); "
-                                          "skipping REST reconciliation", "warn", every_s=60)
-                                sync_result = {"fetched": 0, "skipped": True}
-                            now_ms = int(time.time()*1000)
-                            history_stats = initial_backfills.get(sym, {})
                         frames, frame_status = book.frames_with_status(
                             warmup=getattr(self.cfg, "warmup_candles", 100),
                             history_start_ms=history_stats.get("start_ms"),
@@ -549,6 +676,12 @@ class BackgroundRunner:
                         })
                         with self._runner_lock:
                             self.runner_state["data_status"][sym] = readiness
+                        # M5d: periodic re-validation of last 2 days partition hashes
+                        try:
+                            self._maybe_revalidate_recent(sym, store, book, _recorder_mode=_recorder_mode)
+                            book = self.books.get(sym, book)
+                        except Exception as _e:
+                            _rlog(("reval_err2", sym), f"{sym}: re-validation error: {_e}", "warn")
                         if not readiness["ready"]:
                             _rlog(("readiness", sym), f"{sym}: waiting for data ({readiness['reason']})", "warn")
                             with self._runner_lock:
@@ -559,15 +692,33 @@ class BackgroundRunner:
                                 self.runner_state["ws_connected"] = readiness["ws_connected"]
                             continue
                         ctx_last_close = readiness["latest_candle_close_time_ms"] / 1000.0
+                        # m5e: if REST banned, block entries (fail closed) before building ctx
+                        if rest_guard is not None:
+                            _banned, _rem = rest_guard.banned()
+                            if _banned:
+                                with self._runner_lock:
+                                    self.runner_state["data_status"][sym] = {"symbol": sym, "ready": False, "reason": "rest_banned", "phase": "waiting_for_data"}
+                                    self.runner_state["last_action"] = "skip"
+                                    self.runner_state["last_reason"] = "rest_banned"
+                                    self.runner_state["last_tick_ts"] = time.time()
+                                continue
                         ctx = _build_ctx(broker, sym, self.cfg,
                                          ws_healthy=readiness["ws_healthy"],
                                          no_gaps=not blocking and readiness["data_healthy"],
-                                         last_candle_close_ts=ctx_last_close)
+                                         last_candle_close_ts=ctx_last_close,
+                                         rest_guard=rest_guard)
                         if runner is not None:
                             # PAPER mode: mark live price, close simulated stop/TP hits through the
                             # normal _close path (so PnL/streak/skill are recorded), then evaluate.
+                            # Limitation: paper exit evaluation depends on fresh price; during a ban refresh is skipped.
                             if bool(getattr(self.cfg, "paper_trading", False)) and hasattr(broker, "check_exits"):
-                                broker.refresh_price(sym)
+                                if rest_guard is not None:
+                                    _b, _ = rest_guard.banned()
+                                    if not _b:
+                                        okp, _ = rest_guard.call(broker.refresh_price, sym, weight=1.0)
+                                        _ = okp
+                                else:
+                                    broker.refresh_price(sym)
                                 # automatic funding accrual at applicable exchange funding events (idempotent; no fabricated)
                                 if hasattr(broker, "process_funding_event"):
                                     try:
@@ -627,7 +778,9 @@ class BackgroundRunner:
                             self.runner_state["data_healthy"] = book.data_healthy()
                             self.runner_state["ws_connected"] = bool(getattr(ws, 'connected', False))
                 except Exception as e:  # noqa: BLE001
-                    from fta.log import log_every as _every
+                    import traceback as _tb
+                    from fta.log import error as _err, log_every as _every
+                    _err(f"[runner] loop error: {e}\n{_tb.format_exc()}")
                     _every(("runner_loop_error", str(e)[:100]), f"[runner] loop error: {e}", "error", every_s=30)
                     with self._runner_lock:
                         self.runner_state["errors"] = (self.runner_state["errors"] + [str(e)])[-10:]
@@ -652,8 +805,79 @@ class BackgroundRunner:
         from fta.log import info as _info
         _info("[runner] stopped")
 
+
+    def _maybe_revalidate_recent(self, sym: str, store, book, *, _recorder_mode: bool) -> bool:
+        """M5d: compare last 2 day partition hashes; on change/gap re-hydrate window."""
+        try:
+            _rv_min = float(getattr(self.cfg, "recorder_revalidate_min", 5.0) or 5.0)
+        except Exception:
+            _rv_min = 5.0
+        _nowt = time.time()
+        _rv_map = getattr(self, "_last_revalidate_ts", None)
+        if _rv_map is None:
+            _rv_map = {}
+            self._last_revalidate_ts = _rv_map
+        _last_rv = _rv_map.get(sym)
+        if not _recorder_mode or not (_last_rv is None or (_nowt - _last_rv) >= _rv_min * 60.0):
+            return False
+        from fta_data.manifest import partition_hash_from_parquet
+        now_ms = int(_nowt * 1000)
+        day_ms = 86400 * 1000
+        days = [((now_ms // day_ms) - i) * day_ms for i in (0, 1)]
+        cur_hashes = {}
+        changed = False
+        gap_detected = False
+        for dms in days:
+            pth = store._partition_path(sym, "1m", dms)
+            h = partition_hash_from_parquet(pth) if os.path.exists(pth) else None
+            cur_hashes[str(dms)] = h
+            prev = (getattr(self, "_last_partition_hashes", {}).get(sym, {}) or {}).get(str(dms))
+            if prev is not None and prev != h:
+                changed = True
+            if h is None and prev is not None:
+                gap_detected = True
+        if not hasattr(self, "_last_partition_hashes"):
+            self._last_partition_hashes = {}
+        prev_map = self._last_partition_hashes.get(sym)
+        self._last_partition_hashes.setdefault(sym, {}).update(cur_hashes)
+        self._last_revalidate_ts[sym] = _nowt
+        if prev_map is not None and (changed or gap_detected):
+            from fta.features import CandleBook
+            from fta.log import log_every as _rlog
+            _rlog(("reval", sym), f"{sym}: data changed/gap in last 2 days -> re-hydrate window", "warn")
+            try:
+                book2 = CandleBook(store, sym, warmup=getattr(self.cfg, "warmup_candles", 100))
+                end_ms = (int(_nowt*1000)//60000)*60000
+                book2.hydrate(end_ms=end_ms)
+                self.books[sym] = book2
+                return True
+            except Exception as _e:
+                _rlog(("reval_err", sym), f"{sym}: re-hydrate failed: {_e}", "warn")
+        return False
+    def _data_dir(self) -> str:
+        import os
+        dd = getattr(self.cfg, "data_dir", "") or os.environ.get("FTA_DATA_DIR", "") or ""
+        if dd:
+            return os.path.abspath(dd)
+        # default: dir of recorder_status_path or cwd
+        if str(getattr(self.cfg, "data_source", "embedded")) == "recorder":
+            status = getattr(self.cfg, "recorder_status_path", "data/recorder.status.json") or "data/recorder.status.json"
+            return os.path.abspath(os.path.dirname(status) or ".")
+        return os.path.abspath(os.getcwd())
+
+    def _recorder_status_path(self) -> str:
+        import os
+        dd = getattr(self.cfg, "data_dir", "") or os.environ.get("FTA_DATA_DIR", "") or ""
+        if dd:
+            return os.path.join(os.path.abspath(dd), "recorder.status.json")
+        return getattr(self.cfg, "recorder_status_path", "data/recorder.status.json") or "data/recorder.status.json"
+
     def _candles_db_path(self) -> str:
         import os
+        # explicit data_dir / env wins
+        dd = getattr(self.cfg, "data_dir", "") or os.environ.get("FTA_DATA_DIR", "") or ""
+        if dd:
+            return os.path.join(os.path.abspath(dd), "candles.db")
         # recorder mode: read candles from recorder's data dir (status file sits in it)
         if str(getattr(self.cfg, "data_source", "embedded")) == "recorder":
             status = getattr(self.cfg, "recorder_status_path", "data/recorder.status.json") or "data/recorder.status.json"

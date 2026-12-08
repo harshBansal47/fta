@@ -450,7 +450,22 @@ class CandleStore:
 
     def fetch_range(self, symbol: str, start_ms: int, end_ms: int, interval: str = "1m") -> List[Candle]:
         out = []
+        day_start = (int(start_ms) // 86400000) * 86400000
+        day_end = (int(end_ms) // 86400000) * 86400000
         for p in self._iter_partition_paths(symbol, interval):
+            # prune by partition day when possible
+            try:
+                base = os.path.basename(p)
+                if base.startswith("day=") and base.endswith(".parquet"):
+                    day_str = base[4:-8]
+                    # day_str like 2026-12-08
+                    import datetime as _dt
+                    d = _dt.datetime.strptime(day_str, "%Y-%m-%d").replace(tzinfo=_dt.timezone.utc)
+                    pms = int(d.timestamp() * 1000)
+                    if pms + 86400000 <= day_start or pms > day_end:
+                        continue
+            except Exception:
+                pass
             try:
                 table = pq.read_table(p)
             except Exception as e:                      # noqa: BLE001

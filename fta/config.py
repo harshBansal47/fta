@@ -171,10 +171,13 @@ class Config:
     })
 
     # --- data source (split) ---
-    data_source: str = "recorder"  # "recorder" default (ds-switch); "embedded" selectable for one release
+    data_source: str = "recorder"  # recorder-only: engine reads data; recorder collects WS/REST
+    data_dir: str = ""  # if set, candles/status live here; env FTA_DATA_DIR overrides default
     recorder_status_path: str = "data/recorder.status.json"
     recorder_stale_s: float = 120.0
     recorder_wait_s: float = 10.0
+    recorder_revalidate_min: float = 5.0
+    rest_weight_budget_per_min: float = 300.0
 
     # --- API key safety (design doc 7; keys provided later via env, NEVER in config file) ---
     api_key_env: str = "BINANCE_API_KEY"
