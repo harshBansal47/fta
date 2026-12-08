@@ -287,7 +287,7 @@ def test_stop_runner_actually_stops_thread_and_build(tmp_path, monkeypatch):
         def reconciliation_snapshot(self, symbols=None):
             return {"positions": [], "open_orders": [], "open_algo_orders": []}
 
-    cfg = Config(symbols=(SYM,), testnet=True)
+    cfg = Config(symbols=(SYM,), testnet=True, data_source="embedded")
     ex = ExecutionService(B({}, fail=True), cfg, log=lambda *_: None, sleep=lambda *_: None)
     app = Application(cfg, ex)
     c = TestClient(create_gui_app(app=app, skills_root="skills", memory_db=":memory:",
@@ -298,6 +298,11 @@ def test_stop_runner_actually_stops_thread_and_build(tmp_path, monkeypatch):
     assert r.status_code == 200 and r.json()["ok"] is True
     assert r.json()["status"]["thread_alive"] is False
     assert c.get("/api/runner/status").json()["running"] is False
+    # build worker polls stop every 10ms; allow it to observe after stop
+    for _ in range(200):
+        if seen["stopped"]:
+            break
+        _t.sleep(0.01)
     assert seen["stopped"] is True                     # build observed the stop signal
 
 
