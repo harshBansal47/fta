@@ -66,8 +66,11 @@ def migrate(data_dir: str, *, apply: bool = False) -> dict:
             before = len(rows)
             # re-ingest via store merge/dedupe
             store = CandleStore(path=os.path.join(data_dir, "candles.db"))
-            # normalize rows into Candle-like write path
-            from fta.indicators import Candle
+            # normalize rows into Candle-like write path (no fta imports)
+            class _C:
+                __slots__ = ('t','o','h','l','c','v')
+                def __init__(self, t,o,h,l,c,v):
+                    self.t=t; self.o=o; self.h=h; self.l=l; self.c=c; self.v=v
             candles = []
             for r in rows:
                 ot = r.get('open_time') or r.get('t')
@@ -79,7 +82,7 @@ def migrate(data_dir: str, *, apply: bool = False) -> dict:
                 l = r.get('l', r.get('low'))
                 c = r.get('c', r.get('close'))
                 v = r.get('v', r.get('volume', 0))
-                candles.append(Candle(t=ot//1000, o=float(o), h=float(h), l=float(l), c=float(c), v=float(v or 0)))
+                candles.append(_C(t=ot//1000, o=float(o), h=float(h), l=float(l), c=float(c), v=float(v or 0)))
             store.write_many(candles, upper, interval, source='migration')
             store.flush(); store.close()
             # verify row count
