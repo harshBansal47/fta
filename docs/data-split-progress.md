@@ -130,3 +130,10 @@
 - Tests (Python 3.13.13): `timeout 120 .venv/bin/python -m pytest tests/test_m5d_revalidate.py -q` => `2 passed, 1 warning in 5.15s`
 - Disable-and-fail evidence (safety: rehydrate on change): disabled rehydrate branch (`if False and prev_map is not None ...`) (not committed), then `pytest tests/test_m5d_revalidate.py -q` => `2 failed, 1 warning in 5.13s`. Restored => `2 passed, 1 warning in 5.14s`.
 - Gates: G1 not rerun as full fresh-clone this item; G2 unchanged; G3 ok; G5 tmp paths.
+
+## M5f history readiness (manifest/store coverage + no blocking gaps)
+- Commit: (pending)
+- Files: `fta/gui_runner.py` (recorder-mode readiness requires history coverage + no blocking gaps; manifest preferred, fallback to store coverage when manifest missing).
+- Tests (Python 3.13.13): `timeout 120 .venv/bin/python -m pytest tests/test_m5f_history_readiness.py -q` => `2 passed, 1 warning in 4.09s`
+- Disable-and-fail evidence: disabled coverage/gap check (not committed) => `test_not_ready_when_history_missing` FAILED (1 failed, 1 warning in 2.25s). Restored => `2 passed, 1 warning in 4.11s`.
+- Gates: G1 not rerun as full fresh-clone this item; G2 unchanged; G3 ok; G5 tmp paths.

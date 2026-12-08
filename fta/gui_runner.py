@@ -586,6 +586,42 @@ class BackgroundRunner:
                                 except Exception:
                                     rec_ok = False
                                     rec_reason = "recorder_down"
+                                # M5f: manifest/store coverage must cover history_days and no blocking gaps
+                                if rec_ok:
+                                    try:
+                                        mp = os.path.join(store.base_dir, "_manifest", f"{sym}_1m.json")
+                                        m = {}
+                                        if os.path.exists(mp):
+                                            with open(mp, "r", encoding="utf-8") as _mf:
+                                                m = _json.load(_mf)
+                                        first_ot = m.get("first_open_time")
+                                        last_ot_m = m.get("last_open_time")
+                                        # fallback to store coverage if manifest missing
+                                        if first_ot is None or last_ot_m is None:
+                                            last_ot_m = store.last_open_time(sym, "1m")
+                                            # approximate first by reading earliest known row in range
+                                            rows0 = store.read_table(sym, "1m", start_ms=0, end_ms=now_ms - self.history_days*86400*1000 + 86400*1000)
+                                            if rows0:
+                                                r0 = rows0[0]
+                                                first_ot = r0[0] if isinstance(r0, (list, tuple)) else getattr(r0, "open_time", getattr(r0, "t", None))
+                                            else:
+                                                first_ot = None
+                                        target_start = now_ms - self.history_days*86400*1000
+                                        target_end = (now_ms//60000)*60000 - 60000
+                                        def _ms(v):
+                                            v=float(v); return int(v*1000) if v < 10_000_000_000 else int(v)
+                                        cov_ok = (first_ot is not None and last_ot_m is not None
+                                                  and _ms(first_ot) <= target_start + 86400*1000
+                                                  and _ms(last_ot_m) >= target_end - 120000)
+                                        gaps_ok = not store.has_blocking_gaps(sym, target_start, (now_ms//60000)*60000, "1m")
+                                        if not cov_ok or not gaps_ok:
+                                            rec_ok = False
+                                            rec_reason = "historical_data_incomplete"
+                                            history_stats["history_ready"] = False
+                                    except Exception:
+                                        rec_ok = False
+                                        rec_reason = "historical_data_incomplete"
+                                        history_stats["history_ready"] = False
                             except Exception:
                                 rec_ok = False
                                 rec_reason = "data_missing"
