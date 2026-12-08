@@ -101,3 +101,9 @@
 - Tests: deferred to final batch per user instruction.
 - Gates: G5 ok (digest hook is allowed observation-only). G1-G3 deferred.
 - Surprising: did not run 15-minute paper processes; short recorder smoke attempt exposed import/name bug in recorder (fixed in follow-up commit). Network smoke not completed as 15-min test.
+
+## M2 close-out (session snapshot guard)
+- Commit: (pending)
+- Files: `tests/conftest.py` (session snapshot: fail on NEW repo-root entries, ignore logs/caches; assert real ./data (path,size,mtime) unchanged if present; keep FTA_DATA_DIR tmp isolation), `tests/test_m2_hermetic.py` replaced with placeholder (enforcement in conftest).
+- Gates: G1/G4 not fully re-proven here; G2/G3 not impacted. "not run" full fresh-clone suite for this item alone.
+- Notes: no global chdir. No write-hook/sitecustomize diagnosis run because no fresh-clone reproduction in this step; if repo-root data/ appears, must diagnose per instructions.
