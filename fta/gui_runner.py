@@ -422,6 +422,28 @@ class BackgroundRunner:
                     broker = getattr(self.app.execution, "b", None) or getattr(self.app.execution, "broker", None)
                     if broker is None or self.app is None:
                         raise RuntimeError("no broker/app wired")
+                    # M5b: bounded wait once per tick across symbols; skip when already stale
+                    if _recorder_mode and syms and not self._runner_stop.is_set():
+                        try:
+                            _sym0 = syms[0]
+                            _last0 = store.last_open_time(_sym0, "1m")
+                            if _last0 is not None:
+                                _lot0 = float(_last0)
+                                _lot0 = _lot0/1000.0 if _lot0 > 10_000_000_000 else _lot0
+                                _stale_limit = float(getattr(self.cfg, "recorder_stale_s", 120.0) or 120.0)
+                                if (time.time() - (_lot0 + 60.0)) <= _stale_limit:
+                                    _wait_s = max(0.0, min(float(getattr(self.cfg, "recorder_wait_s", 10.0) or 10.0), 10.0))
+                                    _expected = ((int(time.time()*1000) // 60000) * 60000 - 60000) / 1000.0
+                                    _deadline = time.time() + _wait_s
+                                    while not self._runner_stop.is_set() and time.time() < _deadline:
+                                        _cur = store.last_open_time(_sym0, "1m")
+                                        if _cur is not None:
+                                            _cv = float(_cur); _cv = _cv/1000.0 if _cv > 10_000_000_000 else _cv
+                                            if _cv >= _expected:
+                                                break
+                                        self._runner_stop.wait(0.2)
+                        except Exception:
+                            pass
                     for sym in syms:
                         if self._runner_stop.is_set():
                             break
