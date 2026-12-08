@@ -137,3 +137,10 @@
 - Tests (Python 3.13.13): `timeout 120 .venv/bin/python -m pytest tests/test_m5f_history_readiness.py -q` => `2 passed, 1 warning in 4.09s`
 - Disable-and-fail evidence: disabled coverage/gap check (not committed) => `test_not_ready_when_history_missing` FAILED (1 failed, 1 warning in 2.25s). Restored => `2 passed, 1 warning in 4.11s`.
 - Gates: G1 not rerun as full fresh-clone this item; G2 unchanged; G3 ok; G5 tmp paths.
+
+## M6 engine recorder-mode tests
+- Commit: (pending)
+- Files: `tests/test_m6_engine_recorder.py` (recorder stopped->recorder_down; dir mismatch blocked; missing store->data_missing; engine never takes writer lock in recorder mode; smoke in both modes; per-symbol per-minute data cost measured on 365d/1440 rows/day), `packages/fta-data/src/fta_data/store.py` (range-prune fetch_range by partition day for tail reads).
+- Tests (Python 3.13.13): `timeout 300 .venv/bin/python -m pytest tests/test_m6_engine_recorder.py -q` => `7 passed, 1 warning in 44.93s`
+- Perf: before prune `read_ms 1554.91 ... total 1915.47ms` (inline script, 365d*1440 rows). After prune: `read_ms 7.68 merge_ms 14.13 frames_ms 356.41 total 378.21ms`; perf test (read+merge) => `1 passed, 1 warning in 37.58s`.
+- Gates: G1 not rerun as full fresh-clone this item; G2 unchanged; G3 ok; G5 tmp paths.
