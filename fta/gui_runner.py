@@ -288,6 +288,18 @@ class BackgroundRunner:
             # Same trading behaviour in testnet and live: only endpoint + credentials differ.
             # Agent participation is controlled by agent_enabled / agent_advisory_mode in Inputs.
             mode = "agent" if self.cfg.agent_enabled else "rules_only"
+            # Hybrid AI path: shadow records AI proposals while keeping legacy execution;
+            # ai_paper executes AI proposals through the SAME paper execution + risk path.
+            ai_analyst = None
+            ai_recorder = None
+            if str(getattr(self.cfg, "decision_mode", "rules")) in ("shadow", "ai_paper"):
+                from fta.ai_analyst import AIAnalyst
+                from fta.ai_recording import AIRecorder
+                rec_path = str(getattr(self.cfg, "ai_record_path", "") or "")
+                if rec_path:
+                    ai_recorder = AIRecorder(rec_path)
+                ai_analyst = AIAnalyst.from_config(self.cfg, recorder=ai_recorder,
+                                                   budget=getattr(self.app, "budget", None))
             # RECOVERY before any new entry: PaperBroker restored -> RiskManager restored -> reconcile -> exposure rebuilt;
             # no new trading decision before all required recovery steps succeed; failure -> halt. No live-order path added.
             if self.app is not None and hasattr(self.app, "startup_checks") and not getattr(self.app, "_started", False):
@@ -304,6 +316,7 @@ class BackgroundRunner:
                             budget=getattr(self.app, "budget", None),
                             memory=self.mem,
                             mode=mode,
+                            ai_analyst=ai_analyst, ai_recorder=ai_recorder,
                             alerts=Alerts(sink=lambda k, m: self.alerts.append({"t": int(time.time() * 1000), "kind": k, "message": m})))
         except Exception as e:  # noqa: BLE001
             with self._runner_lock:

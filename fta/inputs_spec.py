@@ -43,6 +43,7 @@ CHOICES = {
     "stop_order_type": ["STOP_MARKET", "STOP"],
     "take_profit_order_type": ["TAKE_PROFIT_MARKET", "TAKE_PROFIT"],
     "data_source": ["recorder"],
+    "decision_mode": ["rules", "shadow", "ai_paper"],
 }
 
 # Write-only pseudo fields: credentials go to the LOCAL gitignored secrets JSON, never to Config.
@@ -104,6 +105,12 @@ _FULL_SECTIONS = [
       "skill_auto_rollback_floor", "skill_auto_rollback_window",
       "max_promotions_per_skill_per_day", "max_skill_promotion_stage", "automatic_skill_promotion",
       "skill_bounds", "skill_param_to_config"]),
+    ("ai_decision", "AI decision path",
+     "rules (legacy) / shadow (record AI, execute rules) / ai_paper (AI proposals, PAPER ONLY). "
+     "Risk engine always has final veto; live trading is never enabled by this path.",
+     ["decision_mode", "ai_primary_timeframe", "ai_context_timeframes", "ai_entry_timeframe",
+      "ai_prompt_version", "ai_model", "ai_proposal_ttl_s", "ai_min_confidence",
+      "ai_record_path", "ai_last_candle_dedupe"]),
     ("execution", "Execution",
      "Order type, retries, rate-limit backoff, protection audit, stop/TP order types.",
      ["prefer_limit_entries", "order_retry_max", "rate_limit_backoff_base_s",
@@ -205,6 +212,17 @@ FIELD_HELP = {
     "api_key_env": "Name of env var holding API key (not the key itself).",
     "api_secret_env": "Name of env var holding API secret (not the secret itself).",
     "atr_ratio_range": "Volatility sanity vs own recent average, as two numbers: lo,hi.",
+    "decision_mode": "rules = legacy deterministic path. shadow = record AI proposals but execute rules. "
+                     "ai_paper = AI proposals execute in PAPER mode only (config rejects it unless paper_trading=true).",
+    "ai_primary_timeframe": "Primary decision timeframe used by the analyst (default 15m).",
+    "ai_context_timeframes": "Higher-timeframe directional context only (default 1h,4h).",
+    "ai_entry_timeframe": "Short timeframe for entry precision; not a separate signal source.",
+    "ai_prompt_version": "Recorded with every AI request/response for reproducibility.",
+    "ai_model": "Model id used by the unified AI analyst provider.",
+    "ai_proposal_ttl_s": "Maximum age of an AI proposal before it is rejected.",
+    "ai_min_confidence": "Structural confidence floor (0 = record only; no arbitrary gate).",
+    "ai_record_path": "JSONL file for requests, responses, proposals and rejections (empty = off).",
+    "ai_last_candle_dedupe": "Analyse once per completed candle, not every loop tick.",
 }
 
 _FIELDS_BY_NAME = {f.name: f for f in dataclasses.fields(Config)}

@@ -30,7 +30,8 @@ MODES = {"backtest", "rules_only", "advisory", "agent"}
 class Runner:
     def __init__(self, cfg: Config, execution: ExecutionService, risk: Optional[RiskManager] = None,
                  agent=None, registry: Optional[SkillRegistry] = None, budget: Optional[BudgetGuard] = None,
-                 alerts: Optional[Alerts] = None, mode: str = "rules_only", memory=None):
+                 alerts: Optional[Alerts] = None, mode: str = "rules_only", memory=None,
+                 ai_analyst=None, ai_recorder=None):
         if mode not in MODES:
             raise ValueError(f"unknown mode {mode}")
         self.cfg = cfg; self.mode = mode
@@ -40,6 +41,9 @@ class Runner:
         self.budget = budget or BudgetGuard(daily_cap_usd=cfg.daily_api_budget_usd, on_exhausted=cfg.on_budget_exhausted)
         self.alerts = alerts or Alerts(sink=lambda *_: None)
         self.memory = memory
+        self.ai_analyst = ai_analyst          # unified analyst; MUST be injected for AI modes (never silent fallback)
+        self.ai_recorder = ai_recorder or getattr(ai_analyst, "recorder", None)
+        self._ai_last_close_ts: dict = {}
         if memory is not None and getattr(self.execution, "memory", None) is None:
             self.execution.memory = memory          # persistent SQLite -> known own across restart (req1)
         self._apply_mode()
@@ -63,6 +67,105 @@ class Runner:
              extra_size_factor=1.0, skill_perf=None) -> dict:
         from fta.log import debug
         debug(f"tick {symbol} mode={self.mode} agent_enabled={self.agent_enabled} advisory={self.advisory}")
+        if str(getattr(self.cfg, "decision_mode", "rules")) in ("shadow", "ai_paper"):
+            return self._tick_ai(symbol, frames, ctx, filters=filters)
+        return self._tick_legacy(symbol, frames, ctx, filters=filters, agent_choice=agent_choice,
+                                 extra_size_factor=extra_size_factor, skill_perf=skill_perf)
+
+    # ---------------- unified AI decision path (shadow -> explicit paper flag) ----------------
+    def _ai_record(self, event: str, **fields) -> None:
+        if self.ai_recorder is not None:
+            self.ai_recorder.record(event, **fields)
+
+    def _legacy_candidate(self, symbol: str, frames: dict, ctx: MarketCtx, filters=None) -> dict:
+        """Read-only legacy evaluation for shadow comparison (no agent, no risk state change, no execution)."""
+        state = self.risk.state
+        situation = build_situation(symbol, frames, ctx, self.cfg)
+        selection = None
+        eff_cfg = self.cfg
+        if self.registry is not None:
+            selection = select_skill(self.registry, situation)
+            if selection.chosen is not None:
+                eff_cfg = apply_skill_params(self.cfg, selection.chosen)
+        cand = evaluate(symbol, frames, ctx, state, eff_cfg, filters=filters, rules_only=True)
+        if isinstance(cand, Candidate):
+            return {"action": "legacy_candidate", "side": cand.side, "entry": cand.entry,
+                    "stop": cand.stop, "target": cand.target, "score": cand.score}
+        return {"action": "legacy_skip", "reason": str(cand),
+                "skill_reason": getattr(selection, "reason", None) if selection else None}
+
+    def _tick_ai(self, symbol: str, frames: dict, ctx: MarketCtx, *, filters=None) -> dict:
+        """AI-primary tick. No fallback to rules when AI is unavailable/invalid."""
+        from fta.log import warn as _warn
+        from fta.market_snapshot import build_market_snapshot
+        from fta.ai_proposal import validate_ai_proposal, proposal_to_candidate
+
+        mode = str(getattr(self.cfg, "decision_mode", "rules"))
+        symbol = str(symbol).upper()
+        last_ts = float(getattr(ctx, "last_candle_close_ts", 0.0))
+        if getattr(self.cfg, "ai_last_candle_dedupe", True) and self._ai_last_close_ts.get(symbol) == last_ts:
+            return {"action": "skip", "reason": "ai_duplicate_candle", "symbol": symbol}
+        self._ai_last_close_ts[symbol] = last_ts
+        snapshot = build_market_snapshot(symbol, frames, ctx, self.cfg,
+                                         open_positions=list(getattr(self.risk.state, "positions", []) or []),
+                                         risk_state=self.risk.state)
+        if self.ai_analyst is None:
+            self._ai_record("ai_unavailable", symbol=symbol, snapshot_hash=snapshot["snapshot_hash"],
+                            mode=mode, reason="ai_analyst_not_configured")
+            return {"action": "skip", "reason": "ai_analyst_unavailable", "symbol": symbol}
+        analysis = self.ai_analyst.analyze(snapshot)
+        if not analysis.get("ok"):
+            reason = "ai_error:" + str(analysis.get("error"))[:80]
+            self._ai_record("ai_proposal_rejected", symbol=symbol, snapshot_hash=snapshot["snapshot_hash"],
+                            mode=mode, reason=reason)
+            return {"action": "skip", "reason": reason, "symbol": symbol}
+        ok, vreason, proposal = validate_ai_proposal(analysis.get("raw"), snapshot, self.cfg)
+        if not ok or proposal is None:
+            reason = "ai_rejected:" + str(vreason)
+            self._ai_record("ai_proposal_rejected", symbol=symbol, snapshot_hash=snapshot["snapshot_hash"],
+                            mode=mode, reason=reason, raw=analysis.get("raw"))
+            return {"action": "skip", "reason": reason, "symbol": symbol}
+        self._ai_record("ai_proposal_accepted", symbol=symbol, snapshot_hash=snapshot["snapshot_hash"],
+                        mode=mode, proposal=proposal.__dict__, cost_usd=analysis.get("cost_usd", 0.0))
+
+        if mode == "shadow":
+            comparison = self._legacy_candidate(symbol, frames, ctx, filters=filters)
+            self._ai_record("ai_shadow_compare", symbol=symbol, snapshot_hash=snapshot["snapshot_hash"],
+                            ai=proposal.__dict__, legacy=comparison)
+            return self._tick_legacy(symbol, frames, ctx, filters=filters)
+
+        # ai_paper (config guarantees paper_trading=True)
+        if proposal.decision == "NO_TRADE":
+            self._ai_record("ai_outcome", symbol=symbol, reason="ai_no_trade", proposal=proposal.__dict__)
+            return {"action": "skip", "reason": "ai_no_trade", "symbol": symbol}
+        risk_factor = 1.0
+        if proposal.suggested_risk_pct is not None and self.cfg.risk_per_trade_pct > 0:
+            risk_factor = min(1.0, float(proposal.suggested_risk_pct) / float(self.cfg.risk_per_trade_pct))
+        ok2, reason2, cand = proposal_to_candidate(proposal, ctx, self.cfg, filters=filters,
+                                                    risk_factor=risk_factor)
+        if not ok2 or cand is None:
+            self._ai_record("ai_proposal_rejected", symbol=symbol, reason="candidate:" + str(reason2),
+                            proposal=proposal.__dict__)
+            return {"action": "skip", "reason": "ai_candidate:" + str(reason2), "symbol": symbol}
+        veto = self.risk.check_open(symbol, cand.side, cand.sizing, now=ctx.now)
+        if veto:
+            self._veto(symbol, "enter", veto)
+            self._ai_record("ai_risk_veto", symbol=symbol, reason=veto, proposal=proposal.__dict__)
+            return {"action": "veto", "reason": veto, "symbol": symbol}
+        if not self.execution.open_trade(cand):
+            self.alerts.stop_placement_failure(symbol)
+            self._ai_record("ai_outcome", symbol=symbol, reason="execution_failed", proposal=proposal.__dict__)
+            return {"action": "execution_failed", "symbol": symbol}
+        self.risk.on_fill_open(symbol, cand.side, cand.sizing.margin, cand.sizing.risk_usd)
+        self._ai_record("ai_outcome", symbol=symbol, reason="entered", proposal=proposal.__dict__,
+                        entry=cand.entry, stop=cand.stop, target=cand.target, qty=cand.sizing.qty)
+        # No skill selection in the AI primary path; paper execution/monitor stay unchanged.
+        return {"action": "entered", "candidate": cand, "ai_proposal": proposal.__dict__,
+                "symbol": symbol}
+
+    def _tick_legacy(self, symbol: str, frames: dict, ctx: MarketCtx, *, filters=None, agent_choice=None,
+                     extra_size_factor=1.0, skill_perf=None) -> dict:
+        """Preserved legacy deterministic path (used by rules and shadow modes)."""
         state = self.risk.state
         situation = build_situation(symbol, frames, ctx, self.cfg, skill_perf=skill_perf or {})
         # ---- skill selection (appended req 4) ----

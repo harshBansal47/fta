@@ -127,6 +127,17 @@ class Config:
     starter_budget_usd: float = 5.0             # fixed starter budget first weeks (paper/tiny live)
     rules_only_if_pnl_negative: bool = True     # negative trailing net PnL -> floor + cheaper + rules-only
 
+    # --- hybrid AI decision path (shadow -> explicit paper flag; NEVER live) ---
+    decision_mode: str = "rules"                # rules | shadow | ai_paper (default: unchanged legacy)
+    ai_primary_timeframe: str = "15m"           # primary decision timeframe (spec: 15m)
+    ai_context_timeframes: tuple = ("1h", "4h") # higher-timeframe directional context
+    ai_entry_timeframe: str = "5m"              # shorter timeframe for entry precision only
+    ai_prompt_version: str = "v1"               # recorded with every request/response
+    ai_model: str = "claude-3-5-haiku-latest"   # model id for the unified AI analyst (configurable)
+    ai_proposal_ttl_s: float = 300.0            # proposal expiry window
+    ai_min_confidence: float = 0.0              # structural floor; 0 = record-only (no arbitrary gate)
+    ai_record_path: str = ""                    # JSONL path for requests/proposals/rejections (empty = off)
+    ai_last_candle_dedupe: bool = True          # one analyst call per completed candle
 
     # --- skills & memory (design doc 9) ---
     min_trades_for_skill_change: int = 30       # minimum sample size before any rule change
@@ -230,6 +241,18 @@ class Config:
         # agent-written-code + advisory invariants are config-level but safety-fixed
         if self.max_stop_liq_fraction <= 0 or self.max_stop_liq_fraction > 1:
             raise ConfigError("max_stop_liq_fraction must be 0<x<=1")
+        # --- hybrid AI path invariants: never enable live trading via AI ---
+        if self.decision_mode not in ("rules", "shadow", "ai_paper"):
+            raise ConfigError("decision_mode must be rules, shadow or ai_paper")
+        if self.decision_mode == "ai_paper" and not self.paper_trading:
+            raise ConfigError("ai_paper requires paper_trading=True; AI cannot enable live trading")
+        for tf in (self.ai_primary_timeframe, self.ai_entry_timeframe, *self.ai_context_timeframes):
+            if tf not in TIMEFRAMES:
+                raise ConfigError(f"AI timeframe {tf!r} is not a known timeframe")
+        if self.ai_proposal_ttl_s <= 0:
+            raise ConfigError("ai_proposal_ttl_s must be > 0")
+        if not (0.0 <= self.ai_min_confidence <= 1.0):
+            raise ConfigError("ai_min_confidence must be 0..1")
 
     # ------------------------------------------------------------------
     def margin_loss_pct_on_stop(self) -> float:
@@ -245,6 +268,7 @@ class Config:
         d = asdict(self)
         d["symbols"] = list(self.symbols)
         d["atr_ratio_range"] = list(self.atr_ratio_range)
+        d["ai_context_timeframes"] = list(self.ai_context_timeframes)
         return d
 
     def to_json(self) -> str:
@@ -262,6 +286,8 @@ class Config:
             kw["symbols"] = tuple(kw["symbols"])
         if "atr_ratio_range" in kw:
             kw["atr_ratio_range"] = tuple(kw["atr_ratio_range"])
+        if "ai_context_timeframes" in kw:
+            kw["ai_context_timeframes"] = tuple(kw["ai_context_timeframes"])
         if isinstance(kw.get("skill_bounds"), dict):
             kw["skill_bounds"] = {k: tuple(v) if isinstance(v, list) else v
                                   for k, v in kw["skill_bounds"].items()}
