@@ -492,7 +492,7 @@ class BackgroundRunner:
                                 _rlog(("rec_read", sym), f"{sym}: recorder read failed: {e}", "warn")
                             history_stats = {"history_ready": True, "start_ms": now_ms-self.history_days*86400*1000, "end_ms": now_ms, "history_days": self.history_days, "history_candles": 0, "history_target_candles": self.history_days*24*60, "missing_after": 0, "filled_after": 0, "errors": [], "rest": {}, "gap_rest": []}
                             # primary: last closed candle age from store. secondary: status file.
-                            rec_status_path = getattr(self.cfg, "recorder_status_path", "data/recorder.status.json")
+                            rec_status_path = self._recorder_status_path()
                             rec_ok = False
                             rec_reason = "recorder_down"
                             try:
@@ -706,8 +706,30 @@ class BackgroundRunner:
         from fta.log import info as _info
         _info("[runner] stopped")
 
+    def _data_dir(self) -> str:
+        import os
+        dd = getattr(self.cfg, "data_dir", "") or os.environ.get("FTA_DATA_DIR", "") or ""
+        if dd:
+            return os.path.abspath(dd)
+        # default: dir of recorder_status_path or cwd
+        if str(getattr(self.cfg, "data_source", "embedded")) == "recorder":
+            status = getattr(self.cfg, "recorder_status_path", "data/recorder.status.json") or "data/recorder.status.json"
+            return os.path.abspath(os.path.dirname(status) or ".")
+        return os.path.abspath(os.getcwd())
+
+    def _recorder_status_path(self) -> str:
+        import os
+        dd = getattr(self.cfg, "data_dir", "") or os.environ.get("FTA_DATA_DIR", "") or ""
+        if dd:
+            return os.path.join(os.path.abspath(dd), "recorder.status.json")
+        return getattr(self.cfg, "recorder_status_path", "data/recorder.status.json") or "data/recorder.status.json"
+
     def _candles_db_path(self) -> str:
         import os
+        # explicit data_dir / env wins
+        dd = getattr(self.cfg, "data_dir", "") or os.environ.get("FTA_DATA_DIR", "") or ""
+        if dd:
+            return os.path.join(os.path.abspath(dd), "candles.db")
         # recorder mode: read candles from recorder's data dir (status file sits in it)
         if str(getattr(self.cfg, "data_source", "embedded")) == "recorder":
             status = getattr(self.cfg, "recorder_status_path", "data/recorder.status.json") or "data/recorder.status.json"
