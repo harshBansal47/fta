@@ -123,3 +123,10 @@
 - Disable-and-fail evidence (safety: banned means no entries): disabled early ban block in `fta/gui_runner.py` (`if False and rest_guard is not None`) (not committed), then `timeout 120 .venv/bin/python -m pytest tests/test_m5e_rest_guard.py::test_banned_means_no_entries -q` => `FAILED ... 1 failed, 1 warning in 4.74s`. Restored => `3 passed, 1 warning in 6.71s` (full file 5 passed).
 - Gates: G1 not rerun as full fresh-clone this item; G2 unchanged; G3 ok (no forbidden files); G5 tmp paths.
 - Limitation: paper exit evaluation depends on fresh price; during ban refresh is skipped (documented in rest_guard.py).
+
+## M5d re-validation (last 2 day partition hashes)
+- Commit: (pending)
+- Files: `fta/gui_runner.py` (added `_maybe_revalidate_recent`: compares last 2 day partition hashes every `recorder_revalidate_min` (default 5); on change/gap re-hydrates book and logs; wired into recorder loop), `fta/config.py`/`fta/inputs_spec.py` (`recorder_revalidate_min`).
+- Tests (Python 3.13.13): `timeout 120 .venv/bin/python -m pytest tests/test_m5d_revalidate.py -q` => `2 passed, 1 warning in 5.15s`
+- Disable-and-fail evidence (safety: rehydrate on change): disabled rehydrate branch (`if False and prev_map is not None ...`) (not committed), then `pytest tests/test_m5d_revalidate.py -q` => `2 failed, 1 warning in 5.13s`. Restored => `2 passed, 1 warning in 5.14s`.
+- Gates: G1 not rerun as full fresh-clone this item; G2 unchanged; G3 ok; G5 tmp paths.

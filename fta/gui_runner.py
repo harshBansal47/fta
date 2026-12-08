@@ -660,6 +660,12 @@ class BackgroundRunner:
                         })
                         with self._runner_lock:
                             self.runner_state["data_status"][sym] = readiness
+                        # M5d: periodic re-validation of last 2 days partition hashes
+                        try:
+                            self._maybe_revalidate_recent(sym, store, book, _recorder_mode=_recorder_mode)
+                            book = self.books.get(sym, book)
+                        except Exception as _e:
+                            _rlog(("reval_err2", sym), f"{sym}: re-validation error: {_e}", "warn")
                         if not readiness["ready"]:
                             _rlog(("readiness", sym), f"{sym}: waiting for data ({readiness['reason']})", "warn")
                             with self._runner_lock:
@@ -783,6 +789,55 @@ class BackgroundRunner:
         from fta.log import info as _info
         _info("[runner] stopped")
 
+
+    def _maybe_revalidate_recent(self, sym: str, store, book, *, _recorder_mode: bool) -> bool:
+        """M5d: compare last 2 day partition hashes; on change/gap re-hydrate window."""
+        try:
+            _rv_min = float(getattr(self.cfg, "recorder_revalidate_min", 5.0) or 5.0)
+        except Exception:
+            _rv_min = 5.0
+        _nowt = time.time()
+        _rv_map = getattr(self, "_last_revalidate_ts", None)
+        if _rv_map is None:
+            _rv_map = {}
+            self._last_revalidate_ts = _rv_map
+        _last_rv = _rv_map.get(sym)
+        if not _recorder_mode or not (_last_rv is None or (_nowt - _last_rv) >= _rv_min * 60.0):
+            return False
+        from fta_data.manifest import partition_hash_from_parquet
+        now_ms = int(_nowt * 1000)
+        day_ms = 86400 * 1000
+        days = [((now_ms // day_ms) - i) * day_ms for i in (0, 1)]
+        cur_hashes = {}
+        changed = False
+        gap_detected = False
+        for dms in days:
+            pth = store._partition_path(sym, "1m", dms)
+            h = partition_hash_from_parquet(pth) if os.path.exists(pth) else None
+            cur_hashes[str(dms)] = h
+            prev = (getattr(self, "_last_partition_hashes", {}).get(sym, {}) or {}).get(str(dms))
+            if prev is not None and prev != h:
+                changed = True
+            if h is None and prev is not None:
+                gap_detected = True
+        if not hasattr(self, "_last_partition_hashes"):
+            self._last_partition_hashes = {}
+        prev_map = self._last_partition_hashes.get(sym)
+        self._last_partition_hashes.setdefault(sym, {}).update(cur_hashes)
+        self._last_revalidate_ts[sym] = _nowt
+        if prev_map is not None and (changed or gap_detected):
+            from fta.features import CandleBook
+            from fta.log import log_every as _rlog
+            _rlog(("reval", sym), f"{sym}: data changed/gap in last 2 days -> re-hydrate window", "warn")
+            try:
+                book2 = CandleBook(store, sym, warmup=getattr(self.cfg, "warmup_candles", 100))
+                end_ms = (int(_nowt*1000)//60000)*60000
+                book2.hydrate(end_ms=end_ms)
+                self.books[sym] = book2
+                return True
+            except Exception as _e:
+                _rlog(("reval_err", sym), f"{sym}: re-hydrate failed: {_e}", "warn")
+        return False
     def _data_dir(self) -> str:
         import os
         dd = getattr(self.cfg, "data_dir", "") or os.environ.get("FTA_DATA_DIR", "") or ""
