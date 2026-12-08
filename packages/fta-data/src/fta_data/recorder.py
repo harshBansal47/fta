@@ -171,35 +171,40 @@ class Recorder:
                 reconcile_at_start(None, self.store.base_dir, self.store.meta_path, sym.upper(), "1m", stop_event=self.stop_event)
         except Exception as e:
             warn(f"[recorder] reconcile_at_start failed: {e}")
-        # top up history
-        for sym in self.settings.symbols:
-            sym = sym.upper()
-            try:
-                build_history_from_bulk_then_rest(self.client, self.store, sym, days=self.settings.history_days,
-                                                  limiter=self.limiter, connectivity=self.conn, stop=self.stop_event)
-                last_ot = self.store.last_open_time(sym, "1m")
-                if last_ot is not None and last_ot > 10_000_000_000:
-                    last_ot = int(last_ot) // 1000
-                self._update_symbol(sym, history_ready=True, last_closed_open_time=last_ot)
-            except Exception as e:
-                self._update_symbol(sym, history_ready=False, last_error=str(e))
-                error(f"[recorder] history build failed {sym}: {e}")
-        # WS streams
-        for sym in self.settings.symbols:
-            sym = sym.upper()
-            stream = KlineStream(self.client, self.store, sym,
-                                 on_candle=lambda c, s=sym: self._update_symbol(s, last_closed_open_time=int(c.t)),
-                                 on_gap=lambda a,b,s=sym: self._update_symbol(s, last_gap={"start":a,"end":b}),
-                                 limiter=None, connectivity=None)
-            stream.start()
-            self.streams[sym] = stream
-            self._update_symbol(sym, ws_state="started")
-        # loops
-        for sym in self.settings.symbols:
-            t = threading.Thread(target=self._sync_symbol_loop, args=(sym.upper(),), daemon=True, name=f"rec-sync-{sym}")
+        mode = str(getattr(self.settings, "mode", "all") or "all").lower()
+        # top up history (REST)
+        if mode in ("all", "rest"):
+            for sym in self.settings.symbols:
+                sym = sym.upper()
+                try:
+                    build_history_from_bulk_then_rest(self.client, self.store, sym, days=self.settings.history_days,
+                                                      limiter=self.limiter, connectivity=self.conn, stop=self.stop_event)
+                    last_ot = self.store.last_open_time(sym, "1m")
+                    if last_ot is not None and last_ot > 10_000_000_000:
+                        last_ot = int(last_ot) // 1000
+                    self._update_symbol(sym, history_ready=True, last_closed_open_time=last_ot)
+                except Exception as e:
+                    self._update_symbol(sym, history_ready=False, last_error=str(e))
+                    error(f"[recorder] history build failed {sym}: {e}")
+        # WS streams (independent)
+        if mode in ("all", "ws"):
+            for sym in self.settings.symbols:
+                sym = sym.upper()
+                stream = KlineStream(self.client, self.store, sym,
+                                     on_candle=lambda c, s=sym: self._update_symbol(s, last_closed_open_time=int(c.t)),
+                                     on_gap=lambda a,b,s=sym: self._update_symbol(s, last_gap={"start":a,"end":b}),
+                                     limiter=None, connectivity=None)
+                stream.start()
+                self.streams[sym] = stream
+                self._update_symbol(sym, ws_state="started")
+        # REST sync loops
+        if mode in ("all", "rest"):
+            for sym in self.settings.symbols:
+                t = threading.Thread(target=self._sync_symbol_loop, args=(sym.upper(),), daemon=True, name=f"rec-sync-{sym}")
+                t.start(); self._threads.append(t)
+        if mode in ("all", "rest"):
+            t = threading.Thread(target=self._reconcile_loop, daemon=True, name="rec-reconcile")
             t.start(); self._threads.append(t)
-        t = threading.Thread(target=self._reconcile_loop, daemon=True, name="rec-reconcile")
-        t.start(); self._threads.append(t)
         t = threading.Thread(target=self._status_loop, daemon=True, name="rec-status")
         t.start(); self._threads.append(t)
         self._status["manifest_hash"] = self._manifest_hash()

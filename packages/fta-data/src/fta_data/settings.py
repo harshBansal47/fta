@@ -23,6 +23,7 @@ class DataSettings:
     retry_budget_s: float = 120.0
     weight_budget_per_min: float = 1200.0
     proxy: Optional[str] = None
+    mode: str = "all"  # all|ws|rest (independent processes)
 
     def __post_init__(self):
         object.__setattr__(self, "data_dir", str(Path(self.data_dir).expanduser().resolve()))
