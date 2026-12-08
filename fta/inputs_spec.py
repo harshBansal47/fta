@@ -42,7 +42,7 @@ CHOICES = {
     "stop_trigger": ["MARK_PRICE", "LAST_PRICE", "INDEX_PRICE"],
     "stop_order_type": ["STOP_MARKET", "STOP"],
     "take_profit_order_type": ["TAKE_PROFIT_MARKET", "TAKE_PROFIT"],
-    "data_source": ["embedded", "recorder"],
+    "data_source": ["recorder"],
 }
 
 # Write-only pseudo fields: credentials go to the LOCAL gitignored secrets JSON, never to Config.

@@ -171,7 +171,7 @@ class Config:
     })
 
     # --- data source (split) ---
-    data_source: str = "recorder"  # "recorder" default (ds-switch); "embedded" selectable for one release
+    data_source: str = "recorder"  # recorder-only: engine reads data; recorder collects WS/REST
     data_dir: str = ""  # if set, candles/status live here; env FTA_DATA_DIR overrides default
     recorder_status_path: str = "data/recorder.status.json"
     recorder_stale_s: float = 120.0

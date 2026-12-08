@@ -314,7 +314,7 @@ class BackgroundRunner:
             _err(f"[runner] trading runner unavailable: {e}")
         # Single shared market-data store for both environments (testnet/live prices are
         # assumed equivalent); only the trading endpoint and credentials switch.
-        _recorder_mode = str(getattr(self.cfg, "data_source", "embedded")) == "recorder"
+        _recorder_mode = True  # engine is read-only; recorder handles WS/REST collection
         try:
             store = CandleStore(path=self._candles_db_path(), readonly=_recorder_mode)
         except Exception as e:
@@ -634,26 +634,6 @@ class BackgroundRunner:
                                     self.runner_state["data_healthy"] = False
                                     self.runner_state["ws_connected"] = False
                                 continue
-                        else:
-                            # ensure WS current-data stream
-                            ws = streams.get(sym)
-                            if ws is None or not getattr(ws, "_thread", None) or not ws._thread.is_alive():
-                                from fta.live_adapters import KlineWS
-                                ws = KlineWS(broker, store, book, sym, on_error=lambda e, s=sym: self.runner_state["errors"].append(f"{s}:{e}") or None)
-                                ws.start()
-                                streams[sym] = ws
-                                _rlog(("ws", sym), f"{sym}: kline WS started", "info")
-                            # periodic REST reconciliation/backfill (authoritative); honour the circuit
-                            if conn.available():
-                                sync_result = _sync_candles(broker, store, book, sym, self.cfg, stop=self._runner_stop)
-                            else:
-                                from fta.log import log_every
-                                log_every(("sync_wait", sym),
-                                          f"[runner] {sym}: REST circuit open ({conn.cooldown_remaining():.0f}s); "
-                                          "skipping REST reconciliation", "warn", every_s=60)
-                                sync_result = {"fetched": 0, "skipped": True}
-                            now_ms = int(time.time()*1000)
-                            history_stats = initial_backfills.get(sym, {})
                         frames, frame_status = book.frames_with_status(
                             warmup=getattr(self.cfg, "warmup_candles", 100),
                             history_start_ms=history_stats.get("start_ms"),
