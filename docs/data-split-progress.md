@@ -115,3 +115,11 @@
 - Disable-and-fail evidence (safety: skip wait when stale): disabled `if (time.time() - (_lot0 + 60.0)) <= _stale_limit:` to `if True` (not committed) then `timeout 60 .venv/bin/python -m pytest tests/test_m5b_recorder_wait.py::test_stale_recorder_skips_wait -q` => `FAILED ... 1 failed, 1 warning in 7.34s` (elapsed assertion). Restored => `1 passed, 1 warning in 1.08s`.
 - Gates: G1 not rerun as full fresh-clone this item; G2 unchanged; G3 ok; G5 tmp paths.
 - Note: M5b "one wait per tick across symbols" covered by code structure (once before symbol loop) but no explicit multi-symbol timing test.
+
+## M5e REST guard (engine budget + shared ban)
+- Commit: (pending)
+- Files: `fta/rest_guard.py` (new, engine-side limiter+ban guard; limitation documented), `packages/fta-data/src/fta_data/ban.py` (shared ban read/write API), `packages/fta-data/src/fta_data/recorder.py` (use shared ban API), `fta/gui_runner.py` (route book/funding/depth via limiter+ban; ban blocks entries fail-closed; paper refresh routed via guard), `fta/config.py`/`fta/inputs_spec.py` (`rest_weight_budget_per_min`, default 300).
+- Tests (Python 3.13.13): `timeout 120 .venv/bin/python -m pytest tests/test_m5e_rest_guard.py -q` => `5 passed, 1 warning in 7.73s`
+- Disable-and-fail evidence (safety: banned means no entries): disabled early ban block in `fta/gui_runner.py` (`if False and rest_guard is not None`) (not committed), then `timeout 120 .venv/bin/python -m pytest tests/test_m5e_rest_guard.py::test_banned_means_no_entries -q` => `FAILED ... 1 failed, 1 warning in 4.74s`. Restored => `3 passed, 1 warning in 6.71s` (full file 5 passed).
+- Gates: G1 not rerun as full fresh-clone this item; G2 unchanged; G3 ok (no forbidden files); G5 tmp paths.
+- Limitation: paper exit evaluation depends on fresh price; during ban refresh is skipped (documented in rest_guard.py).

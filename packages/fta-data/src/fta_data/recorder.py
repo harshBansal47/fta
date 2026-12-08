@@ -20,6 +20,9 @@ from fta_data.fetch import rest_fetch_range_resumable
 from fta_data.log import info, warn, error, exception
 
 
+from fta_data.ban import read_ban as _read_ban_file, write_ban as _write_ban_file
+
+
 def _atomic_write_json(path: str, obj: dict) -> None:
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp = path + ".tmp"
@@ -27,20 +30,6 @@ def _atomic_write_json(path: str, obj: dict) -> None:
         json.dump(obj, f, ensure_ascii=False, indent=2)
         f.flush(); os.fsync(f.fileno())
     os.replace(tmp, path)
-
-
-def _write_ban_file(data_dir: str, banned_until: float, reason: str) -> None:
-    _atomic_write_json(os.path.join(data_dir, "rest_ban.json"),
-                       {"banned_until": float(banned_until), "reason": reason, "ts": time.time()})
-
-
-def _read_ban_file(data_dir: str) -> Optional[dict]:
-    p = os.path.join(data_dir, "rest_ban.json")
-    try:
-        with open(p, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return None
 
 
 class BanAwareLimiter(RestRateLimiter):

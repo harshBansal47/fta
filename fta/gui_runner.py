@@ -7,6 +7,7 @@ background execution here, keeping `fta.gui` focused on HTTP/UI concerns.
 from __future__ import annotations
 
 import copy
+import os
 import math
 import threading
 import time
@@ -26,20 +27,41 @@ def _jsonable(o):
     return o
 
 
-def _build_ctx(broker, symbol, cfg, *, ws_healthy: bool, no_gaps: bool, last_candle_close_ts: float):
+def _build_ctx(broker, symbol, cfg, *, ws_healthy: bool, no_gaps: bool, last_candle_close_ts: float, rest_guard=None):
     """Market context for one symbol: three concurrent public REST reads (book, funding, depth)."""
     from fta.rules import MarketCtx
     from fta.async_utils import run_concurrently
     from fta.log import warn as _warn
 
-    def _capture(fn, *args, attempts: int = 2, **kwargs):
+    def _capture(fn, *args, attempts: int = 2, weight: float = 1.0, **kwargs):
         """Transient retry (do NOT retry explicit rate-limit bans); still returns False to fail closed."""
         last = None
         for i in range(max(1, attempts)):
             try:
+                if rest_guard is not None:
+                    banned, rem = rest_guard.banned()
+                    if banned:
+                        return False, RuntimeError(f"rest_banned:{rem:.0f}s")
+                    rest_guard.limiter.acquire(weight=weight)
                 return True, fn(*args, **kwargs)
             except Exception as e:  # noqa: BLE001
                 last = e
+                if rest_guard is not None and (getattr(e, "code", None) in (418, 429) or type(e).__name__ == "BinanceBanned" or "429/418" in str(e)):
+                    try:
+                        ra = (getattr(e, "headers", None) or {}).get("Retry-After")
+                        wait = float(ra) if ra is not None else 60.0
+                    except Exception:
+                        wait = 60.0
+                    try:
+                        rest_guard.limiter.pause(wait)
+                    except Exception:
+                        pass
+                    try:
+                        from fta_data.ban import write_ban
+                        write_ban(rest_guard.data_dir, time.time() + max(1.0, wait), f"http_{getattr(e,'code','429/418')}")
+                    except Exception:
+                        pass
+                    break
                 if type(e).__name__ == "BinanceBanned" or "429/418" in str(e):
                     break
                 if i + 1 < attempts:
@@ -49,9 +71,9 @@ def _build_ctx(broker, symbol, cfg, *, ws_healthy: bool, no_gaps: bool, last_can
 
     # three independent public REST reads -> run concurrently instead of sequentially
     (bt_ok, bt), (fr_ok, fr), (depth_ok, depth) = run_concurrently([
-        (_capture, (broker.book_ticker, symbol), {}),
-        (_capture, (broker.funding, symbol), {}),
-        (_capture, (broker.order_book_depth_usd, symbol), {"levels": 5}),
+        (_capture, (broker.book_ticker, symbol), {"weight": 1.0}),
+        (_capture, (broker.funding, symbol), {"weight": 1.0}),
+        (_capture, (broker.order_book_depth_usd, symbol), {"levels": 5, "weight": 2.0}),
     ], max_concurrency=3)
     if not bt_ok:
         raise RuntimeError(f"book ticker unavailable for {symbol}: {bt}") from bt
@@ -334,6 +356,11 @@ class BackgroundRunner:
         _seen = self._seen
         _history_announced = self._history_announced
         conn = default_connectivity()
+        try:
+            from fta.rest_guard import RestGuard
+            rest_guard = RestGuard(self._data_dir(), weight_budget_per_min=float(getattr(self.cfg, "rest_weight_budget_per_min", 300.0)))
+        except Exception:
+            rest_guard = None
         if _recorder_mode:
             _hdays = self.history_days
             class _ReadyHistory:
@@ -447,6 +474,16 @@ class BackgroundRunner:
                     for sym in syms:
                         if self._runner_stop.is_set():
                             break
+                        # M5e: ban blocks entries early (fail closed)
+                        if rest_guard is not None:
+                            _banned, _rem = rest_guard.banned()
+                            if _banned:
+                                with self._runner_lock:
+                                    self.runner_state["data_status"][sym] = {"symbol": sym, "ready": False, "reason": "rest_banned", "phase": "waiting_for_data"}
+                                    self.runner_state["last_action"] = "skip"
+                                    self.runner_state["last_reason"] = "rest_banned"
+                                    self.runner_state["last_tick_ts"] = time.time()
+                                continue
                         book = self.books.get(sym)
                         if book is None:
                             book = CandleBook(store, sym, warmup=getattr(self.cfg, "warmup_candles", 100))
@@ -633,15 +670,33 @@ class BackgroundRunner:
                                 self.runner_state["ws_connected"] = readiness["ws_connected"]
                             continue
                         ctx_last_close = readiness["latest_candle_close_time_ms"] / 1000.0
+                        # m5e: if REST banned, block entries (fail closed) before building ctx
+                        if rest_guard is not None:
+                            _banned, _rem = rest_guard.banned()
+                            if _banned:
+                                with self._runner_lock:
+                                    self.runner_state["data_status"][sym] = {"symbol": sym, "ready": False, "reason": "rest_banned", "phase": "waiting_for_data"}
+                                    self.runner_state["last_action"] = "skip"
+                                    self.runner_state["last_reason"] = "rest_banned"
+                                    self.runner_state["last_tick_ts"] = time.time()
+                                continue
                         ctx = _build_ctx(broker, sym, self.cfg,
                                          ws_healthy=readiness["ws_healthy"],
                                          no_gaps=not blocking and readiness["data_healthy"],
-                                         last_candle_close_ts=ctx_last_close)
+                                         last_candle_close_ts=ctx_last_close,
+                                         rest_guard=rest_guard)
                         if runner is not None:
                             # PAPER mode: mark live price, close simulated stop/TP hits through the
                             # normal _close path (so PnL/streak/skill are recorded), then evaluate.
+                            # Limitation: paper exit evaluation depends on fresh price; during a ban refresh is skipped.
                             if bool(getattr(self.cfg, "paper_trading", False)) and hasattr(broker, "check_exits"):
-                                broker.refresh_price(sym)
+                                if rest_guard is not None:
+                                    _b, _ = rest_guard.banned()
+                                    if not _b:
+                                        okp, _ = rest_guard.call(broker.refresh_price, sym, weight=1.0)
+                                        _ = okp
+                                else:
+                                    broker.refresh_price(sym)
                                 # automatic funding accrual at applicable exchange funding events (idempotent; no fabricated)
                                 if hasattr(broker, "process_funding_event"):
                                     try:
