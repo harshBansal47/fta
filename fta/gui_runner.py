@@ -293,7 +293,27 @@ class BackgroundRunner:
         # Single shared market-data store for both environments (testnet/live prices are
         # assumed equivalent); only the trading endpoint and credentials switch.
         _recorder_mode = str(getattr(self.cfg, "data_source", "embedded")) == "recorder"
-        store = CandleStore(path=self._candles_db_path(), readonly=_recorder_mode)
+        try:
+            store = CandleStore(path=self._candles_db_path(), readonly=_recorder_mode)
+        except Exception as e:
+            from fta.log import error as _err
+            _err(f"[runner] store open failed ({'recorder' if _recorder_mode else 'embedded'} mode): {e}")
+            with self._runner_lock:
+                reason = "data_missing" if _recorder_mode else "store_open_failed"
+                self.runner_state["errors"] = (self.runner_state["errors"] + [str(e)])[-10:]
+                self.runner_state["last_action"] = "skip"
+                self.runner_state["last_reason"] = reason
+                self.runner_state["data_healthy"] = False
+                for _sym in (getattr(self.cfg, "symbols", []) or []):
+                    self.runner_state["data_status"][_sym] = {"symbol": _sym, "ready": False, "reason": reason, "phase": "waiting_for_data"}
+            # fail closed: never open entries; keep thread alive so stop/status works
+            while not self._runner_stop.is_set():
+                self._runner_stop.wait(5.0)
+            with self._runner_lock:
+                self.runner_state["running"] = False
+                self.runner_state["last_action"] = "stopped"
+            _info("[runner] stopped")
+            return
         # Phase 1: pin data version; record manifest hash at runner start (log + Memory.note; no schema change; trades untouched)
         try:
             from fta.data.manifest import record_manifest_at_runner_start
@@ -315,10 +335,39 @@ class BackgroundRunner:
         _history_announced = self._history_announced
         conn = default_connectivity()
         if _recorder_mode:
+            _hdays = self.history_days
             class _ReadyHistory:
                 def poll(self, sym, rebuild=None, retry_allowed=None, broker=None, progress=None):
-                    return ("done", {"history_ready": True, "start_ms": int(time.time()*1000)-self.history_days*86400*1000, "end_ms": int(time.time()*1000), "history_days": self.history_days, "history_candles": 0, "history_target_candles": self.history_days*24*60, "missing_after": 0, "filled_after": 0, "errors": [], "rest": {}, "gap_rest": []})
+                    now_ms = int(time.time()*1000)
+                    start_ms = now_ms - _hdays*86400*1000
+                    try:
+                        last = store.last_open_time(sym, "1m")
+                        if last is None:
+                            return ("done", {"history_ready": False, "history_days": _hdays, "history_target_candles": _hdays*24*60, "history_candles": 0, "missing_after": _hdays*24*60, "reason": "data_missing"})
+                        last_ms = int(last) * 1000 if int(last) < 10_000_000_000 else int(last)
+                        # require some recent data and roughly enough history
+                        age_s = (now_ms - (last_ms + 60000)) / 1000.0
+                        if age_s > max(120.0, float(getattr(self_cfg, "max_data_age_s", 90.0)) * 3):
+                            # stale; still report not ready as history/data issue
+                            pass
+                        # cheap count: check if we have at least start boundary
+                        paths = store._iter_partition_paths(sym, "1m")
+                        if not paths:
+                            return ("done", {"history_ready": False, "history_days": _hdays, "history_target_candles": _hdays*24*60, "history_candles": 0, "missing_after": _hdays*24*60, "reason": "data_missing"})
+                        # use manifest/row estimate: just ensure last is recent enough and at least one day exists
+                        candles = 0
+                        try:
+                            # sample: count last day only for cheap check
+                            rows = store.read_table(sym, "1m", start_ms=max(start_ms, now_ms-86400*1000), end_ms=now_ms)
+                            candles = len(rows)
+                        except Exception:
+                            candles = 0
+                        ready = last_ms >= start_ms and candles > 0
+                        return ("done", {"history_ready": bool(ready), "start_ms": start_ms, "end_ms": now_ms, "history_days": _hdays, "history_candles": candles, "history_target_candles": _hdays*24*60, "missing_after": 0 if ready else _hdays*24*60, "filled_after": 0, "errors": [], "rest": {}, "gap_rest": []})
+                    except Exception as e:
+                        return ("done", {"history_ready": False, "history_days": _hdays, "history_target_candles": _hdays*24*60, "history_candles": 0, "missing_after": _hdays*24*60, "reason": "data_missing", "error": str(e)})
                 def shutdown(self): pass
+            self_cfg = self.cfg
             history = _ReadyHistory()
         else:
             history = HistoryManager(
@@ -327,7 +376,10 @@ class BackgroundRunner:
                                                               stop=self._runner_stop),
                 max_workers=2, retry_after_s=300, stop_event=self._runner_stop)  # bounded: REST limits
         for sym0 in (getattr(self.cfg, "symbols", ()) or ()):
-            saved = store.load_history_status(sym0)
+            try:
+                saved = store.load_history_status(sym0)
+            except Exception:
+                saved = None
             if saved:
                 with self._runner_lock:
                     self.runner_state["data_status"][sym0] = saved
@@ -424,18 +476,9 @@ class BackgroundRunner:
                             continue
                         if _recorder_mode:
                             # recorder mode: read-only tail ingest from store; no WS/sync/writers
-                            ws = type("_RecWS", (), {"connected": True, "last_msg_ts": time.time()})()
+                            ws = None
                             sync_result = {"fetched": 0, "skipped": True, "mode": "recorder"}
                             now_ms = int(time.time()*1000)
-                            # wait briefly for expected closed candle (timing slack)
-                            wait_s = float(getattr(self.cfg, "recorder_wait_s", 10.0) or 0)
-                            expected = (now_ms // 60000) * 60000 - 60000
-                            deadline = time.time() + max(0.0, min(wait_s, 10.0))
-                            while time.time() < deadline:
-                                last = store.last_open_time(sym, "1m")
-                                if last is not None and int(last) * 1000 >= expected:
-                                    break
-                                time.sleep(0.2)
                             # tail read only (range-pruned)
                             try:
                                 last_seen = getattr(book, "last_open_time_ms", None)
@@ -448,36 +491,45 @@ class BackgroundRunner:
                             except Exception as e:
                                 _rlog(("rec_read", sym), f"{sym}: recorder read failed: {e}", "warn")
                             history_stats = {"history_ready": True, "start_ms": now_ms-self.history_days*86400*1000, "end_ms": now_ms, "history_days": self.history_days, "history_candles": 0, "history_target_candles": self.history_days*24*60, "missing_after": 0, "filled_after": 0, "errors": [], "rest": {}, "gap_rest": []}
-                            # recorder status staleness -> fail closed
+                            # primary: last closed candle age from store. secondary: status file.
                             rec_status_path = getattr(self.cfg, "recorder_status_path", "data/recorder.status.json")
                             rec_ok = False
                             rec_reason = "recorder_down"
                             try:
-                                import json as _json, os as _os
-                                with open(rec_status_path, "r", encoding="utf-8") as _f:
-                                    rs = _json.load(_f)
-                                rec_dir = str(rs.get("data_dir", ""))
-                                if rec_dir and _os.path.abspath(rec_dir) != _os.path.abspath(os.path.dirname(self._candles_db_path())) and _os.path.abspath(rec_dir) != _os.path.abspath(os.getcwd()):
-                                    rec_reason = "recorder_data_dir_mismatch"
+                                last_ot_store = store.last_open_time(sym, "1m")
+                                if last_ot_store is None:
+                                    rec_reason = "data_missing"
                                 else:
-                                    age = time.time() - float(rs.get("started_at", 0) or 0)
-                                    # use per-symbol last update or global status mtime
-                                    mtime = os.path.getmtime(rec_status_path)
-                                    stale = (time.time() - mtime) > float(getattr(self.cfg, "recorder_stale_s", 120.0) or 120.0)
-                                    last_ot = ((rs.get("symbols") or {}).get(sym, {}) or {}).get("last_closed_open_time")
-                                    if last_ot is not None:
-                                        last_ot = float(last_ot)
-                                        if last_ot > 10_000_000_000:  # ms -> s
-                                            last_ot = last_ot / 1000.0
-                                    # age of last closed candle: now - (open_time + 60)
-                                    last_age_s = (time.time() - (float(last_ot) + 60.0)) if last_ot else 10**9
-                                    if stale or last_age_s > float(getattr(self.cfg, "recorder_stale_s", 120.0) or 120.0):
+                                    lot = float(last_ot_store)
+                                    if lot > 10_000_000_000:
+                                        lot = lot / 1000.0
+                                    last_age_s = time.time() - (lot + 60.0)
+                                    stale_limit = float(getattr(self.cfg, "recorder_stale_s", 120.0) or 120.0)
+                                    if last_age_s > stale_limit:
                                         rec_reason = "data_stale"
                                     else:
                                         rec_ok = True
+                                        rec_reason = None
+                                # secondary: status file (must exist and match dir; stale status is also bad)
+                                import json as _json, os as _os
+                                try:
+                                    with open(rec_status_path, "r", encoding="utf-8") as _f:
+                                        rs = _json.load(_f)
+                                    rec_dir = str(rs.get("data_dir", ""))
+                                    if rec_dir and _os.path.abspath(rec_dir) != _os.path.abspath(os.path.dirname(self._candles_db_path())) and _os.path.abspath(rec_dir) != _os.path.abspath(os.getcwd()):
+                                        rec_ok = False
+                                        rec_reason = "recorder_data_dir_mismatch"
+                                    else:
+                                        mtime = os.path.getmtime(rec_status_path)
+                                        if (time.time() - mtime) > float(getattr(self.cfg, "recorder_stale_s", 120.0) or 120.0):
+                                            rec_ok = False
+                                            rec_reason = "data_stale"
+                                except Exception:
+                                    rec_ok = False
+                                    rec_reason = "recorder_down"
                             except Exception:
                                 rec_ok = False
-                                rec_reason = "recorder_down"
+                                rec_reason = "data_missing"
                             if not rec_ok:
                                 with self._runner_lock:
                                     self.runner_state["data_status"][sym] = {"symbol": sym, "ready": False, "reason": rec_reason, "phase": "waiting_for_data", "history_ready": False}
@@ -627,7 +679,9 @@ class BackgroundRunner:
                             self.runner_state["data_healthy"] = book.data_healthy()
                             self.runner_state["ws_connected"] = bool(getattr(ws, 'connected', False))
                 except Exception as e:  # noqa: BLE001
-                    from fta.log import log_every as _every
+                    import traceback as _tb
+                    from fta.log import error as _err, log_every as _every
+                    _err(f"[runner] loop error: {e}\n{_tb.format_exc()}")
                     _every(("runner_loop_error", str(e)[:100]), f"[runner] loop error: {e}", "error", every_s=30)
                     with self._runner_lock:
                         self.runner_state["errors"] = (self.runner_state["errors"] + [str(e)])[-10:]
