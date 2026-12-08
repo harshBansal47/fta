@@ -144,3 +144,11 @@
 - Tests (Python 3.13.13): `timeout 300 .venv/bin/python -m pytest tests/test_m6_engine_recorder.py -q` => `7 passed, 1 warning in 44.93s`
 - Perf: before prune `read_ms 1554.91 ... total 1915.47ms` (inline script, 365d*1440 rows). After prune: `read_ms 7.68 merge_ms 14.13 frames_ms 356.41 total 378.21ms`; perf test (read+merge) => `1 passed, 1 warning in 37.58s`.
 - Gates: G1 not rerun as full fresh-clone this item; G2 unchanged; G3 ok; G5 tmp paths.
+
+## M4 recorder tests (partial)
+- Commit: (pending)
+- Files: `tests/test_m4_recorder.py`
+- Tests (Python 3.13.13): `timeout 120 .venv/bin/python -m pytest tests/test_m4_recorder.py -q` => `5 passed in 2.82s`
+- Covered: recorder construction (DataSettings), second writer refused while first holds lock, ban file written by subprocess honoured by another process, SIGTERM releases lock (subprocess), status/store artifact contract shape.
+- NOT RUN / missing vs spec: actual recorder history top-up via fake MarketDataSource end-to-end; kill -9 during write then restart no corruption + repair record; gap detected and repaired; reconnect backfills; full recorder.status.json field emission from running recorder.
+- Gates: G1 not rerun as full fresh-clone this item; G2 unchanged; G3 ok; G5 tmp paths.
