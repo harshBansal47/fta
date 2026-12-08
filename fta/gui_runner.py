@@ -538,11 +538,11 @@ class BackgroundRunner:
                                     with open(rec_status_path, "r", encoding="utf-8") as _f:
                                         rs = _json.load(_f)
                                     rec_dir = str(rs.get("data_dir", ""))
-                                    if rec_dir and _os.path.abspath(rec_dir) != _os.path.abspath(os.path.dirname(self._candles_db_path())) and _os.path.abspath(rec_dir) != _os.path.abspath(os.getcwd()):
+                                    if rec_dir and _os.path.abspath(rec_dir) != _os.path.abspath(_os.path.dirname(self._candles_db_path())) and _os.path.abspath(rec_dir) != _os.path.abspath(_os.getcwd()):
                                         rec_ok = False
                                         rec_reason = "recorder_data_dir_mismatch"
                                     else:
-                                        mtime = os.path.getmtime(rec_status_path)
+                                        mtime = _os.path.getmtime(rec_status_path)
                                         if (time.time() - mtime) > float(getattr(self.cfg, "recorder_stale_s", 120.0) or 120.0):
                                             rec_ok = False
                                             rec_reason = "data_stale"

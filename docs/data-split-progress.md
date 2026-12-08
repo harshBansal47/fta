@@ -107,3 +107,11 @@
 - Files: `tests/conftest.py` (session snapshot: fail on NEW repo-root entries, ignore logs/caches; assert real ./data (path,size,mtime) unchanged if present; keep FTA_DATA_DIR tmp isolation), `tests/test_m2_hermetic.py` replaced with placeholder (enforcement in conftest).
 - Gates: G1/G4 not fully re-proven here; G2/G3 not impacted. "not run" full fresh-clone suite for this item alone.
 - Notes: no global chdir. No write-hook/sitecustomize diagnosis run because no fresh-clone reproduction in this step; if repo-root data/ appears, must diagnose per instructions.
+
+## M5b tests + recorder status os-name bugfix
+- Commit: (pending)
+- Files: `fta/gui_runner.py` (fixed `os` vs `_os` NameError in recorder status check; would force recorder_down), `tests/test_m5b_recorder_wait.py` (4 tests: stale skips wait, stop interrupts wait, absent candle stale, late candle within limit proceeds).
+- Tests (Python 3.13.13): `timeout 120 .venv/bin/python -m pytest tests/test_m5b_recorder_wait.py -q` => `4 passed, 1 warning in 6.66s`
+- Disable-and-fail evidence (safety: skip wait when stale): disabled `if (time.time() - (_lot0 + 60.0)) <= _stale_limit:` to `if True` (not committed) then `timeout 60 .venv/bin/python -m pytest tests/test_m5b_recorder_wait.py::test_stale_recorder_skips_wait -q` => `FAILED ... 1 failed, 1 warning in 7.34s` (elapsed assertion). Restored => `1 passed, 1 warning in 1.08s`.
+- Gates: G1 not rerun as full fresh-clone this item; G2 unchanged; G3 ok; G5 tmp paths.
+- Note: M5b "one wait per tick across symbols" covered by code structure (once before symbol loop) but no explicit multi-symbol timing test.
