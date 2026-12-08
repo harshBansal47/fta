@@ -159,3 +159,10 @@
 - Tests (Python 3.13.13): `timeout 60 .venv/bin/python -m pytest tests/test_m3_symbol_case.py -q` => `1 passed in 1.38s`
 - Case-insensitive FS note: tool detects case-insensitive FS and skips deletion when paths alias; test returns early on case-insensitive FS.
 - Gates: G1 not rerun as full fresh-clone this item; G2 unchanged; G3 ok; G5 tmp paths.
+
+## M4 recorder tests (expanded)
+- Commit: (pending)
+- Files: `tests/test_m4_recorder_e2e.py` (added)
+- Tests (Python 3.13.13): `timeout 180 .venv/bin/python -m pytest tests/test_m4_recorder_e2e.py -q` => `4 passed in 2.70s`; existing `tests/test_m4_recorder.py` => `5 passed`.
+- Covered: recorder start (with fake history build + fake stream) writes candles and status fields; second writer lock refused; SIGTERM releases lock (subprocess); cross-process ban honoured; kill -9 during writes then reopen/read/write ok (no corruption observed); gap detected/repaired via history build.
+- Still limited: no real WS reconnect/backfill integration test; no true "repair record in manifest" assertion on kill -9 case.
