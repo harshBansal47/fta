@@ -374,7 +374,7 @@ class BackgroundRunner:
                         last_ms = int(last) * 1000 if int(last) < 10_000_000_000 else int(last)
                         # require some recent data and roughly enough history
                         age_s = (now_ms - (last_ms + 60000)) / 1000.0
-                        if age_s > max(120.0, float(getattr(self_cfg, "max_data_age_s", 90.0)) * 3):
+                        if age_s > max(120.0, float(getattr(self.cfg, "max_data_age_s", 90.0)) * 3):
                             # stale; still report not ready as history/data issue
                             pass
                         # cheap count: check if we have at least start boundary
@@ -589,9 +589,9 @@ class BackgroundRunner:
                                 # M5f: manifest/store coverage must cover history_days and no blocking gaps
                                 if rec_ok:
                                     try:
-                                        mp = os.path.join(store.base_dir, "_manifest", f"{sym}_1m.json")
+                                        mp = _os.path.join(store.base_dir, "_manifest", f"{sym}_1m.json")
                                         m = {}
-                                        if os.path.exists(mp):
+                                        if _os.path.exists(mp):
                                             with open(mp, "r", encoding="utf-8") as _mf:
                                                 m = _json.load(_mf)
                                         first_ot = m.get("first_open_time")
