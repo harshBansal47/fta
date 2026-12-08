@@ -177,6 +177,7 @@ def create_gui_app(app=None, cfg: Optional[Config] = None, *,
             env = os.environ.copy()
             env["FTA_DATA_DIR"] = data_dir
             env["FTA_DATA_SYMBOLS"] = ",".join(symbols)
+            env["FTA_DATA_HISTORY_DAYS"] = str(int(getattr(cfg, "history_days", 365) or 365))
             self.cmd = cmd
             try:
                 self.proc = subprocess.Popen(cmd, env=env, cwd=os.getcwd(),
