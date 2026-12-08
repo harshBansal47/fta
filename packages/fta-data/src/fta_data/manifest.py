@@ -502,6 +502,15 @@ def reconcile_at_start(mem, store_base_dir: str, meta_path: str, symbol: str, in
     (timestamp,partition,old,new,row_count before/after), Memory.note. Never regenerate quietly. Refresh known_gaps/
     conflicts at runner start. Returns (manifest, changes). `dataset_repaired` flag."""
     from fta_data.log import warn as _warn
+    # M3: warn on case-split symbol partitions
+    try:
+        for name in os.listdir(store_base_dir):
+            if name.startswith("symbol="):
+                sym = name.split("=",1)[1]
+                if sym != sym.upper():
+                    _warn(f"symbol-case partition detected: {name} (expected symbol={sym.upper()}); run migration tool")
+    except Exception:
+        pass
     mp = manifest_path(store_base_dir, symbol, interval)
     prev = None; old_cache = {}
     if os.path.exists(mp):

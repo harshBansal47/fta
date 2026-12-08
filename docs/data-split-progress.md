@@ -152,3 +152,10 @@
 - Covered: recorder construction (DataSettings), second writer refused while first holds lock, ban file written by subprocess honoured by another process, SIGTERM releases lock (subprocess), status/store artifact contract shape.
 - NOT RUN / missing vs spec: actual recorder history top-up via fake MarketDataSource end-to-end; kill -9 during write then restart no corruption + repair record; gap detected and repaired; reconnect backfills; full recorder.status.json field emission from running recorder.
 - Gates: G1 not rerun as full fresh-clone this item; G2 unchanged; G3 ok; G5 tmp paths.
+
+## M3 symbol-case audit and migration
+- Commit: (pending)
+- Files: `packages/fta-data/src/fta_data/manifest.py` (warn on lowercase/mixed-case symbol partitions in reconcile_at_start), `packages/fta-data/src/fta_data/migrate_symbol_case.py` (dry-run default; re-ingest via store merge/dedupe into uppercase; verifies row counts; --apply removes old partitions; refuses delete on case-insensitive FS when src==dst), `tests/test_m3_symbol_case.py`.
+- Tests (Python 3.13.13): `timeout 60 .venv/bin/python -m pytest tests/test_m3_symbol_case.py -q` => `1 passed in 1.38s`
+- Case-insensitive FS note: tool detects case-insensitive FS and skips deletion when paths alias; test returns early on case-insensitive FS.
+- Gates: G1 not rerun as full fresh-clone this item; G2 unchanged; G3 ok; G5 tmp paths.
