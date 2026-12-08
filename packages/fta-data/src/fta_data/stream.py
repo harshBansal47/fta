@@ -50,10 +50,9 @@ class KlineStream:
 
     def _run(self):
         from fta_data.log import exception, log_every
-        from fta_data.connectivity import default_connectivity
-        from fta_data.rate_limit import default_limiter
-        conn = self.connectivity or default_connectivity()
-        limiter = self.limiter or default_limiter()
+        # WS is independent: do not use shared REST ban/circuit/limiter.
+        conn = self.connectivity
+        limiter = self.limiter
         try:
             import websocket
         except Exception as e:
@@ -94,9 +93,7 @@ class KlineStream:
                 delay = min(2.0 * (2 ** min(attempt, 5)), 60.0) * (0.5 + random.random())
                 log_every(("ws_connect", self.symbol), f"kline WS {self.symbol}: {type(e).__name__}: {e}; reconnecting", "warn", every_s=30)
                 self._stop.wait(delay)
-                if not conn.available():
-                    log_every(("ws_circuit", self.symbol), f"kline WS {self.symbol}: REST circuit open ({conn.cooldown_remaining():.0f}s); skipping gap backfill", "warn", every_s=60)
-                    continue
+                # WS is independent: do not block WS reconnect/backfill on REST circuit/ban.
                 try:
                     last = self._last_open_time_ms
                     if last is None:
@@ -109,7 +106,11 @@ class KlineStream:
                             except Exception:
                                 pass
                         else:
-                            self._backfill(last + BASE_MS, now_ms, conn, limiter)
+                            # best-effort backfill; never block WS itself
+                            try:
+                                self._backfill(last + BASE_MS, now_ms, None, None)
+                            except Exception:
+                                pass
                 except Exception as be:  # noqa: BLE001
                     log_every(("ws_backfill", self.symbol), f"kline WS {self.symbol}: gap backfill failed: {type(be).__name__}: {be}", "warn", every_s=60)
         self.connected = False
@@ -127,15 +128,17 @@ class KlineStream:
         if last is None:
             last = self.store.last_open_time(self.symbol, "1m")
         if last is not None and ot > last + BASE_MS:
-            from fta_data.connectivity import default_connectivity
-            if default_connectivity().available():
-                if self.on_gap:
-                    try:
-                        self.on_gap(last + BASE_MS, ot)
-                    except Exception:
-                        pass
-                else:
-                    self._backfill(last + BASE_MS, ot)
+            # WS is independent: never block on REST circuit/ban. Backfill best-effort.
+            if self.on_gap:
+                try:
+                    self.on_gap(last + BASE_MS, ot)
+                except Exception:
+                    pass
+            else:
+                try:
+                    self._backfill(last + BASE_MS, ot, conn=None, limiter=None)
+                except Exception:
+                    pass
         self.store.write_many([c], self.symbol, interval="1m", source="ws")
         self._last_open_time_ms = ot
         if self.on_candle:
@@ -146,11 +149,12 @@ class KlineStream:
         return True
 
     def _backfill(self, start_ms: int, end_ms: int, conn=None, limiter=None):
-        from fta_data.connectivity import default_connectivity
-        from fta_data.rate_limit import default_limiter
+        # Independent best-effort REST backfill for WS gaps. No shared ban/circuit blocking.
+        from fta_data.connectivity import RestConnectivity
+        from fta_data.rate_limit import RateLimiter
         candles = backfill_range_raw(self.source, self.store, self.symbol, start_ms, end_ms,
-                                     stop=self._stop, connectivity=conn or default_connectivity(),
-                                     limiter=limiter or default_limiter())
+                                     stop=self._stop, connectivity=conn or RestConnectivity(),
+                                     limiter=limiter or RateLimiter(weight_per_min=1200, min_interval_s=0.25))
         # notify about backfilled candles in order
         if self.on_candle:
             for c in candles:

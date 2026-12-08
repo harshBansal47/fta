@@ -190,7 +190,7 @@ class Recorder:
             stream = KlineStream(self.client, self.store, sym,
                                  on_candle=lambda c, s=sym: self._update_symbol(s, last_closed_open_time=int(c.t)),
                                  on_gap=lambda a,b,s=sym: self._update_symbol(s, last_gap={"start":a,"end":b}),
-                                 limiter=self.limiter, connectivity=self.conn)
+                                 limiter=None, connectivity=None)
             stream.start()
             self.streams[sym] = stream
             self._update_symbol(sym, ws_state="started")
