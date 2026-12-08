@@ -141,6 +141,27 @@ class Recorder:
                         rest_fetch_range_resumable(self.client, self.store, sym, start_ms, now_ms,
                                                    resume_existing=True, limiter=self.limiter,
                                                    connectivity=self.conn, stop=self.stop_event)
+                # repair interior holes in recent window (WS may miss a minute)
+                try:
+                    scan_start = now_ms - 2*86400*1000
+                    missing = self.store.missing_minutes(sym, scan_start, now_ms)
+                    if missing:
+                        # group into contiguous runs, cap to avoid runaway
+                        runs=[]; run_start=missing[0]; prev=missing[0]
+                        for m in missing[1:]:
+                            if m == prev + 60000:
+                                prev=m
+                            else:
+                                runs.append((run_start, prev+60000)); run_start=m; prev=m
+                        runs.append((run_start, prev+60000))
+                        for a,b in runs[:20]:
+                            rest_fetch_range_resumable(self.client, self.store, sym, a, b,
+                                                       resume_existing=False, limiter=self.limiter,
+                                                       connectivity=self.conn, stop=self.stop_event)
+                        if runs:
+                            info(f"[recorder] {sym}: repaired {len(missing)} missing minutes in {len(runs)} runs")
+                except Exception as e:
+                    warn(f"[recorder] {sym}: gap repair scan failed: {e}")
                 last_ot = self.store.last_open_time(sym, "1m")
                 # store returns ms; normalize to seconds
                 if last_ot is not None and last_ot > 10_000_000_000:
