@@ -127,6 +127,22 @@ def test_analyst_uses_provider_and_records(tmp_path):
     assert "ai_request" in events and "ai_response" in events
 
 
+def test_analyst_budget_records_successful_calls_and_blocks_when_exhausted():
+    from fta.agent import BudgetGuard
+
+    class CostingLLM(FakeLLM):
+        last_cost_usd = 0.25
+        def review(self, packet): return super().review(packet)
+
+    budget = BudgetGuard(daily_cap_usd=100.0, max_calls_per_day=1, in_starter_phase=False)
+    analyst = AIAnalyst(CostingLLM(_proposal("NO_TRADE")), budget=budget)
+    snap = {"symbol": "BTCUSDT", "snapshot_hash": "x"}
+    assert analyst.analyze(snap)["ok"]
+    assert budget.spent_today_usd == 0.25 and budget.calls_today == 1
+    out = analyst.analyze(snap)
+    assert out["error"] == "budget_exhausted"
+
+
 def test_analyst_failure_is_explicit_no_fallback(tmp_path):
     cfg = _cfg(tmp_path, decision_mode="ai_paper")
     out = AIAnalyst(FakeLLM(_proposal())).analyze(
